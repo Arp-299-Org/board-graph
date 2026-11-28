@@ -347,6 +347,11 @@ class BoardGraphHubTests(unittest.TestCase):
         self.assertEqual(summary["local_tool_heal"]["version"], "fix-demo")
         self.assertEqual(summary["sources"][0]["tool_heal"]["passed_count"], 1)
 
+    def test_hub_page_renders_collapsed_verified_heal_and_runner_status(self) -> None:
+        html = board_graph_hub.HUB_HTML
+        for token in ("isHealInProgress", "runnerPillHtml", "Retrying (", "verified", "6-Card Summary"):
+            self.assertIn(token, html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,8 @@ HUB_HTML = """<!doctype html>
   .pill.warn { border-color: rgba(250,204,21,0.52); color: var(--amber); background: var(--amber-bg); }
   .pill.ok { border-color: rgba(34,197,94,0.48); color: var(--green-soft); background: var(--green-bg); }
   .pill.heal { border-color: rgba(56,189,248,0.48); color: var(--cyan); background: var(--cyan-bg); }
+  .pill.run { border-color: rgba(34,197,94,0.65); color: var(--green-soft); background: var(--green-bg); font-weight: 600; }
+  .pill.exited { border-color: rgba(244,63,94,0.65); color: var(--red); background: var(--red-bg); font-weight: 600; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
   .dot.live { background: var(--green-soft); box-shadow: 0 0 7px var(--green); }
   .wrap { padding: 10px 16px 24px; display: flex; flex-direction: column; gap: 10px; }
@@ -56,6 +58,7 @@ HUB_HTML = """<!doctype html>
   .badge { padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--hair); color: var(--ink-2); }
   .badge.owner { color: var(--amber); border-color: rgba(250,204,21,0.58); background: var(--amber-bg); }
   .badge.lead { color: var(--red); border-color: rgba(244,63,94,0.58); background: var(--red-bg); }
+  .badge.retry { color: var(--copper-soft); border-color: rgba(232,145,73,0.58); background: var(--copper-bg); }
   .badge.off { color: var(--red); border-color: rgba(244,63,94,0.45); background: var(--red-bg); }
   .btn { padding: 4px 9px; border: 1px solid var(--hair); border-radius: 6px; background: var(--surface-2); color: var(--ink-2); font-size: 11.5px; }
   .btn:hover { background: var(--surface-hover); color: var(--ink-1); border-color: var(--hair-strong); }
@@ -77,6 +80,7 @@ HUB_HTML = """<!doctype html>
   .chip.ahead { opacity: 0.65; color: var(--ink-2); }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
   .chip-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--copper-soft); animation: pulse 1.4s infinite; }
+  .runner-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green-soft); animation: pulse 1.4s infinite; }
   .later-note { font-size: 11px; color: var(--ink-3); font-family: var(--mono); padding: 0 4px; }
   .thumbs { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 10px; padding-top: 4px; }
   .thumb-btn { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 6px; border-radius: 7px;
@@ -333,6 +337,10 @@ HUB_HTML = """<!doctype html>
         `Gate status: ${heal.gate_ok ? 'PASS' : 'BLOCKED (' + (heal.gate_reason || 'unverified') + ')'}`,
       ].filter(Boolean).join('\\n');
       blocks.push(`<div><div class="sec-lbl">Self-Healing Gate</div><pre class="box">${esc(statusText)}</pre></div>`);
+      if ((heal.cards || []).length) {
+        const cardLines = heal.cards.map((c) => `${c.label}: ${c.status || 'ahead'}${c.last_outcome ? ' (' + c.last_outcome + ')' : ''}`).join('\\n');
+        blocks.push(`<div><div class="sec-lbl">6-Card Summary</div><pre class="box">${esc(cardLines)}</pre></div>`);
+      }
     }
     if (tool) {
       const commits = (tool.commits_ahead || []).map((c) => `${c.sha}  ${c.subject}`).join('\\n');
@@ -448,15 +456,38 @@ HUB_HTML = """<!doctype html>
     });
   }
 
-  function chipState(c) {
+  function chipState(c, runnerRunning = false) {
     if (c.status === 'passed') return ['passed', 'passed', false];
     if (c.status === 'current') {
       if (c.working) return ['current', `working (${c.working})`, true];
       if (c.last_outcome === 'needs_owner') return ['owner', 'needs you', false];
+      if (runnerRunning) {
+        return ['current', c.last_outcome ? `retrying (${c.last_outcome})` : 'active (agent running)', true];
+      }
       if (c.last_outcome === 'needs_lead' || c.last_outcome === 'needs_skill') return ['lead', c.last_outcome, false];
       return ['current', 'current', false];
     }
     return ['ahead', c.who || 'ahead', false];
+  }
+
+  function isHealInProgress(heal) {
+    return Boolean(heal && (!heal.gate_ok || (heal.active && !heal.done) || heal.dirty));
+  }
+
+  function runnerPillHtml(src) {
+    if (!src.online) return '';
+    const r = src.runner;
+    if (r && r.state === 'running') {
+      const lbl = r.provider ? `${r.provider.charAt(0).toUpperCase() + r.provider.slice(1)} running` : 'Agent running';
+      return `<span class="pill run"><span class="runner-dot"></span><span>${esc(lbl)}</span></span>`;
+    }
+    if (r && r.state === 'exited') {
+      const who = r.provider ? `${r.provider.charAt(0).toUpperCase() + r.provider.slice(1)} exited` : 'Agent exited';
+      const rc = r.exit_code != null ? ` (rc=${r.exit_code})` : '';
+      return `<span class="pill exited">${esc(who + rc)}</span>`;
+    }
+    if (!src.working) return '<span class="pill">Idle</span>';
+    return '';
   }
 
   function visibleCardsForSource(src) {
@@ -476,8 +507,12 @@ HUB_HTML = """<!doctype html>
     if (heal && !heal.gate_ok) {
       return { cls: 'pill warn', text: `Self-heal needed (${heal.passed_count}/${heal.total_count})` };
     }
-    if (heal && heal.active && (heal.dirty || heal.ahead > 0 || !heal.done)) {
-      return { cls: 'pill heal', text: `Tool Heal ${heal.version}: ${heal.passed_count}/${heal.total_count}` };
+    if (heal && heal.active && !heal.done) {
+      return { cls: 'pill heal', text: `Self-healing ${heal.version}: ${heal.passed_count}/${heal.total_count}` };
+    }
+    if (heal && heal.gate_ok && heal.done && heal.mode === 'heal') {
+      const aheadSuffix = heal.ahead > 0 ? ` (+${heal.ahead})` : '';
+      return { cls: 'pill ok', text: `Heal ${heal.passed_count}/${heal.total_count} verified${aheadSuffix}` };
     }
     if (tool.dirty || (tool.ahead && tool.ahead > 0)) {
       return { cls: 'pill warn', text: `Engine edits: ${tool.ahead || 0} commit(s)${tool.dirty ? ' + dirty' : ''}` };
@@ -505,7 +540,7 @@ HUB_HTML = """<!doctype html>
     wrap.innerHTML = '';
 
     const localHeal = data.local_tool_heal;
-    if (localHeal && (localHeal.active || localHeal.dirty || localHeal.ahead > 0)) {
+    if (isHealInProgress(localHeal)) {
       const total = localHeal.total_count || 6;
       const pct = total ? Math.round((localHeal.passed_count / total) * 100) : 0;
       const modeLbl = localHeal.mode === 'heal' ? 'Self-Heal' : 'Release';
@@ -539,16 +574,19 @@ HUB_HTML = """<!doctype html>
       const card = document.createElement('section');
       card.className = 'run-row';
       card.style.borderLeftColor = accent;
+      const runnerRunning = Boolean(src.online && src.runner && src.runner.state === 'running');
       const alertBadge = !src.online
         ? `<span class="badge off">Offline</span>`
         : src.blocked_outcome === 'needs_owner'
           ? `<span class="badge owner">Needs you: ${esc(src.position)}</span>`
-          : src.blocked_outcome
-            ? `<span class="badge lead">${esc(src.blocked_outcome)}: ${esc(src.position)}</span>`
-            : '';
+          : src.blocked_outcome && runnerRunning
+            ? `<span class="badge retry">Retrying (${esc(src.blocked_outcome)}): ${esc(src.position)}</span>`
+            : src.blocked_outcome
+              ? `<span class="badge lead">${esc(src.blocked_outcome)}: ${esc(src.position)}</span>`
+              : '';
       const modelHtml = src.model ? `<span class="model-pill" style="color:${accent};border-color:${accent}66;background:${accent}18">${esc(src.model)}</span>` : '';
-      const tm = src.timing || {};
       const timerHtml = tm.started_at ? `<span class="timer-pill${tm.finished_at ? ' done' : ''}" data-start="${esc(tm.started_at)}" data-end="${esc(tm.finished_at || '')}">--:--</span>` : '';
+      const runnerHtml = runnerPillHtml(src);
       const tp = toolPillInfo(src);
       const toolPillHtml = tp ? `<button class="${tp.cls}" type="button" data-tool-src="${esc(src.name)}">${esc(tp.text)}</button>` : '';
       const { visible, hidden } = visibleCardsForSource(src);
@@ -558,12 +596,12 @@ HUB_HTML = """<!doctype html>
       const pcbLabel = previewCount ? `Watch PCB (${previewCount})` : 'Watch PCB';
       const openLink = src.url ? `<a class="btn" href="${esc(src.url)}" target="_blank" rel="noopener">Open</a>` : '';
       const chips = visible.map((c) => {
-        const [cls, stText, pulsing] = chipState(c);
+        const [cls, stText, pulsing] = chipState(c, runnerRunning);
         const dot = pulsing ? '<span class="chip-dot"></span>' : '';
         return `<button class="chip ${cls}" type="button" title="${esc(c.label + ': ' + stText)}" data-src="${esc(src.name)}" data-node="${esc(c.id)}">${dot}<span>${esc(c.label)}</span></button>`;
       }).join('') + (hidden ? `<span class="later-note">+${hidden} later</span>` : '');
       const th = src.tool_heal;
-      const showVmHeal = th && (th.active || th.dirty || th.ahead > 0);
+      const showVmHeal = isHealInProgress(th);
       const vmHealHtml = showVmHeal
         ? `<div class="heal-subrow"><div class="heal-subhead"><span>Tool Self-Heal (${esc(th.version || 'untracked')}): ${th.passed_count}/${th.total_count}</span><span class="sub">${esc(th.gate_ok ? 'Verified' : (th.gate_reason || 'In progress'))}</span></div><div class="strip">${renderHealStripHtml(th, src.name)}</div></div>`
         : '';
@@ -578,7 +616,7 @@ HUB_HTML = """<!doctype html>
         <div class="run-top">
           <div class="run-title">
             <h2>${esc(src.project || src.name)}</h2>
-            ${modelHtml}${timerHtml}${alertBadge}${toolPillHtml}
+            ${modelHtml}${runnerHtml}${timerHtml}${alertBadge}${toolPillHtml}
           </div>
           <div style="display:flex;gap:6px;align-items:center">
             <span class="sub">${passedCount}/${visible.length} (${pct}%)</span>

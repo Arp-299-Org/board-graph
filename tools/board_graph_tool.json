@@ -1,7 +1,7 @@
 {
   "name": "board-graph",
   "repository": "Arp-299-Org/board-graph",
-  "version": "0.42.3",
+  "version": "0.42.4",
   "files": {
     "docs/BOARD_APPROVALS.md": "0f95089a0522654ff995ca99e4a104c61632fc15fe93ee8bb42aa6ee1f1244d3",
     "docs/BOARD_EVIDENCE.md": "386390a77d7905f7aff82c3402694cc0fcc45660110c9da5a51d8e692858fbd1",
@@ -19,7 +19,7 @@
     "scripts/board_graph_codex.py": "a876c1a9b8a782463745b56447c73cc3a70546616db1dbf104049dd1f787e622",
     "scripts/board_graph_git.py": "e84b080e707e46de56a2ac9eab2bce353c94dbc4e9e88f3de73686987911deea",
     "scripts/board_graph_hub.py": "1a46560e2511cdf0fa2f0483b33139338023d39c1e9579a8dfa1bfe8c0139eb4",
-    "scripts/board_graph_hub_page.py": "002c58f1a57b81b78946631e8849be802056ee578a060e2682e9c1c9598a664c",
+    "scripts/board_graph_hub_page.py": "54c5531aa4f2ab48619f8e45896fef167cbff3295fcf6eee76e3bc98bee4c8b1",
     "scripts/board_graph_model.py": "1840d319c415c0ace40f18da20002a2353b0874213f09a0d2c9a0dcedf033168",
     "scripts/board_graph_serve.py": "fe909479513ff56078eea2edf2aaa728ce84cec0f24be8edc2a1782b81e2e887",
     "scripts/board_graph_state.py": "abc4d2f69da21d660a0411af8358380f15ac70ae7455bfca06784bd0a44ca29c",
@@ -116,7 +116,7 @@
     "scripts/test_board_graph.py": "08fea8db6e8c667797858ff258db4cefdcf30c377ac21a508a135d247c9d23b5",
     "scripts/test_board_graph_codex.py": "9f4d8116c6826c7232a141250a1f22c48aa1e73933b091f5dab0c051c77d2d51",
     "scripts/test_board_graph_e2e.py": "033cbbea822f8c3c606184e7447af8dc872d89087db0c583c9170b37e0732d5d",
-    "scripts/test_board_graph_hub.py": "a4724d0d47ce8b15ac20b95003d707103020e3a964b4c33558cde536eded2bac",
+    "scripts/test_board_graph_hub.py": "564ea4525648d3c54caa79622c592b5cdb9916b43f5fc8b30f9cd55ce9b3baef",
     "scripts/test_board_graph_project_actions.py": "4262280fbff448d24b5705f741a49c0f0612ffaa6076c5ca784852bf5451d7e5",
     "scripts/test_board_graph_serve.py": "3dc348edfcdb65c7f4552e96fd282a4e5dc0f05484f1fca75f382828ad8248e2",
     "scripts/test_board_graph_tool.py": "4424a4189017d8228410ed10fa790d286909ed213bc664811db31bc4bdb80236",

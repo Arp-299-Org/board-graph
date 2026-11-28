@@ -8,6 +8,15 @@ between your old version and the new one before upgrading to see whether any
 project-owned files need updates. A release that asks nothing of a project
 still has a section saying so.
 
+## 0.42.4
+
+- Collapsed verified `6/6` self-heal strips out of both the top local row and per-VM sub-rows in
+  `board-graph hub` into a clickable green `Heal 6/6 verified` pill (retaining the 6-card summary in
+  the engine detail drawer).
+- Rendered live outer agent runner pills (`Claude running` / `Gemini running`, `Exited (rc=...)`,
+  `Idle`) from `/runner.json` and distinguished active autonomous `needs_lead` retries as
+  `Retrying (needs_lead)` instead of a stalled alert badge.
+
 ## 0.42.3
 
 - Outer runner lifecycle SSE wakeup (`board-graph runner-status`, `logs/board-graph/runner.json`,
