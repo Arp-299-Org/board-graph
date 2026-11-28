@@ -142,7 +142,7 @@ def page_index(folder: pathlib.Path, external: bool = False) -> pathlib.Path:
     return shared_page if shared_page.is_file() else local_page
 
 
-def stamps(folder: pathlib.Path, notes=(), *, external: bool = False) -> dict:
+def stamps(folder: pathlib.Path, notes=(), *, external: bool = False, runner: pathlib.Path | None = None) -> dict:
     """What an /events line carries: the modification time of view.json and of index.html in whole seconds (the
     page compares `page` with the Last-Modified header it was served with, which has whole seconds), 0 when the
     file is missing. With `notes`, the graphs' notes files, also the newest of their modification times, so a
@@ -155,6 +155,10 @@ def stamps(folder: pathlib.Path, notes=(), *, external: bool = False) -> dict:
     found = {"view": stamp(folder / "view.json"), "page": stamp(page_index(folder, external=external))}
     if notes:
         found["notes"] = max(stamp(path) for path in notes)
+    if runner is not None:
+        r_stamp = stamp(runner)
+        if r_stamp:
+            found["runner"] = r_stamp
     return found
 
 
@@ -563,6 +567,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_live_pcb(head_only=True)
         elif parsed.path == "/live-pcb.json":
             self._send_live_pcb_meta(head_only=True)
+        elif parsed.path == "/runner.json":
+            self._send_runner_status(head_only=True)
         elif (fallback := self._fallback_index(parsed)) is not None:
             self._send_index(fallback, head_only=True)
         else:
@@ -584,6 +590,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_live_pcb(head_only=False)
         elif path == "/live-pcb.json":
             self._send_live_pcb_meta(head_only=False)
+        elif path == "/runner.json":
+            self._send_runner_status(head_only=False)
         elif path == "/files" or path.startswith("/files/"):
             self.serve_repo_path(parsed, head_only=False)
         elif (fallback := self._fallback_index(parsed)) is not None:
@@ -701,8 +709,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         finally:
             self.listeners.drop(turn)
 
+    def _send_runner_status(self, head_only: bool) -> None:
+        import board_runner_status
+        payload = board_runner_status.read_runner_status(self.repo_root) or {"state": "unknown"}
+        self._send_bytes(json.dumps(payload).encode("utf-8"), "application/json", head_only)
+
     def stamps(self):
-        return stamps(pathlib.Path(self.directory), notes_files(self.repo_root), external=tool_paths.is_external())
+        return stamps(
+            pathlib.Path(self.directory),
+            notes_files(self.repo_root),
+            external=tool_paths.is_external(),
+            runner=self.repo_root / "logs" / "board-graph" / "runner.json",
+        )
 
     def send_stamps(self):
         found = self.stamps()

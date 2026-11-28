@@ -90,6 +90,7 @@ class WatchBenchmarkEventsTests(unittest.TestCase):
         events_q: queue.Queue = queue.Queue()
         with mock.patch.object(watcher.urllib.request, "urlopen", side_effect=fake_urlopen), \
                 mock.patch.object(watcher, "_fetch_view", side_effect=views), \
+                mock.patch.object(watcher, "_fetch_runner", return_value={}), \
                 mock.patch.object(watcher.time, "sleep"), \
                 mock.patch.object(sys, "stdout", new=io.StringIO()):
             watcher._watch_target(
@@ -117,6 +118,7 @@ class WatchBenchmarkEventsTests(unittest.TestCase):
         events_q: queue.Queue = queue.Queue()
         with mock.patch.object(watcher.urllib.request, "urlopen", return_value=_FakeResponse([])), \
                 mock.patch.object(watcher, "_fetch_view", return_value=view), \
+                mock.patch.object(watcher, "_fetch_runner", return_value={}), \
                 mock.patch.object(sys, "stdout", new=io.StringIO()):
             watcher._watch_target(
                 "vm2", "http://127.0.0.1:8002", "quote_files",
@@ -126,6 +128,84 @@ class WatchBenchmarkEventsTests(unittest.TestCase):
         kind, code, name, detail = events_q.get_nowait()
         self.assertEqual((kind, code, name), ("heal_blocked", 12, "vm2"))
         self.assertEqual(detail["heal_blocked_node"], "tool_checks")
+
+    def test_watch_target_triggers_runner_exited_and_respects_after_runner_exit_and_until(self) -> None:
+        view_active = {
+            "project": "ble",
+            "where": {"tracks": [{"id": "board", "position": "routing_batch", "transitions": [{"seq": 5, "node": "placement", "outcome": "pass", "target": "routing_batch", "actor": "agent:a"}]}]},
+        }
+        runner = {"state": "exited", "provider": "claude", "exit_code": 0, "ended_at": "2026-11-28T07:12:33+00:00", "note": "10m"}
+        events_q: queue.Queue = queue.Queue()
+        with mock.patch.object(watcher.urllib.request, "urlopen", return_value=_FakeResponse([])), \
+                mock.patch.object(watcher, "_fetch_view", return_value=view_active), \
+                mock.patch.object(watcher, "_fetch_runner", return_value=runner), \
+                mock.patch.object(sys, "stdout", new=io.StringIO()):
+            watcher._watch_target(
+                "vm1", "http://127.0.0.1:18001", "quote_files",
+                {"needs_owner", "needs_lead", "needs_skill"}, 0, False,
+                events_q, threading.Lock(), set(), {},
+            )
+        kind, code, name, detail = events_q.get_nowait()
+        self.assertEqual((kind, code, name), ("runner_exited", 13, "vm1"))
+        self.assertEqual(detail["runner_exit_code"], 0)
+
+        # Suppressed when --after-runner-exit matches ended_at; falls through to stream_error after 0 retries.
+        events_q2: queue.Queue = queue.Queue()
+        with mock.patch.object(watcher.urllib.request, "urlopen", return_value=_FakeResponse([])), \
+                mock.patch.object(watcher, "_fetch_view", return_value=view_active), \
+                mock.patch.object(watcher, "_fetch_runner", return_value=runner), \
+                mock.patch.object(sys, "stdout", new=io.StringIO()):
+            watcher._watch_target(
+                "vm1", "http://127.0.0.1:18001", "quote_files",
+                {"needs_owner", "needs_lead", "needs_skill"}, 0, False,
+                events_q2, threading.Lock(), set(), {},
+                max_retries=0, min_runner_exit="2026-11-28T07:12:33+00:00",
+            )
+        self.assertEqual(events_q2.get_nowait()[0], "stream_error")
+
+        # Suppressed cleanly when --until has already passed.
+        view_done = {
+            "project": "ble",
+            "where": {"tracks": [{"id": "board", "position": None, "transitions": [{"seq": 9, "node": "quote_files", "outcome": "pass", "target": None, "actor": "agent:a"}]}]},
+        }
+        events_q3: queue.Queue = queue.Queue()
+        with mock.patch.object(watcher.urllib.request, "urlopen", return_value=_FakeResponse([])), \
+                mock.patch.object(watcher, "_fetch_view", return_value=view_done), \
+                mock.patch.object(watcher, "_fetch_runner", return_value=runner), \
+                mock.patch.object(sys, "stdout", new=io.StringIO()):
+            watcher._watch_target(
+                "vm1", "http://127.0.0.1:18001", "quote_files",
+                {"needs_owner", "needs_lead", "needs_skill"}, 0, False,
+                events_q3, threading.Lock(), set(), {},
+            )
+        self.assertEqual(events_q3.get_nowait()[:2], ("reached", 0))
+
+    def test_watch_target_triggers_heal_done_when_enabled(self) -> None:
+        view = {
+            "project": "ble",
+            "where": {"tracks": [{"id": "board", "position": "routing_batch", "transitions": [{"seq": 5, "node": "placement", "outcome": "pass", "target": "routing_batch", "actor": "agent:a"}]}]},
+            "tool_heal": {
+                "version": "fix-ipc",
+                "position": None,
+                "done": True,
+                "blocked_outcome": None,
+                "gate_ok": True,
+            },
+        }
+        events_q: queue.Queue = queue.Queue()
+        with mock.patch.object(watcher.urllib.request, "urlopen", return_value=_FakeResponse([])), \
+                mock.patch.object(watcher, "_fetch_view", return_value=view), \
+                mock.patch.object(watcher, "_fetch_runner", return_value={}), \
+                mock.patch.object(sys, "stdout", new=io.StringIO()):
+            watcher._watch_target(
+                "vm3", "http://127.0.0.1:18003", "quote_files",
+                {"needs_owner", "needs_lead", "needs_skill"}, 0, False,
+                events_q, threading.Lock(), set(), {},
+                wake_on_heal_done=True,
+            )
+        kind, code, name, detail = events_q.get_nowait()
+        self.assertEqual((kind, code, name), ("heal_done", 14, "vm3"))
+        self.assertTrue(detail["heal_done"])
 
 
 if __name__ == "__main__":

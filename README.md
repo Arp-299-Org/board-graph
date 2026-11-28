@@ -389,16 +389,24 @@ your KiCad machine to the matching commit SHA automatically. Finishing a
 
 ### Event-driven multi-VM benchmark watching
 
-Supervise live single- or multi-VM benchmark runs with the SSE watcher instead
-of polling or cron timers:
+Supervise live single- or multi-VM benchmark runs with the SSE watcher and
+runner lifecycle wrapper instead of polling or cron timers:
 
 ```sh
-python3 docker/watch_benchmark_events.py --target vm1=http://127.0.0.1:8001 --target vm2=http://127.0.0.1:8002 --wait-all
+bash docker/run_benchmark_agent.sh --project /home/bench/ble62 --provider claude --prompt-file /home/bench/prompt.txt --log /home/bench/agent.log -- claude -p ...
+python3 docker/watch_benchmark_events.py --target vm1=http://127.0.0.1:18001 --target vm2=http://127.0.0.1:18002 --wait-all --wake-on-heal-done
 ```
 
-It exits immediately when any target hits `needs_owner`/`needs_lead`/`needs_skill`
-(exit 10), when an active `tool_heal` cycle blocks on `needs_lead` (exit 12), or
-once all targets pass `--until` (exit 0).
+`run_benchmark_agent.sh` disables Claude Code's 10-minute background wait ceiling
+(`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`) and records `running`/`exited` into
+`logs/board-graph/runner.json` via `board-graph runner-status` so `serve`
+notifies `/events` immediately. `watch_benchmark_events.py` exits on:
+- `0`: `--until` passed (`--wait-all` waits for all targets)
+- `10`: `needs_owner`, `needs_lead`, or `needs_skill`
+- `11`: repeated SSE stream failures
+- `12`: active `tool_heal` blocked on `needs_lead`
+- `13`: outer runner exited before `--until` passed (`runner_exited`; suppress with `--after-runner-exit NAME=ISO`)
+- `14`: `tool_heal` completed 6/6 (`heal_done` when `--wake-on-heal-done` is set)
 
 ## The tool's tests
 

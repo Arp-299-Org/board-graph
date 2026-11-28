@@ -51,6 +51,7 @@ SUBCOMMANDS = {
     "verify-prepare": "scripts/board_verify_prepare.py",
     "quote-package": "scripts/board_quote_package.py",
     "heal": "scripts/board_heal.py",
+    "runner-status": "scripts/board_runner_status.py",
 }
 TOOL_ROOT_COMMANDS = frozenset({"check", "update", "starter", "unvendor", "sync-agents"})
 BOARD_HOIST_COMMANDS = frozenset({"route", "run-checks", "track-craft", "view"})
@@ -68,7 +69,7 @@ VALUE_FLAGS = frozenset({
     "--mac-tool-checkout", "--mac-tree", "--mac-steps", "--ref", "--version", "--root", "--skip",
     "--track", "--node", "--output", "--json", "--timeout", "--exclusions", "--production", "--base-name", "--name",
     "--fab", "--spec", "--size", "--offset", "--color", "--sch", "--board",
-    "--from-card", "--mode", "--tool-dev",
+    "--from-card", "--mode", "--tool-dev", "--pid", "--exit-code", "--notify-url",
 })
 
 
@@ -112,6 +113,7 @@ def usage(out=None) -> None:
         "  verify-prepare ...     scripts/board_verify_prepare.py (run checks & stamp reports + exclusions)\n"
         "  quote-package ...      scripts/board_quote_package.py (Gerbers, IPC netlist, BOM/CPL, checksums)\n"
         "  heal ...               scripts/board_heal.py (6-card tool self-healing workflow & gate)\n"
+        "  runner-status ...      scripts/board_runner_status.py (outer benchmark agent lifecycle JSON + SSE)\n"
         "  help                   show this message\n"
     )
 

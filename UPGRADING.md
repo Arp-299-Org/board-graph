@@ -8,6 +8,17 @@ between your old version and the new one before upgrading to see whether any
 project-owned files need updates. A release that asks nothing of a project
 still has a section saying so.
 
+## 0.42.3
+
+- Outer runner lifecycle SSE wakeup (`board-graph runner-status`, `logs/board-graph/runner.json`,
+  `GET /runner.json`, and optional `runner` stamp on `/events`) so silent runner exits notify
+  `docker/watch_benchmark_events.py` immediately (exit `13`, `runner_exited`; suppressible with
+  `--after-runner-exit NAME=ISO`) and surface in `board-graph hub` (`/api/summary`).
+- Added `docker/run_benchmark_agent.sh` wrapper setting `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` for
+  Claude Code print mode and emitting `running`/`exited` runner status on `EXIT`.
+- Added `--wake-on-heal-done` to `docker/watch_benchmark_events.py` (exit `14`, `heal_done`) for
+  safe-boundary cross-VM fix sharing when `board-graph heal` finishes all 6 cards.
+
 ## 0.42.2
 
 Existing projects already initialized with `board-graph init` should run

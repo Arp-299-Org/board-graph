@@ -126,6 +126,22 @@ def fetch_source_view(src: dict, timeout: float = 3.0) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _fetch_source_runner(src: dict, timeout: float = 2.0) -> dict | None:
+    """Fetch optional outer agent runner lifecycle from a local project or remote serve URL."""
+    if "project" in src:
+        import board_runner_status
+        data = board_runner_status.read_runner_status(pathlib.Path(src["project"]))
+    else:
+        try:
+            with urllib.request.urlopen(f"{src['url']}/runner.json", timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+    if not isinstance(data, dict) or not data.get("state") or data.get("state") == "unknown":
+        return None
+    return data
+
+
 ROUTED_PREVIEW_CARDS = ("visual_review", "routing_batch", "verification", "quote_files")
 HERO_VIEW_ORDER = {
     "3d_top.png": 0, "3d_bottom.png": 1, "front_copper.png": 2,
@@ -234,6 +250,7 @@ def summarize_source(src: dict, timeout: float = 3.0) -> dict:
         "blocked_outcome": blocked_outcome,
         "tool": view.get("tool"),
         "tool_heal": view.get("tool_heal"),
+        "runner": _fetch_source_runner(src),
         "timing": _compute_timing(src, view, board_track),
         "preview_images": _collect_preview_images(src["name"], view),
         "last": {
