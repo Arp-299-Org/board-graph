@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """The thermal relief report on boards this test builds itself, and its line in the board checks.
 
-Run with normal Python: the board checks' handling of a report runs everywhere. Set BOARD_GRAPH_TEST_KICAD=1 on the
-Mac to also build three small boards with KiCad's Python (on Windows it opens a
-window, so that half runs on the Mac only) and run the report on each:
+Run with normal Python: the board checks' handling of a report runs everywhere. Set BOARD_GRAPH_TEST_KICAD=1 on
+Linux to also build three small boards with KiCad's Python and run the report on each:
   solid      a ground plane on In1.Cu and In2.Cu, filled by pcbnew; pad 1 set solid, pad 2 thermal
   setting    the same fill, then pad 1's setting cleared to thermal and saved without a refill
   refilled   the setting board refilled by pcbnew
@@ -141,8 +140,8 @@ class BoardCheckLine(unittest.TestCase):
         self.assertFalse(self.run_check({"through_hole_pads_checked": 0, "findings": []}, returncode=1)["ok"])
 
 
-@unittest.skipUnless(site_settings.env("BOARD_GRAPH_TEST_KICAD") == "1" and sys.platform == "darwin",
-                     "set BOARD_GRAPH_TEST_KICAD=1 on the Mac to build the boards in KiCad")
+@unittest.skipUnless(site_settings.env("BOARD_GRAPH_TEST_KICAD") == "1" and sys.platform.startswith("linux"),
+                     "set BOARD_GRAPH_TEST_KICAD=1 on Linux to build the boards in KiCad")
 class ReportOnBuiltBoards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

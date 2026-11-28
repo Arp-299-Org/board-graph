@@ -273,6 +273,10 @@ class BoardAutonomyTests(unittest.TestCase):
         self.assertIn("tools/board_graph_view/view.json", gitignore)
         cli_graph = bg.Graph(init_dir / "tools" / "board_graph.json")
         self.assertFalse(any("stale starter path" in p for p in cli_graph.reading_problems()))
+        # During pre-release tool_checks before HEAD is committed, sync working-tree site starter schema.
+        (init_dir / "tools" / "board_graph_site.json").write_text(
+            (REPO_ROOT / "tools" / "board_graph_site.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
         self.assertEqual(board_graph_cli.main(["--project", str(init_dir), "check"]), 0)
 
     def test_keep_pull_request_skips_gh_on_local_bare_origin(self) -> None:

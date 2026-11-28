@@ -66,7 +66,7 @@ gates; they stay cards after delivery.
 ## Making the package
 
 Copper changes invalidate the package. Run `scripts/validate_board.py --out
-<reports>/package` on the KiCad machine: it writes the gate reports under their
+<reports>/package` on the Linux VM: it writes the gate reports under their
 own names (`erc.json`; `drc.json`, which carries the schematic parity and the
 unconnected items; `route-quality.json`; `electrical-audit.json`;
 `pad-mask.json`; the full board audit's report), and the packager reads exactly
@@ -78,7 +78,7 @@ run step 4 with `--check-only`, run G10 on those outputs and save the critic's
 report there as `G10_BOARD_CRITIC_REPORT` (Markdown) with PASS as its first
 line, then run step 4 for real. The packager refuses reports that do not
 describe the board being packaged. Then, in order, each through
-`scripts/kicad_run.ps1 -Mode Offline -Project board`, with `$Board` the
+`python3 scripts/kicad_runner.py offline --project board --script`, with `$Board` the
 description's `pcb` and `<NAME>` the package's base name:
 
 1. `scripts/kicad_generate_fabrication_archive.py --board $Board --production <production> --base-name <NAME>`

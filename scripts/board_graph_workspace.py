@@ -263,8 +263,6 @@ def land(root, paths, message):
         branch = ""
     if not branch:
         return f"not committed: this checkout is on no branch; {named} waits in the working tree"
-    if _bg().mac.LOCAL and not _bg().mac.ONE_MACHINE and branch == "main":
-        return f"not committed: on the Mac's main a record travels by pull request; {named} waits in the working tree"
     try:
         _bg().run_git(root, "--literal-pathspecs", "add", "--", *inside)
         _bg().run_git(root, "--literal-pathspecs", "commit", "-q", "--only", "-m", message, "--", *inside)
@@ -284,7 +282,7 @@ def carry(graph, state, item, where_from, extra=(), root=_bg().ROOT, github=None
     (keep_pull_request). Empty when the database is not the one on the Mac (--state or BOARD_GRAPH_STATE
     named another: a test or an experiment, whose records stay where they are)."""
     github = _bg().gh if github is None else github
-    if where_from["how"] not in ("mac", "ssh"):
+    if where_from["how"] != "local":
         return ""
     root = pathlib.Path(root).resolve()
     cited = []
@@ -310,8 +308,8 @@ def carry(graph, state, item, where_from, extra=(), root=_bg().ROOT, github=None
 def carry_report(where_from, name, message, root=_bg().ROOT):
     """land()'s line for a script's report that no record cites yet (a person's card, whose script next ran for
     them): the report committed and pushed on its own, so the numbers are on the branch with the card. Empty when
-    the database is not the one on the Mac (a test or an experiment)."""
-    if where_from["how"] not in ("mac", "ssh"):
+    the database is not the main local checkout (a test or an experiment)."""
+    if where_from["how"] != "local":
         return ""
     return _bg().land(root, [pathlib.Path(root) / name], message) + "\n"
 
@@ -465,9 +463,9 @@ def origin_command(graph, state, root, state_path=None):
     root_path = pathlib.Path(root).resolve()
     local_cli = root_path / "scripts/board_graph.py"
     if _bg().tool_paths.is_external() and not local_cli.is_file():
-        command = ("& " if _bg().os.name == "nt" else "") + quote(sys.executable) + " -B " + quote(_bg().PROGRAM) + " --project " + quote(root_path)
+        command = quote(sys.executable) + " -B " + quote(_bg().PROGRAM) + " --project " + quote(root_path)
     else:
-        command = ("& " if _bg().os.name == "nt" else "") + quote(sys.executable) + " -B " + quote(local_cli)
+        command = quote(sys.executable) + " -B " + quote(local_cli)
     command += _bg().CHOSEN.argument
     command += " --graph " + quote(graph.path.resolve())
     if state_path is None:
@@ -618,9 +616,7 @@ def _start_person_card(graph, state, node, spec, action, actions, root, out, err
     if codex:
         text += handoff["text"]
         text += ("  Run the Close it command above from the originating checkout. "
-                 + ("It selects the usual Mac state by omitting --state. " if isinstance(state, _bg().Remote) else "")
-                 + "Do not assume these selections or the attempt ID cross SSH; if the originating checkout "
-                   "cannot be used, stop for the lead.\n")
+                 "If the originating checkout cannot be used, stop for the lead.\n")
     try:
         extra = {"run_id": run_id, "launch": True} if codex else {"run_id": run_id}
         attempt, already, taken = state.open_work(graph, node, by.strip(), note.strip(), inputs,
@@ -1300,8 +1296,6 @@ def settle(graph, state, key, actor, note="", evidence=(), tokens=None, root=_bg
     long and how many tokens against the stop, with `evidence` paths inside the project if it has any; with
     nothing open, nothing is recorded and the answer says how the card last closed. Returns (the record or None,
     what to print)."""
-    if isinstance(state, _bg().Remote):
-        state.call("read")  # the worker can have recorded through a different process
     label = graph.nodes[key]["label"]
     attempts = state.attempts(key)
     if attempt_id is not None:
@@ -1364,8 +1358,6 @@ def settle(graph, state, key, actor, note="", evidence=(), tokens=None, root=_bg
         # Inspect it again; never let its late return close the new worker's attempt.
         if attempt_id is None:
             raise
-        if isinstance(state, _bg().Remote):
-            state.call("read")
         current = [attempt for attempt in state.attempts(key) if attempt["run_id"] == attempt_id]
         if not current or current[0]["finished_at"] is None:
             raise
@@ -1453,18 +1445,8 @@ def merge_questions(graph, state):
     return found
 
 
-def workspace(graph, state, root=_bg().ROOT, github=None, mac_status=None, list_pull_requests=None):
-    """The full read of what `where --full` reports beside the graph, as data. It fetches first, asks the Mac
-    and GitHub, and keeps what it read in the database under this machine's name (State.keep_full_read), where a
-    quick `where` here and the view find it.
-
-    Here: main and the checkout `where` runs in, each against GitHub's main, the worktrees whose work is all on
-    main and that tidy has yet to clear (tidy pending), and the branches and worktrees holding commits main lacks
-    (branches_here). The Mac: the same for its checkout, or that it was not reached.
-    Then each pull request a position waits on: open, draft, merged, its checks; and GitHub's open pull
-    requests, each tied to the node whose record names it and each with where its branch's own records put the
-    tracks (branch_progress).
-    """
+def workspace(graph, state, root=_bg().ROOT, github=None, list_pull_requests=None):
+    """The full read of what `where --full` reports beside the graph, as data."""
     root = pathlib.Path(root)
     github = github or (lambda number: _bg().pull_request_view(number, root))
     view = {"at": _bg().now(), "fetch_error": None}
@@ -1484,15 +1466,6 @@ def workspace(graph, state, root=_bg().ROOT, github=None, mac_status=None, list_
             checkouts.append(_bg().main_state(graph, root, _bg().main_checkout(root, trees), head))
         checkouts.append(this)
     view["here"] = {"checkouts": checkouts, **_bg().branches_here(root, trees)}
-    if mac_status is None and _bg().mac.LOCAL:
-        view["mac"] = {"reached": True, "this_machine": True}
-    else:
-        try:
-            view["mac"] = dict((mac_status or _bg().tidy.mac_status)(), reached=True)
-        except _bg().mac.MacError as error:
-            view["mac"] = {"reached": False, "error": str(error)}
-        except (ValueError, IndexError) as error:
-            view["mac"] = {"reached": True, "error": f"its status did not read: {error}"}
     view["merge_questions"] = _bg().merge_questions(graph, state)
     for item in view["merge_questions"]:
         try:
@@ -1542,86 +1515,11 @@ def branches_here(root, trees=None):
         return {"tidy_pending": None, "not_on_main": None}
 
 
-def _parse_time_or_none(text):
-    try:
-        dt = _bg().parse_time(text)
-    except (TypeError, ValueError):
-        return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-def _keep_pace_is_newer(live_kp, prev_mac, prev_at):
-    if not isinstance(live_kp, dict) or "error" in live_kp:
-        return False
-    kp_time = _bg()._parse_time_or_none(live_kp.get("at"))
-    if kp_time is None:
-        return False
-    if not isinstance(prev_mac, dict) or not prev_mac.get("reached") or prev_mac.get("error"):
-        return True
-    prev_time = _bg()._parse_time_or_none(prev_at)
-    if prev_time is None:
-        return True
-    return kp_time >= prev_time.replace(microsecond=0) and live_kp != prev_mac.get("keep_pace")
-
-
-def _upkeep_synced_mac_after(upkeep, after_at):
-    if not isinstance(upkeep, dict) or upkeep.get("outcome") != "current" or upkeep.get("mac") is not None:
-        return False
-    finished = _bg()._parse_time_or_none(upkeep.get("finished_at"))
-    prev = _bg()._parse_time_or_none(after_at)
-    return finished is not None and prev is not None and finished > prev
-
-
-def _is_stale_mac_read(before, now_text):
-    prev = _bg()._parse_time_or_none(before)
-    current = _bg()._parse_time_or_none(now_text)
-    return prev is not None and current is not None and (current - prev).total_seconds() >= _bg().STALE_MAC_READ_SECONDS
-
-
-def _merge_live_mac(section, state, previous):
-    prev_mac = previous.get("mac")
-    prev_at = previous.get("at")
-    if _bg().mac.ONE_MACHINE or (isinstance(prev_mac, dict) and prev_mac.get("this_machine")):
-        return
-    live_kp = getattr(state, "mac_keep_pace", None)
-    if _bg()._keep_pace_is_newer(live_kp, prev_mac, prev_at):
-        if isinstance(live_kp.get("behind"), int) and isinstance(live_kp.get("ahead"), int) and live_kp.get("head"):
-            section["mac"] = {
-                "reached": True,
-                "branch": live_kp.get("branch") or "detached",
-                "head": live_kp["head"],
-                "behind": live_kp["behind"],
-                "ahead": live_kp["ahead"],
-                "tidy_pending": [],
-                "notes": [],
-                "keep_pace": live_kp,
-                "as_of": live_kp["at"],
-                "from_keep_pace": True,
-            }
-        else:
-            section["mac"] = {
-                "reached": True,
-                "error": live_kp.get("said") or "keep-pace failed",
-                "keep_pace": live_kp,
-                "as_of": live_kp["at"],
-                "from_keep_pace": True,
-            }
-        return
-    if isinstance(prev_mac, dict) and _bg()._upkeep_synced_mac_after(section.get("last_upkeep"), prev_at):
-        section["mac"] = dict(prev_mac, superseded_by_upkeep=section["last_upkeep"]["finished_at"])
-
-
 def carried_workspace(graph, state, previous=None):
-    """The workspace with no git and no network: an earlier full read carried, the database read now.
-
-    `previous` is that full read. Its checkouts, tidy pending, Mac, fetch and pull requests are kept as they
-    were, under its `at`. The last tidy run and the merge questions the records hold are read from the database,
-    each question keeping GitHub's word on it from before when it is the same question. `quick` says when the
-    database was read and from when the rest is carried (None: nothing to carry).
-    """
+    """The workspace with no git and no network: an earlier full read carried, the database read now."""
     previous = previous if isinstance(previous, dict) else {}
     section = {key: value for key, value in previous.items()
-               if key not in ("quick", "merge_questions", "last_upkeep", "ci")}
+               if key not in ("quick", "merge_questions", "last_upkeep", "ci", "mac")}
     section["quick"] = {"at": _bg().now(), "carried_from": previous.get("at")}
     asked = {(item.get("pull_request"), item.get("asked_at")): item for item in previous.get("merge_questions", [])}
     section["merge_questions"] = []
@@ -1631,15 +1529,11 @@ def carried_workspace(graph, state, previous=None):
         section["merge_questions"].append(item)
     section["last_upkeep"] = _bg().last_upkeep(state)
     section["ci"] = _bg().ci_section(state, None)  # the newest CI row; a quick where adds this checkout's commit
-    _bg()._merge_live_mac(section, state, previous)
     return section
 
 
 def quick_workspace(graph, state, root=_bg().ROOT):
-    """What `where` reports by default: this checkout and the branches and worktrees here read now (checkout_here
-    and branches_here, with no fetch), the database read now, and the rest carried from this machine's last full
-    read, kept in the database, or not read when none is kept. It asks nothing of the Mac's checkout or of GitHub;
-    the database is read as always, over SSH from the PC."""
+    """What `where` reports by default: this checkout, branches/worktrees here, and carried full-read data."""
     section = _bg().carried_workspace(graph, state, state.last_full_read(_bg().MACHINE))
     this = _bg().checkout_here(graph, root)
     section["ci"] = _bg().ci_section(state, this.get("oid"))
@@ -1647,8 +1541,6 @@ def quick_workspace(graph, state, root=_bg().ROOT):
     main = [dict(item, this=False, carried=True) for item in before.get("checkouts", [])
             if item.get("branch") == "main" and this["branch"] != "main"]
     section["here"] = {"checkouts": main + [this], **_bg().branches_here(root)}
-    if _bg().mac.LOCAL:
-        section["mac"] = {"reached": True, "this_machine": True}
     return section
 
 
@@ -1693,101 +1585,9 @@ def standing(item):
     return place
 
 
-def keep_pace_lines(mac_view, read_at):
-    """The Mac's last keep-pace run (scripts/mac_keep_pace.py: one run each time main changes, made by the pusher,
-    the sync workflow or tidy) as its status says, in words: when, who made it, the result and its words, against
-    the time of the read."""
-    if "keep_pace" not in mac_view:
-        return []  # a read made before any run
-    status = mac_view["keep_pace"]
-    if status is None:
-        return ["Mac, keep-pace: no run recorded (no logs/mac-keep-pace/status.json there: has nothing been pushed "
-                "to main since the Mac was set up?)"]
-    if status.get("error"):
-        return [f"Mac, keep-pace: {status['error']}"]
-    try:
-        at = _bg().parse_time(read_at)
-    except (TypeError, ValueError):
-        at = datetime.now(timezone.utc)
-    before = lambda text: _bg().ago(text, at).replace(" ago", " before this read")  # noqa: E731
-    return [f"Mac, keep-pace: last run {_bg().stamp(status.get('at'))} by {status.get('by', '?')} "
-            f"({before(status.get('at'))}): {status.get('result', '?')}, {status.get('said', '')}"]
-
-
-def page_lines(mac_view):
-    """The graph page, served from the Mac by scripts/board_graph_serve.py, as its status says: whether it answers
-    at its address, its launchd job, and launchd's copy of the plist when that is not the repository's."""
-    if "page" not in mac_view:
-        return []  # a read made before the page was served from the Mac
-    page = mac_view["page"]
-    if page is None:
-        return ["Mac, graph page: no status (scripts/board_graph_serve.py --status said nothing there: is the Mac's "
-                "main current?)"]
-    if page.get("error"):
-        return [f"Mac, graph page: {page['error']}"]
-    job = page.get("launchd")
-    loaded = (f"launchd job {job.get('state')}" + (f", pid {job['pid']}" if job.get("pid") else "") if job
-              else "launchd job not loaded")
-    said = page.get("answers")
-    line = (f"Mac, graph page: {page.get('address')} " + ("answers" if said == "yes" else f"does not answer ({said})")
-            + f"; {loaded}")
-    if page.get("job") != "installed":
-        line += (f"; launchd's copy of its plist: {page.get('job')} (run `python3 scripts/board_graph_serve.py "
-                 "--install` there)")
-    return [line]
-
-
-def _render_mac_workspace_lines(view, quick, before, carried):
-    """Render the Mac checkout section of workspace() output."""
-    out = []
-    mac_view = view.get("mac")
-    if _bg().mac.ONE_MACHINE:
-        return out
-    if mac_view is None:
-        out.append("  Mac: not read")
-    elif mac_view.get("this_machine"):
-        out.append("  Mac: this machine, above")
-    elif quick and mac_view.get("superseded_by_upkeep"):
-        stale_part = (f" (cached full read from {_bg().stamp(before)} omitted; run `where --full` to check now)"
-                      if before else "")
-        out.append(f"  Mac: synced during upkeep at {_bg().stamp(mac_view['superseded_by_upkeep'])}{stale_part}")
-    elif quick and not mac_view.get("from_keep_pace") and _bg()._is_stale_mac_read(before, quick.get("at")):
-        out.append(f"  Mac: cached status from {_bg().ago(before, _bg()._parse_time_or_none(quick.get('at')))} "
-                   f"({_bg().stamp(before)}) is stale; run `where --full` to check the Mac now")
-    elif not mac_view["reached"]:
-        out.append(f"  Mac: not reached ({mac_view['error']}){carried}")
-    elif mac_view.get("error"):
-        if mac_view.get("from_keep_pace") and mac_view.get("as_of"):
-            out.append(f"  Mac: reached, but {mac_view['error']} (as of {_bg().stamp(mac_view['as_of'])}, keep-pace)")
-            out.extend(f"  {line}" for line in _bg().keep_pace_lines(mac_view, quick["at"] if quick else view.get("at")))
-        else:
-            out.append(f"  Mac: reached, but {mac_view['error']}{carried}")
-    else:
-        from_kp = bool(mac_view.get("from_keep_pace"))
-        mac_carried = (f" (as of {_bg().stamp(mac_view['as_of'])}, keep-pace)"
-                       if from_kp and mac_view.get("as_of") else carried)
-        if mac_view["branch"] == "main":
-            out.append(f"  Mac, main at {mac_view['head']}: {_bg().standing(mac_view)}{mac_carried}")
-        else:
-            out.append(f"  Mac: its checkout is on {mac_view['branch']}, not main ({_bg().standing(mac_view)}){mac_carried}")
-        kp_read_at = quick["at"] if (quick and from_kp) else view.get("at")
-        kp_suffix = "" if from_kp else carried
-        out.extend(f"  {line}{kp_suffix}" for line in _bg().keep_pace_lines(mac_view, kp_read_at))
-        out.extend(f"  {line}{carried}" for line in _bg().page_lines(mac_view))
-        for item in mac_view.get("tidy_pending") or []:
-            if not item["branch"]:
-                what = f"{item['path']} is a disposable copy nothing has used for an hour"
-            elif item["branch"] == _bg().tidy.NO_BRANCH:
-                what = f"a worktree on no branch has nothing main lacks and still holds {item['path']}"
-            else:
-                what = f"{item['branch']} is merged and still holds {item['path']}"
-            out.append("  Mac, tidy pending: " + what + carried)
-        out.extend(f"  {note}{carried}" for note in mac_view.get("notes") or [])
-    return out
-
-
 def render_workspace(view):
-    """The workspace in words. In a quick read every line carried from the last full read ends "(as of <time>)",
+    """What `where` prints beside the graph: this checkout, the branches here, CI and GitHub merge questions,
+    in words. In a quick read every line carried from the last full read ends "(as of <time>)",
     and what no read has reached says "not read"."""
     quick = view.get("quick")
     before = quick["carried_from"] if quick else None
@@ -1824,7 +1624,6 @@ def render_workspace(view):
         out.append(f"  Here, not on main yet: {item['branch'] or 'a worktree on no branch'}, {item['ahead']} "
                    f"commit(s), last {item['last']}{github}" + (f", in {item['path']}" if item.get("path") else ""))
     out.extend(f"  {line}" for line in _bg().ci_lines(view.get("ci")))
-    out.extend(_render_mac_workspace_lines(view, quick, before, carried))
     for item in view["merge_questions"]:
         head = f"  Pull request {item['pull_request']} ({item['node']} waits on its merge, then {item['then']}): "
         if item.get("error"):
@@ -1856,8 +1655,7 @@ def render_workspace(view):
     last = view["last_upkeep"]
     if last:
         out.append(f"  Last upkeep: {last['finished_at'] or last['started_at'] + ' (never finished)'}, "
-                   f"{last['why']} at {last['node']}: {last['outcome'] or 'unfinished'}"
-                   + (f"; Mac skipped ({last['mac']})" if last["mac"] else ""))
+                   f"{last['why']} at {last['node']}: {last['outcome'] or 'unfinished'}")
     return out
 
 
@@ -1884,8 +1682,7 @@ def every_board(argv, names, command, as_json, run=None):
     """`where` or `check` in a repository with several boards and none named: the same command once per board, each
     in a process of its own, since a process works on one board. Each board's output follows a line naming it;
     with `as_json`, one object, {"boards": [{"name", "description", "where"}]}. The exit code is the worst one."""
-    run = run or (lambda words: subprocess.run([sys.executable, str(_bg().PROGRAM), *words], capture_output=True,
-                                               **_bg().NO_WINDOW_KWARGS))
+    run = run or (lambda words: subprocess.run([sys.executable, str(_bg().PROGRAM), *words], capture_output=True))
     listed, worst, views = _bg().boards.read(_bg().ROOT), 0, []
     for name in names:
         done = run([_bg().boards.ARGUMENT, name, *argv])

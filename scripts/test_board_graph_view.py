@@ -19,7 +19,6 @@ os.environ["BOARD_GRAPH_SITE"] = str(pathlib.Path(__file__).resolve().parent / "
 os.environ["BOARD_GRAPH_BOARDS"] = str(pathlib.Path(__file__).resolve().parent / "fixtures" / "no_boards.json")
 import board_graph  # noqa: E402
 import board_graph_view  # noqa: E402
-import mac  # noqa: E402
 import tidy  # noqa: E402
 from board_graph import Graph, State, follow, kept_report, naming_record, tied_pull_requests  # noqa: E402
 from board_graph_view import log, read_copy, snapshot, workspace_section  # noqa: E402
@@ -37,8 +36,6 @@ def refuse(*args, **kwargs):
 
 board_graph_view.workspace = refuse
 board_graph.open_pull_requests = refuse
-board_graph.remote_call = refuse  # the SSH round trip to the Mac's database
-board_graph.mac_checkout = refuse  # on the Mac, the live database: every test names its own
 
 
 class Base(unittest.TestCase):
@@ -307,21 +304,13 @@ class SnapshotTests(Base):
 class PrivateNamesTests(unittest.TestCase):
     """The names the page's Hide private takes out come with the view, so the page holds no machine's names."""
 
-    def test_the_settings_this_machine_and_the_workspace_name_them(self):
+    def test_the_this_machine_and_the_workspace_name_them(self):
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
-            (root / "tools").mkdir()
-            site = json.loads((pathlib.Path(board_graph_view.ROOT) / "tools/board_graph_site.json").read_text(
-                encoding="utf-8"))
-            site["kicad_machine"]["ssh_host"] = "builder@kicad-box.local"
-            (root / "tools/board_graph_site.json").write_text(json.dumps(site), encoding="utf-8")
             section = {"read_on": "OFFICE-PC", "here": {"checkouts": [
                 {"path": "C:\\Users\\Pat\\project"}, {"path": "/Users/builder/project-x"}, {"path": "/srv/x"}]}}
-            with mock.patch.dict(os.environ):
-                os.environ.pop("BOARD_GRAPH_SITE", None)
-                names = board_graph_view.private_names(section, root, user="pat", host="laptop.lan")
-        self.assertEqual(names, ["OFFICE-PC", "Pat", "builder", "kicad-box", "kicad-box.local", "laptop",
-                                 "laptop.lan", "pat"])
+            names = board_graph_view.private_names(section, root, user="pat", host="laptop.lan")
+        self.assertEqual(names, ["OFFICE-PC", "Pat", "builder", "laptop", "laptop.lan", "pat"])
 
     def test_no_settings_and_no_workspace_leave_this_machines_names(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ):
@@ -367,12 +356,11 @@ FULL = dict(UNREACHED, mac={"reached": True, "branch": "main", "head": "def5678"
 QUESTION = {"pull_request": {"number": 85, "then": "pass", "head": "a" * 40, "expected": {}}}
 
 
-class MacViewTests(Base):
-    """On the Mac, a snapshot from any checkout writes the main checkout's view.json, the folder the page is served
-    from, and snapshot.js beside the checkout's own page, which its branch commits; off the Mac, a snapshot
-    reaches the Mac's database and writes this checkout's view.json."""
+class LocalViewTests(Base):
+    """On a Linux VM, a snapshot from any checkout writes the main checkout's view.json, where the page is served
+    from, and snapshot.js beside this checkout's own page."""
 
-    def test_a_snapshot_on_the_mac_writes_the_served_view_and_its_own_page(self):
+    def test_a_snapshot_writes_the_served_view_and_its_own_page(self):
         main, side = self.base / "main", self.base / "side"
         for folder in (main, side):
             (folder / "tools/board_graph_view").mkdir(parents=True)
@@ -380,8 +368,7 @@ class MacViewTests(Base):
         self.hand("inventory", "pass", "2026-11-05T10:00:00+00:00")
         (main / "logs/board-graph").mkdir(parents=True)
         self.state.path.replace(main / "logs/board-graph/state.sqlite3")
-        with mock.patch.dict(os.environ), mock.patch.object(board_graph.mac, "LOCAL", True), \
-                mock.patch.object(board_graph, "mac_checkout", lambda: main):
+        with mock.patch.dict(os.environ), mock.patch.object(board_graph.site_settings, "main_checkout", lambda r=None: main.as_posix()):
             os.environ.pop(board_graph.STATE_ENV, None)
             view, data, page = snapshot(records=self.state.records, root=side,
                                         read_workspace=lambda *args: dict(UNREACHED), list_pull_requests=lambda root: [])
@@ -394,30 +381,6 @@ class MacViewTests(Base):
         self.assertEqual(read_copy(page), view)
         self.assertFalse((side / "tools/board_graph_view/view.json").exists())
         self.assertEqual(quick["where"]["tracks"][0]["position"], "decisions")
-
-    def test_a_snapshot_off_the_mac_writes_this_checkouts_view_from_the_copy_or_says_the_mac_did_not_answer(self):
-        side = self.base / "side"
-        (side / "tools/board_graph_view").mkdir(parents=True)
-        (side / "tools/board_graph_view/index.html").write_bytes(PAGE)
-        self.hand("inventory", "pass", "2026-11-05T10:00:00+00:00")
-        copy = base64.b64encode(self.state.copy()).decode("ascii")
-        with mock.patch.dict(os.environ), mock.patch.object(board_graph.mac, "LOCAL", False), \
-                mock.patch.object(board_graph, "remote_call", lambda text: {"result": None, "copy": copy}):
-            os.environ.pop(board_graph.STATE_ENV, None)
-            quick, data, page = snapshot(records=self.state.records, root=side, quick=True)
-        self.assertEqual((data, page), (side / "tools/board_graph_view/view.json", None))
-        self.assertEqual(quick["where"]["tracks"][0]["position"], "decisions")
-
-        def down(text):
-            raise board_graph.mac.MacError("ssh failed: no route to host")
-
-        with mock.patch.dict(os.environ), mock.patch.object(board_graph.mac, "LOCAL", False), \
-                mock.patch.object(board_graph, "remote_call", down), redirect_stderr(io.StringIO()) as err:
-            os.environ.pop(board_graph.STATE_ENV, None)
-            self.assertEqual(board_graph_view.main(["snapshot", "--quick"]), 1)
-        self.assertIn("snapshot: the graph's database is on the Mac (builder@kicad-host:~/demo-board/logs/board-graph/"
-                      "state.sqlite3) and the Mac did not answer (ssh failed: no route to host); nothing was written",
-                      err.getvalue())
 
 
 class QuickTests(Base):
@@ -450,7 +413,7 @@ class QuickTests(Base):
         view = self.view()
         section = view["workspace"]
         self.assertEqual(section["quick"]["carried_from"], FULL["at"])
-        for key in ("at", "fetch_error", "here", "mac", "pull_requests"):
+        for key in ("at", "fetch_error", "here", "pull_requests"):
             self.assertEqual(section[key], FULL[key])
         [question] = section["merge_questions"]
         self.assertEqual((question["state"], question["checks"], question["url"]), ("open", "passing", "u85"))
@@ -535,13 +498,13 @@ class QuickTests(Base):
         self.assertEqual([row["note"] for row in self.state.transitions()], ["kept"])
         self.assertFalse((self.out / "view.json").exists())
 
-    def test_on_the_mac_the_view_follows_the_one_database_and_no_other_unless_named(self):
+    def test_the_view_follows_the_one_database_and_no_other_unless_named(self):
         main = self.base / "main"
         served = main / "tools/board_graph_view/view.json"
         record = ["--records", str(self.state.records), "record", "inventory", "more_work", "--by", "agent:test",
                   "--note", "n"]
-        with mock.patch.dict(os.environ), mock.patch.object(board_graph.mac, "LOCAL", True), \
-                mock.patch.object(board_graph, "mac_checkout", lambda: main), redirect_stdout(io.StringIO()):
+        with mock.patch.dict(os.environ), mock.patch.object(board_graph.site_settings, "main_checkout", lambda r=None: main.as_posix()), \
+                redirect_stdout(io.StringIO()):
             os.environ.pop(board_graph.STATE_ENV, None)
             self.assertEqual(board_graph.main(["--state", str(self.state.path), *record]), 0)
             os.environ[board_graph.STATE_ENV] = str(self.state.path)
@@ -550,15 +513,14 @@ class QuickTests(Base):
             del os.environ[board_graph.STATE_ENV]
             self.assertEqual(board_graph.main(record), 0)
         view = json.loads(served.read_text(encoding="utf-8"))
-        # The Mac's database imported the two records the others wrote (--records named the folder), then its own.
         self.assertEqual(view["state"]["nodes"]["inventory"]["transitions"], 3)
         self.assertEqual(len(State(main / "logs/board-graph/state.sqlite3", self.state.records).transitions()), 3)
         self.assertEqual(len(self.state.transitions()), 2)
 
 
 class TellTests(Base):
-    """After view.json is written the page server is told, so an open page reads it again; a server that could
-    not be told is one line on stderr and never a failure; off the Mac there is no server and nothing is said."""
+    """After view.json is written the local page server is told, so an open page reads it again;
+    a stopped server ('no (...') stays silent, while an error prints one line on stderr."""
 
     def test_the_server_is_told_after_the_file_is_whole(self):
         seen = []
@@ -577,19 +539,21 @@ class TellTests(Base):
     def test_a_server_that_could_not_be_told_is_one_line_and_the_file_stands(self):
         err = io.StringIO()
         with redirect_stderr(err):
-            data = board_graph_view.write_view({"a": 2}, self.base / "view", tell=lambda: "no (gone)")
+            data = board_graph_view.write_view({"a": 2}, self.base / "view", tell=lambda: "failed (gone)")
         self.assertEqual(json.loads(data.read_text(encoding="utf-8")), {"a": 2})
-        self.assertEqual(err.getvalue(), f"the page was not told that {self.base / 'view'} changed (no (gone))\n")
+        self.assertEqual(err.getvalue(), f"the page was not told that {self.base / 'view'} changed (failed (gone))\n")
 
-    def test_the_macs_own_server_is_told_on_the_mac_for_the_served_folder_only(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            board_graph_view.write_view({"a": 3}, self.base / "view", tell=lambda: "no (connection refused)")
+        self.assertEqual(err.getvalue(), "")
+
+    def test_the_server_is_told_for_the_served_folder_only(self):
         import board_graph_serve
         served = self.base / "tools" / "board_graph_view"
         served.mkdir(parents=True)
         err = io.StringIO()
-        with mock.patch.object(mac, "LOCAL", False), redirect_stderr(err), \
-                mock.patch.object(board_graph_serve, "notify", side_effect=AssertionError("not on the Mac")):
-            self.assertIsNone(board_graph_view.told(served))
-        with mock.patch.object(mac, "LOCAL", True), mock.patch.object(mac, "CHECKOUT", str(self.base)), \
+        with mock.patch.object(board_graph_view.site_settings, "main_checkout", lambda r=None: self.base.as_posix()), \
                 redirect_stderr(err), \
                 mock.patch.object(board_graph_serve, "notify", return_value="HTTP 403") as notify:
             self.assertIsNone(board_graph_view.told(self.base / "elsewhere"), "a folder no page reads")

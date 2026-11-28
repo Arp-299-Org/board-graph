@@ -27,7 +27,7 @@ sys.modules.setdefault("kipy", SimpleNamespace(KiCad=object))
 import editor_step_kicad  # noqa: E402
 import kicad_install  # noqa: E402
 import kicad_reload_board  # noqa: E402
-import mac  # noqa: E402
+import linux_screen  # noqa: E402
 import routing_codex  # noqa: E402
 import routing_gemini  # noqa: E402
 import routing_run  # noqa: E402
@@ -94,7 +94,7 @@ class EditorStepKicadLinuxTests(unittest.TestCase):
                 mock.patch.object(editor_step_kicad.time, "sleep"),
                 mock.patch.object(editor_step_kicad.subprocess, "run", side_effect=fake_run),
                 mock.patch.object(
-                    mac,
+                    linux_screen,
                     "windows",
                     return_value=[{"number": 42, "app": "pcbnew", "pid": 999, "title": "demo - PCB Editor", "bounds": [0, 0, 800, 600]}],
                 ),
@@ -113,7 +113,7 @@ class EditorStepKicadLinuxTests(unittest.TestCase):
                 mock.patch.object(editor_step_kicad.time, "sleep"),
                 mock.patch.object(editor_step_kicad.subprocess, "run", side_effect=fake_bad_run),
                 mock.patch.object(
-                    mac,
+                    linux_screen,
                     "windows",
                     return_value=[{"number": 42, "app": "pcbnew", "pid": 999, "title": "demo — PCB Editor", "bounds": [0, 0, 800, 600]}],
                 ),
@@ -158,23 +158,23 @@ class ReloadBoardLinuxTests(unittest.TestCase):
                 self.assertEqual(kicad_reload_board.editor_titles(123), [])
 
 
-class MacAndRoutingLinuxTests(unittest.TestCase):
+class ScreenAndRoutingLinuxTests(unittest.TestCase):
     def test_pcb_window_title_accepts_emdash_and_hyphen_and_rejects_unsaved(self):
-        self.assertTrue(mac.pcb_window_title("demo — PCB Editor", "demo"))
-        self.assertTrue(mac.pcb_window_title("demo [Read Only] — PCB Editor", "demo"))
-        self.assertTrue(mac.pcb_window_title("demo - PCB Editor", "demo"))
-        self.assertTrue(mac.pcb_window_title("demo [Read Only] - PCB Editor", "demo"))
-        self.assertTrue(mac.pcb_window_title("*demo - PCB Editor", "demo"))
-        self.assertFalse(mac.pcb_window_title("other - PCB Editor", "demo"))
+        self.assertTrue(linux_screen.pcb_window_title("demo — PCB Editor", "demo"))
+        self.assertTrue(linux_screen.pcb_window_title("demo [Read Only] — PCB Editor", "demo"))
+        self.assertTrue(linux_screen.pcb_window_title("demo - PCB Editor", "demo"))
+        self.assertTrue(linux_screen.pcb_window_title("demo [Read Only] - PCB Editor", "demo"))
+        self.assertTrue(linux_screen.pcb_window_title("*demo - PCB Editor", "demo"))
+        self.assertFalse(linux_screen.pcb_window_title("other - PCB Editor", "demo"))
 
     def test_operator_env_forwards_display_and_xauthority(self):
         for mod in (routing_gemini, routing_codex):
             self.assertIn("DISPLAY", mod.OPERATOR_ENV)
             self.assertIn("XAUTHORITY", mod.OPERATOR_ENV)
 
-    def test_wrapper_and_prepare_mac_support_linux_one_machine_and_kicad_ipc_python(self):
+    def test_wrapper_and_prepare_host_support_linux_vm_and_kicad_ipc_python(self):
         args = argparse.Namespace(
-            mac_steps="~/steps",
+            steps="~/steps",
             minutes=3,
             model=None,
             effort="low",
@@ -184,8 +184,6 @@ class MacAndRoutingLinuxTests(unittest.TestCase):
         )
         with (
             mock.patch.object(routing_run.tool_paths, "is_external", return_value=True),
-            mock.patch.object(routing_run.mac, "TOOL_CHECKOUT", None),
-            mock.patch.object(routing_run.mac, "ONE_MACHINE", True),
             mock.patch.object(routing_run, "TOOL_ROOT", pathlib.PurePosixPath("/opt/board-graph")),
         ):
             text = routing_run.wrapper(args, "abc", "/repo", "board/tasks", "c0ffee", tool_commit=None)
@@ -194,34 +192,21 @@ class MacAndRoutingLinuxTests(unittest.TestCase):
             self.assertIn('ipc_python="${KICAD_IPC_PYTHON:-$default_ipc_py}"', text)
             self.assertIn('"$ipc_python" /opt/board-graph/scripts/editor_step.py', text)
 
-        seen_scripts = []
         with (
             mock.patch.object(routing_run, "_external_tool_mode", return_value=False),
-            mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.30.0"}),
+            mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.43.0"}),
             mock.patch.object(routing_run.board_graph_tool, "differences", return_value=[]),
-            mock.patch.object(routing_run, "git", return_value="deadbeef"),
-            mock.patch.object(routing_run, "mac_bash", side_effect=lambda s, timeout=300: seen_scripts.append(s) or ""),
+            mock.patch.object(routing_run, "git_in", side_effect=["abc123\n", ""]),
+            mock.patch.object(routing_run.kicad_runner, "ensure_ipc_venv", return_value="/tmp/py") as ensure_mock,
         ):
-            routing_run.prepare_mac("feat/x", "abc123", "/tmp/tree")
-        self.assertIn('if [ "$(uname -s)" = "Darwin" ]; then', seen_scripts[0])
-        self.assertIn('ipc_py="${KICAD_IPC_PYTHON:-$main/.venv-kicad-ipc/bin/python}"', seen_scripts[0])
+            res = routing_run.prepare_host("abc123", "/tmp/tree")
+        ensure_mock.assert_called_once()
+        self.assertEqual(res["runner_commit"], "abc123")
 
-    def test_mac_screen_inline_python_compiles_and_formats_windows(self):
-        import contextlib
-        import io
-        import re
-
-        script = (SCRIPTS_DIR / "mac_screen.sh").read_text(encoding="utf-8")
-        snippets = re.findall(r"python3 -c '([^']+)'", script)
-        self.assertGreaterEqual(len(snippets), 3)
-        for idx, snippet in enumerate(snippets):
-            compile(snippet, f"mac_screen.sh#{idx}", "exec")
-
-        buf = io.StringIO()
-        sample = json.dumps([{"number": 42, "app": "PCB Editor", "title": "demo — PCB Editor"}])
-        with mock.patch.object(sys, "stdin", io.StringIO(sample)), contextlib.redirect_stdout(buf):
-            exec(compile(snippets[0], "mac_screen.sh#0", "exec"), {})
-        self.assertEqual(buf.getvalue().strip(), "42\tPCB Editor\tdemo — PCB Editor")
+    def test_linux_screen_lists_windows_cleanly(self):
+        fake = [{"number": 42, "app": "PCB Editor", "pid": 999, "bounds": [0, 0, 1600, 900], "title": "demo — PCB Editor"}]
+        with mock.patch.object(linux_screen, "windows", return_value=fake):
+            self.assertEqual(linux_screen.main(["windows"]), 0)
 
     def test_audit_commands_accepts_linux_hyphen_pcb_window_titles(self):
         for title in (
@@ -235,13 +220,13 @@ class MacAndRoutingLinuxTests(unittest.TestCase):
                 out = f"/tmp/look.png\n1600 x 900 px of window #42 (PCB Editor: {title}); 1 px = 1.000 points.\n"
                 entries = [
                     ("python3 scripts/kicad_lay.py route J1.1 J2.1 --layer F.Cu", '{"ok":true,"status":"laid"}', 0, "completed", 0.5),
-                    ('python3 scripts/mac.py look "PCB Editor"', out, 0, "completed", 0.2),
+                    ('python3 scripts/linux_screen.py look "PCB Editor"', out, 0, "completed", 0.2),
                 ]
                 audited = routing_codex.audit_commands(entries, board_stem="demo")
                 self.assertEqual(audited["look"], 1)
                 self.assertTrue(audited["looked_after_edit"])
         bad_out = "/tmp/look.png\n1600 x 900 px of window #42 (PCB Editor: other - PCB Editor); 1 px = 1.000 points.\n"
-        bad = routing_codex.audit_commands([('python3 scripts/mac.py look "PCB Editor"', bad_out, 0, "completed", 0.2)], board_stem="demo")
+        bad = routing_codex.audit_commands([('python3 scripts/linux_screen.py look "PCB Editor"', bad_out, 0, "completed", 0.2)], board_stem="demo")
         self.assertEqual(bad["look"], 0)
 
     def test_default_claude_bin_and_poll_seconds_and_linux_vm_tools(self):
@@ -255,10 +240,7 @@ class MacAndRoutingLinuxTests(unittest.TestCase):
             with mock.patch.object(editor_step.shutil, "which", return_value=None):
                 self.assertTrue(editor_step._default_claude_bin().endswith("claude"))
 
-        with mock.patch.object(routing_run.mac, "ONE_MACHINE", True):
-            self.assertEqual(routing_run.poll_seconds(), routing_run.LOCAL_POLL)
-        with mock.patch.object(routing_run.mac, "ONE_MACHINE", False):
-            self.assertEqual(routing_run.poll_seconds(), routing_run.POLL)
+        self.assertEqual(routing_run.poll_seconds(), routing_run.POLL)
 
         bootstrap = ROOT / "docker" / "bootstrap_linux_vm.sh"
         self.assertTrue(bootstrap.is_file())

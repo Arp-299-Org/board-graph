@@ -26,11 +26,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xdotool \
     xvfb \
     && add-apt-repository -y ppa:kicad/kicad-10.0-releases \
-    && curl -sSL -O https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb \
-    && dpkg -i packages-microsoft-prod.deb \
-    && rm -f packages-microsoft-prod.deb \
     && apt-get update \
-    && apt-get install -y --no-install-recommends kicad kicad-symbols kicad-footprints powershell \
+    && apt-get install -y --no-install-recommends kicad kicad-symbols kicad-footprints \
     && test -f /usr/share/kicad/template/sym-lib-table \
     && test -f /usr/share/kicad/template/fp-lib-table \
     && rm -rf /var/lib/apt/lists/*
@@ -44,7 +41,7 @@ RUN /usr/bin/python3 -m venv /opt/board-graph/.venv-kicad-ipc \
 COPY . /opt/board-graph
 
 RUN /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/board-graph \
-    && chmod +x /opt/board-graph/docker/entrypoint.sh /opt/board-graph/scripts/mac_screen.sh
+    && chmod +x /opt/board-graph/docker/entrypoint.sh
 
 ENTRYPOINT ["/opt/board-graph/docker/entrypoint.sh"]
 CMD ["python3", "/opt/board-graph/docker/smoke_linux_ipc.py"]

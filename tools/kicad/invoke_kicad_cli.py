@@ -67,24 +67,10 @@ def run_kicad_cli(
     text: bool = True,
     cwd: pathlib.Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the installed KiCad 10 CLI without touching the user's Documents."""
+    """Run the installed KiCad 10 CLI with isolated config/cache/documents directories."""
 
     if not KICAD_CLI.is_file():
         raise FileNotFoundError(f"KiCad CLI not found at {KICAD_CLI}")
-    # kicad-cli is a console program. Launched from an agent shell that has no
-    # visible console, Windows allocates a new console window for it, which pops
-    # over whatever the user is doing. Never let it create a window; its output
-    # still flows through the inherited or captured pipes.
-    spawn_options: dict = {}
-    if sys.platform == "win32":
-        startup = subprocess.STARTUPINFO()
-        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startup.wShowWindow = subprocess.SW_HIDE
-        spawn_options["startupinfo"] = startup
-        spawn_options["creationflags"] = subprocess.CREATE_NO_WINDOW
-        # With no console, stdout/stderr only reach the caller when the standard
-        # handles are passed explicitly; naming any one of them makes Python pass all three.
-        spawn_options["stdin"] = subprocess.DEVNULL
     return subprocess.run(
         [str(KICAD_CLI), *map(str, arguments)],
         capture_output=capture_output,
@@ -92,7 +78,6 @@ def run_kicad_cli(
         cwd=str(cwd) if cwd is not None else None,
         env=isolated_environment(),
         check=False,
-        **spawn_options,
     )
 
 

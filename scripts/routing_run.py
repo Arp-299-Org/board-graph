@@ -1,38 +1,13 @@
 #!/usr/bin/env python3
-"""The Routing card's tool: a folder of routing tasks run in the Mac's PCB Editor, the board adopted and the outcome
+"""The Routing card's tool: a folder of routing tasks run in the Linux VM's PCB Editor, the board adopted and the outcome
 recorded on the graph, in one command.
 
-  py -3 scripts/routing_run.py TASKS --by agent:NAME [--attempt ID] [--minutes 6] [--model M] [--effort E]
+  python3 scripts/routing_run.py TASKS --by agent:NAME [--attempt ID] [--minutes 6] [--model M] [--effort E]
       [--provider claude|codex|gemini] [--review-provider claude|codex|gemini] [--review-model M]
-      [--agent CMD] [--mac-tree PATH] [--mac-steps PATH] [--state DB --records FOLDER]
+      [--agent CMD] [--state DB --records FOLDER]
 
-Run on Windows from the board branch's checkout, once each connection is written as a text file in TASKS (taken in
-name order, one locked step of scripts/editor_step.py each) and committed. In order:
-
-1. Refuses unless this checkout is on a branch other than main, clean, and level with that branch on GitHub, and TASKS
-   is a folder of committed files inside it. A branch behind GitHub's main gets main merged in and pushed; a merge that
-   does not go cleanly is undone and refused.
-2. Starts the Routing card's attempt with the engine's next (its upkeep included), or takes the attempt --attempt names,
-   or the one already open by --by.
-3. On the Mac: makes the KiCad Python environment the step runner needs when the main checkout has none
-   (scripts/setup_kicad_ipc.ps1), and refuses before anything runs when that fails; brings the branch's worktree (--mac-tree, the site settings' worktree prefix and the last part of the
-   branch by default) level, creating it if missing, copies its board folder (the description's folder, without
-   reports, production and exports) to a fresh folder run-<attempt> under --mac-steps (the site settings' steps folder
-   by default), and launches a detached wrapper there: it takes the shared editor (mkdir of the site settings' editor
-   lock, waiting while another holds it), runs the verified branch's step runner, and gives the editor back
-   however it ends. The run survives a dropped SSH link; running this command again with the attempt picks it up.
-4. Waits, then brings back the runner's step lines and the board file as it left it (a step not kept is already put
-   back, so this is the board after the last kept step).
-5. Adopts that board only when nothing but tracks, arcs and vias changed against the commit the run started from; zone
-   fills are redrawn by every refill and do not count.
-6. Stages the reviewed board and evidence in a private worktree. The graph checks and records that revision first.
-7. Fast-forwards the active branch and pushes only after the graph accepts the evidence. A retry resumes the
-   retained delivery. The run records more_work when all steps were kept and needs_lead otherwise.
-8. Tells the Mac's worktree of the branch to pull.
-
---state and --records point the engine at another database and records folder, for a scratch run; with --state the
-engine's upkeep (tidy) is not run. --agent passes a stand-in to the runner, a shell command with the task in $TASK,
-for a run that uses no tokens. Exits 0 when more_work was recorded, 2 when needs_lead was, 1 when nothing was.
+Run on the Linux KiCad VM from the board branch's checkout, once each connection is written as a text file in TASKS (taken in
+name order, one locked step of scripts/editor_step.py each) and committed.
 """
 from __future__ import annotations
 
@@ -64,9 +39,8 @@ import routing_delivery  # noqa: E402
 if __name__ == "__main__":
     boards.take_argument()  # --board <name> chooses the board before the modules below read its description
 
-import board_description, board_graph, board_graph_tool, board_heal, mac, pad_exits, routing_codex  # noqa: E402
+import board_description, board_graph, board_graph_tool, board_heal, kicad_runner, pad_exits, routing_codex, site_settings  # noqa: E402
 from kicad_sexp import child, normalize_angles, parse, prop  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 from routing_guard import (  # noqa: E402
     COPPER,
     FILLS,
@@ -101,28 +75,27 @@ NODE = "routing_batch"
 DESCRIPTION = board_description.load()
 BOARD = DESCRIPTION.rel("pcb")  # the board, relative to the checkout and to a run's folder alike
 FOLDER = DESCRIPTION.rel("folder")
-LOCK = mac.SITE.editor_lock  # the shared editor's lock on the Mac, from the site settings
-STEPS = mac.SITE.steps
+SITE = site_settings.load()
+LOCK = SITE.editor_lock  # the shared editor's lock on this VM, from the site settings
+STEPS = SITE.steps
 # What the run's copy of the board folder leaves out: the reports, production and exports folders inside it.
 _EXPORTS = pathlib.PurePosixPath(DESCRIPTION.inside_folder("bom_export") or ".").parent.as_posix()
 LEFT_OUT = tuple(dict.fromkeys(part for part in (DESCRIPTION.inside_folder("reports"),
                                                  DESCRIPTION.inside_folder("production"), _EXPORTS)
                                if part and part != "."))
-POLL = 30
-LOCAL_POLL = 2
-QUIET = 20  # polls the Mac may miss in a row before the wait gives up (the run there goes on)
+POLL = 2
+QUIET = 20
 
 
 def poll_seconds() -> float:
-    """Use fast local polling when running on one machine; keep 30s interval over SSH."""
-    return min(POLL, LOCAL_POLL) if mac.ONE_MACHINE else POLL
+    return POLL
 
 
 # Here: git, the engine.
 
 def git_in(folder, *args, check=True, timeout=180) -> str:
     done = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, encoding="utf-8",
-                          timeout=timeout, **NO_WINDOW)
+                          timeout=timeout)
     if check and done.returncode:
         raise Refused(f"git {' '.join(args)}: {(done.stderr or done.stdout).strip()}")
     return done.stdout
@@ -204,7 +177,7 @@ def level_with_main(branch: str) -> None:
     that does not go cleanly is undone."""
     if git("rev-list", "--count", "HEAD..origin/main").strip() != "0":
         merged = subprocess.run(["git", "merge", "--no-edit", "-q", "origin/main"], cwd=ROOT, capture_output=True,
-                                text=True, **NO_WINDOW)
+                                text=True)
         if merged.returncode:
             git("merge", "--abort", check=False)
             raise Refused(f"{branch} is behind GitHub's main and main does not merge in cleanly: "
@@ -256,39 +229,37 @@ def start(args, graph, state, where_from, note_text, branch) -> str:
     return mine[-1]["run_id"]
 
 
-# The Mac.
+# Local Linux VM host.
 
 def run_folder(args, attempt) -> str:
-    return f"{args.mac_steps.rstrip('/')}/run-{attempt}"
+    steps = getattr(args, "steps", None) or STEPS
+    return f"{steps.rstrip('/')}/run-{attempt}"
 
 
 def sh(word: str) -> str:
-    """A word for the Mac's shell: quoted, with a leading ~/ still the Mac user's home."""
+    """A word for bash: quoted, with a leading ~/ expanded to $HOME."""
     if word.startswith("~/") and not any(c in word for c in '"$`\\'):
         return f'"$HOME/{word[2:]}"'
     return shlex.quote(word)
 
 
 def _external_tool_mode() -> bool:
-    return tool_paths.is_external() or bool(mac.TOOL_CHECKOUT)
+    return tool_paths.is_external()
 
 
 def wrapper(args, attempt, tree, rel, commit, tool_commit=None) -> str:
-    """The detached script on the KiCad machine: take the editor, run the steps, give the editor back however it ends."""
+    """The detached script on the Linux VM: take the editor, run the steps, give the editor back however it ends."""
     run = run_folder(args, attempt)
     external = _external_tool_mode()
     if external:
-        tool_tree = mac.TOOL_CHECKOUT or (TOOL_ROOT.as_posix() if mac.ONE_MACHINE else None)
-        if not tool_tree:
-            raise Refused("external tool mode requires kicad_machine.tool_checkout in tools/board_graph_site.json")
+        tool_tree = TOOL_ROOT.as_posix()
         default_py = f"{tool_tree}/.venv-kicad-ipc/bin/python"
         runner_args = [f"{tool_tree}/scripts/editor_step.py", f"{run}/{BOARD}", "--tasks", f"{tree}/{rel}",
                        "--minutes", str(args.minutes)]
     else:
-        default_py = f"{mac.CHECKOUT}/.venv-kicad-ipc/bin/python"
+        default_py = f"{ROOT.as_posix()}/.venv-kicad-ipc/bin/python"
         runner_args = ["scripts/editor_step.py", f"{run}/{BOARD}", "--tasks", f"{tree}/{rel}",
                        "--minutes", str(args.minutes)]
-    # A board chosen here (--board, or BOARD_GRAPH_BOARD) is the board the steps on the KiCad machine read too.
     board = (f"export {board_description.ENV}={sh(boards.relative(os.environ[board_description.ENV], ROOT))}\n"
              if os.environ.get(board_description.ENV) else "")
     cap = getattr(args, "batch_minutes", None)
@@ -309,7 +280,7 @@ def wrapper(args, attempt, tree, rel, commit, tool_commit=None) -> str:
                        if tool_commit else "")
         body = (f'  export {tool_paths.ENV}="$PWD"\n'
                 f'  [ "$(git rev-parse HEAD)" = {sh(commit)} ] && [ -z "$(git status --porcelain)" ] || '
-                f'{{ echo "KiCad worktree changed while waiting for the editor" >&2; exit 3; }}\n'
+                f'{{ echo "worktree changed while waiting for the editor" >&2; exit 3; }}\n'
                 f'  tool_tree={sh(tool_tree)}\n'
                 f'{commit_line}'
                 f'  (cd "$tool_tree" && python3 -B scripts/board_graph_tool.py check) >&2\n'
@@ -317,7 +288,7 @@ def wrapper(args, attempt, tree, rel, commit, tool_commit=None) -> str:
                 f'  {runner_cmd}')
     else:
         body = (f'  [ "$(git rev-parse HEAD)" = {sh(commit)} ] && [ -z "$(git status --porcelain)" ] || '
-                f'{{ echo "KiCad worktree changed while waiting for the editor" >&2; exit 3; }}\n'
+                f'{{ echo "worktree changed while waiting for the editor" >&2; exit 3; }}\n'
                 f'  python3 -B scripts/board_graph_tool.py check >&2\n'
                 f'{ipc_line}'
                 f'  {runner_cmd}')
@@ -327,7 +298,7 @@ lock={sh(LOCK)}
 holder="$lock/routing-run-{attempt}"
 {budget}
 echo waiting > "$run/phase"
-until mkdir "$lock" 2>/dev/null; do
+until mkdir -p "$(dirname "$lock")" && mkdir "$lock" 2>/dev/null; do
   for f in "$lock"/routing-run-*; do
     [ -e "$f" ] || continue
     hpid=$(sed -n 's/^pid=//p' "$f" 2>/dev/null | head -n 1)
@@ -365,136 +336,45 @@ echo done > "$run/phase"
 """
 
 
-def mac_bash(script: str, timeout=300) -> str:
+def local_bash(script: str, timeout=300) -> str:
     try:
-        return mac.bash(script, timeout=timeout)
-    except mac.MacError as error:
-        host = "on this machine" if mac.ONE_MACHINE else "on the Mac"
-        raise Refused(f"{host}: {error}") from None
+        done = subprocess.run(["/bin/bash", "-s"], input=script, text=True, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused(f"on this VM: {error}") from None
+    if done.returncode != 0:
+        msg = (done.stderr or done.stdout or f"exit {done.returncode}").strip()
+        raise Refused(f"on this VM: {msg}")
+    return done.stdout
 
 
-def _external_tool_sync_checks(manifest: dict, tool_commit: str | None, blob: str, manifest_sha: str | None) -> str:
-    """Build shell checks keeping the KiCad machine's shared tool checkout in sync with desktop."""
-    dirty_args = tool_paths.dirty_status_shell_args()
-    if tool_commit:
-        return (
-            f'[ -z "$(git -C "$tool_tree" status --porcelain {dirty_args})" ] || {{ echo "$tool_tree has uncommitted changes" >&2; exit 3; }}\n'
-            f'if [ "$(git -C "$tool_tree" rev-parse HEAD)" != {sh(tool_commit)} ]; then\n'
-            f'  git -C "$tool_tree" fetch -q origin\n'
-            f'  git -C "$tool_tree" merge -q --ff-only {sh(tool_commit)} 2>/dev/null || git -C "$tool_tree" checkout -q --detach {sh(tool_commit)}\n'
-            f'fi\n'
-            f'[ "$(git -C "$tool_tree" rev-parse HEAD)" = {sh(tool_commit)} ] || {{ echo "$tool_tree is at $(git -C "$tool_tree" rev-parse HEAD), not {tool_commit} (push desktop board-graph commit first)" >&2; exit 3; }}\n'
-            f'[ "$(git -C "$tool_tree" hash-object -- {board_graph_tool.MANIFEST})" = {sh(blob)} ] || {{ echo "Mac and desktop tool manifests differ" >&2; exit 3; }}\n'
-        )
-    if mac.ONE_MACHINE or not manifest_sha:
-        return ""
-    tag = f"v{manifest['version']}"
-    digest_py = (
-        f"import hashlib,sys; "
-        f"d=hashlib.sha256(open({board_graph_tool.MANIFEST!r},'rb').read().replace(b'\\r\\n',b'\\n')).hexdigest(); "
-        f"sys.exit(0 if d=={manifest_sha!r} else 1)"
-    )
-    return (
-        f'[ -z "$(git -C "$tool_tree" status --porcelain {dirty_args})" ] || {{ echo "$tool_tree has uncommitted changes" >&2; exit 3; }}\n'
-        f'if ! (cd "$tool_tree" && python3 -c {sh(digest_py)}); then\n'
-        f'  git -C "$tool_tree" fetch -q --tags origin\n'
-        f'  git -C "$tool_tree" checkout -q --detach {sh(tag)} 2>/dev/null || git -C "$tool_tree" checkout -q {sh(tag)}\n'
-        f'fi\n'
-        f'(cd "$tool_tree" && python3 -c {sh(digest_py)}) || {{ echo "$tool_tree manifest differs from installed {tag}" >&2; exit 3; }}\n'
-    )
-
-
-def _external_tool_prepare(branch: str, commit: str, tree: str, lock_guard: str) -> dict:
-    """Validate desktop tool state and sync worktree + shared KiCad tool checkout before routing."""
-    tool_checkout = mac.TOOL_CHECKOUT or (TOOL_ROOT.as_posix() if mac.ONE_MACHINE else None)
-    if not tool_checkout:
-        raise Refused("external tool mode requires kicad_machine.tool_checkout in tools/board_graph_site.json")
-    manifest = board_graph_tool.load(TOOL_ROOT)
-    differences = board_graph_tool.differences(TOOL_ROOT, manifest)
+def prepare_host(commit: str, tree: str) -> dict:
+    """Validate manifest state and ensure the Linux KiCad IPC virtualenv is ready."""
+    tool_root = TOOL_ROOT if _external_tool_mode() else ROOT
+    manifest = board_graph_tool.load(tool_root)
+    differences = board_graph_tool.differences(tool_root, manifest)
     if differences:
-        raise Refused("desktop tool differs from its manifest: " + ", ".join(differences))
-    if tool_paths.is_git_checkout(TOOL_ROOT):
+        raise Refused("tool differs from its manifest: " + ", ".join(differences))
+    if _external_tool_mode() and tool_paths.is_git_checkout(TOOL_ROOT):
         dirty = tool_paths.tool_dirty(TOOL_ROOT)
         if dirty:
-            raise Refused("desktop tool checkout has uncommitted changes: " + ", ".join(dirty[:5]))
+            raise Refused("tool checkout has uncommitted changes: " + ", ".join(dirty[:5]))
         tool_commit = tool_paths.tool_commit(TOOL_ROOT)
-        if not tool_commit and not mac.ONE_MACHINE:
-            raise Refused(f"could not determine git HEAD of desktop tool checkout {TOOL_ROOT}")
-        blob = git_in(TOOL_ROOT, "rev-parse", f"{tool_commit}:{board_graph_tool.MANIFEST}").strip() if tool_commit else ""
-        manifest_sha = None
     else:
         tool_commit = None
-        blob = ""
-        manifest_sha = board_graph_tool.digest((TOOL_ROOT / board_graph_tool.MANIFEST).read_bytes())
-    tool_git_checks = _external_tool_sync_checks(manifest, tool_commit, blob, manifest_sha)
-    mac_bash(f"""set -e
-{lock_guard}
-tree={sh(tree)}; branch={shlex.quote(branch)}
-if [ ! -d "$tree" ]; then
-  cd {sh(mac.CHECKOUT)}
-  git fetch -q origin "$branch"
-  if git rev-parse -q --verify "refs/heads/$branch" >/dev/null; then git worktree add -q "$tree" "$branch"
-  else git worktree add -q -b "$branch" "$tree" "origin/$branch"; fi
-  echo "made the worktree $tree"
-fi
-cd "$tree"
-[ "$(git symbolic-ref --short -q HEAD)" = "$branch" ] || {{ echo "$tree is not on $branch" >&2; exit 3; }}
-[ -z "$(git status --porcelain)" ] || {{ echo "$tree has uncommitted changes" >&2; exit 3; }}
-git fetch -q origin "$branch"
-git merge -q --ff-only "origin/$branch"
-[ "$(git rev-parse HEAD)" = {commit} ] || {{ echo "$tree is at $(git rev-parse HEAD), not {commit}" >&2; exit 3; }}
-tool_tree={sh(tool_checkout)}
-[ -d "$tool_tree" ] || {{ echo "KiCad tool checkout $tool_tree does not exist" >&2; exit 3; }}
-{tool_git_checks}(cd "$tool_tree" && python3 -B scripts/board_graph_tool.py check)
-ipc_py="${{KICAD_IPC_PYTHON:-$tool_tree/.venv-kicad-ipc/bin/python}}"
-if [ ! -x "$ipc_py" ]; then
-  echo "making the KiCad Python environment in $tool_tree (scripts/setup_kicad_ipc.ps1)"
-  (cd "$tool_tree" && pwsh -NoProfile -File scripts/setup_kicad_ipc.ps1) >&2 || {{ echo "$tool_tree has no KiCad Python environment (.venv-kicad-ipc) and scripts/setup_kicad_ipc.ps1 could not make it, so the step runner cannot start: nothing was run" >&2; exit 3; }}
-fi
-""")
-    result = {"version": manifest["version"], "tool_commit": tool_commit, "runner_commit": commit, "external_tool": True}
+    tree_path = pathlib.Path(tree)
+    if git_in(tree_path, "rev-parse", "HEAD").strip() != commit:
+        raise Refused(f"{tree} is not at commit {commit}")
+    if git_in(tree_path, "status", "--porcelain").strip():
+        raise Refused(f"{tree} has uncommitted changes")
+    try:
+        kicad_runner.ensure_ipc_venv(tool_root)
+    except kicad_runner.PreflightError as error:
+        raise Refused(str(error)) from None
+    result = {"version": manifest["version"], "runner_commit": commit}
     if tool_commit:
-        result["manifest_blob"] = blob
-    if manifest_sha:
-        result["manifest_sha"] = manifest_sha
+        result["tool_commit"] = tool_commit
+        result["external_tool"] = True
     return result
-
-
-def prepare_mac(branch, commit, tree):
-    lock_guard = 'if [ "$(uname -s)" = "Darwin" ]; then [ "$(ioreg -n Root -d1 -a | grep -c CGSSessionScreenIsLocked)" = 0 ] || { echo "the Mac\'s screen is locked" >&2; exit 3; }; fi'
-    if not _external_tool_mode():
-        manifest = board_graph_tool.load(ROOT)
-        differences = board_graph_tool.differences(ROOT, manifest)
-        if differences:
-            raise Refused("desktop tool differs from its manifest: " + ", ".join(differences))
-        blob = git("rev-parse", f"{commit}:{board_graph_tool.MANIFEST}").strip()
-        mac_bash(f"""set -e
-{lock_guard}
-tree={sh(tree)}; branch={shlex.quote(branch)}
-if [ ! -d "$tree" ]; then
-  cd {sh(mac.CHECKOUT)}
-  git fetch -q origin "$branch"
-  if git rev-parse -q --verify "refs/heads/$branch" >/dev/null; then git worktree add -q "$tree" "$branch"
-  else git worktree add -q -b "$branch" "$tree" "origin/$branch"; fi
-  echo "made the worktree $tree"
-fi
-cd "$tree"
-[ "$(git symbolic-ref --short -q HEAD)" = "$branch" ] || {{ echo "$tree is not on $branch" >&2; exit 3; }}
-[ -z "$(git status --porcelain)" ] || {{ echo "$tree has uncommitted changes" >&2; exit 3; }}
-git fetch -q origin "$branch"
-git merge -q --ff-only "origin/$branch"
-[ "$(git rev-parse HEAD)" = {commit} ] || {{ echo "$tree is at $(git rev-parse HEAD), not {commit}" >&2; exit 3; }}
-[ "$(git hash-object -- {board_graph_tool.MANIFEST})" = {sh(blob)} ] || {{ echo "Mac and desktop tool manifests differ" >&2; exit 3; }}
-python3 -B scripts/board_graph_tool.py check
-main={sh(mac.CHECKOUT)}
-ipc_py="${{KICAD_IPC_PYTHON:-$main/.venv-kicad-ipc/bin/python}}"
-if [ ! -x "$ipc_py" ]; then
-  echo "making the KiCad Python environment in $main (scripts/setup_kicad_ipc.ps1)"
-  (cd "$main" && pwsh -NoProfile -File scripts/setup_kicad_ipc.ps1) >&2 || {{ echo "$main has no KiCad Python environment (.venv-kicad-ipc) and scripts/setup_kicad_ipc.ps1 could not make it, so the step runner cannot start: nothing was run" >&2; exit 3; }}
-fi
-""")
-        return {"version": manifest["version"], "manifest_blob": blob, "runner_commit": commit}
-    return _external_tool_prepare(branch, commit, tree, lock_guard)
 
 
 def launch(args, attempt, branch, commit, tree, rel, tool) -> None:
@@ -503,7 +383,7 @@ def launch(args, attempt, branch, commit, tree, rel, tool) -> None:
     meta = {"attempt": attempt, "branch": branch, "commit": commit, "tasks": rel, "provider": args.provider,
             "review_provider": getattr(args, "review_provider", None) or args.provider,
             "model": args.model, "review_model": args.review_model, "tool": tool}
-    mac_bash(f"""set -e
+    local_bash(f"""set -e
 tree={sh(tree)}
 run={sh(run)}
 [ ! -e "$run" ] || {{ echo "$run already exists" >&2; exit 3; }}
@@ -530,25 +410,16 @@ printf 'phase=%s\\nexit=%s\\nalive=%s\\nholder=%s\\nsteps=%s\\ndetail=%s\\n' "$(
 
 
 def status(args, attempt) -> dict:
-    return run_state(mac.bash(STATUS.format(run=sh(run_folder(args, attempt)), lock=sh(LOCK)), timeout=60))
+    return run_state(local_bash(STATUS.format(run=sh(run_folder(args, attempt)), lock=sh(LOCK)), timeout=60))
 
 
 def wait(args, attempt) -> dict:
-    """Until the run on the Mac has finished or died. A Mac that does not answer is waited out QUIET polls in a row."""
+    """Until the local VM run has finished or died."""
     interval = poll_seconds()
-    missed, last = 0, None
+    last = None
     last_print = time.time()
     while True:
-        try:
-            found = status(args, attempt)
-            missed = 0
-        except mac.MacError as error:
-            missed += 1
-            if missed >= QUIET:
-                raise Refused(f"the Mac has not answered for {int(missed * interval // 60)} minutes ({error}); the run there "
-                              f"goes on: run this again with --attempt {attempt} to pick it up") from None
-            time.sleep(interval)
-            continue
+        found = status(args, attempt)
         detail = found.get("detail", "")
         seen = (found["state"], found.get("steps"), detail)
         now = time.time()
@@ -564,10 +435,11 @@ def wait(args, attempt) -> dict:
 
 
 def fetch(path: str) -> bytes:
-    done = mac.ssh(f"cat {sh(path)}", timeout=300)
-    if done.returncode:
-        raise Refused(f"could not read {path} on the Mac: {mac.text(done.stderr).strip()}")
-    return done.stdout
+    target = pathlib.Path(path).expanduser()
+    try:
+        return target.read_bytes()
+    except OSError as error:
+        raise Refused(f"could not read {path}: {error}") from None
 
 
 def collect_candidates(steps, run, receipt, root=None):
@@ -642,9 +514,6 @@ def main(argv=None) -> int:
     parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     parser.add_argument("--review-model")
     parser.add_argument("--agent", help="a stand-in for the agent: a shell command, the task in $TASK")
-    parser.add_argument("--mac-tree", help=f"the branch's worktree on the Mac; {mac.SITE.worktree_prefix}<last part "
-                                           "of the branch>")
-    parser.add_argument("--mac-steps", default=STEPS, help="the folder on the Mac that holds the run's folder")
     parser.add_argument("--state", type=pathlib.Path, help="another graph database, for a scratch run")
     parser.add_argument("--graph", type=pathlib.Path, default=board_graph.GRAPH, help="the originating card's graph")
     parser.add_argument("--records", type=pathlib.Path, help="the records folder that database imports and writes")
@@ -674,8 +543,8 @@ def _validate_adopt_from(args, state, branch: str, rel: str) -> tuple:
         raise Refused(f"an attempt is already open for {args.by} on the Routing card; finish or close it before --adopt-from")
     try:
         prior_found = status(args, adopt_from)
-    except mac.MacError as error:
-        raise Refused(f"the Mac did not answer ({error}); cannot inspect prior run {adopt_from}") from None
+    except Refused as error:
+        raise Refused(f"cannot inspect prior run {adopt_from}: {error}") from None
     if prior_found["state"] != "finished":
         raise Refused(f"prior run {adopt_from} is {prior_found['state']}, not finished")
     prior_folder = run_folder(args, adopt_from)
@@ -684,7 +553,7 @@ def _validate_adopt_from(args, state, branch: str, rel: str) -> tuple:
     except (UnicodeError, ValueError):
         raise Refused(f"invalid run.json in {prior_folder}") from None
     if (meta.get("attempt"), meta.get("branch"), meta.get("tasks")) != (adopt_from, branch, rel):
-        raise Refused(f"prior Mac run {adopt_from} belongs to a different attempt, branch or task folder")
+        raise Refused(f"prior run {adopt_from} belongs to a different attempt, branch or task folder")
     prior_commit = meta.get("commit")
     if not isinstance(prior_commit, str) or not re.fullmatch(r"[0-9a-f]{40,64}", prior_commit):
         raise Refused(f"invalid commit in {prior_folder}/run.json")
@@ -724,7 +593,8 @@ def _deliver_run(args, graph, state, where_from, context, branch, rel, tree, att
                  provider, review_provider, tool, found, steps, summary, *, recovered_from=None):
     problem = ""
     if summary is None:
-        err = mac.ssh(f"tail -5 {sh(folder + '/err.log')}", timeout=60).stdout.decode("utf-8", errors="replace").strip()
+        err_file = pathlib.Path(folder).expanduser() / "err.log"
+        err = "\n".join(err_file.read_text(encoding="utf-8", errors="replace").splitlines()[-5:]).strip() if err_file.is_file() else ""
         problem = (f"The runner ended without a summary ({found['state']}"
                    + (f", exit {found['exit']}" if "exit" in found else "") + f"): {err.splitlines()[-1] if err else 'no output'}.")
     base = git("show", f"{commit}:{BOARD}")
@@ -737,7 +607,7 @@ def _deliver_run(args, graph, state, where_from, context, branch, rel, tree, att
     unfinished = []
     try:
         candidates = collect_candidates(steps, folder, evidence, stage)
-    except (Refused, mac.MacError) as error:
+    except Refused as error:
         problem = f"Could not retrieve the candidate archive at {folder}: {error}"
     allow_pours = False
     if not problem and summary is not None and any(step.get("kept") for step in steps):
@@ -860,15 +730,15 @@ def _launch_absent_attempt(args, graph, state, where_from, profile, branch, comm
     if args.agent and (args.provider in ("codex", "gemini") or review_provider in ("codex", "gemini") or not args.state):
         raise Refused("A stand-in needs a scratch --state and cannot use managed providers (codex/gemini)")
     if not tool or tool["runner_commit"] != commit:
-        tool = prepare_mac(branch, commit, tree)
+        tool = prepare_host(commit, tree)
     args.batch_minutes = graph.stop(NODE).get("minutes")
     launch(args, attempt, branch, commit, tree, rel, tool)
-    print(f"launched on the Mac in {run_folder(args, attempt)}")
+    print(f"launched in {run_folder(args, attempt)}")
     return provider, review_provider, tool
 
 
 def _resume_existing_attempt(args, attempt, branch, rel):
-    """Validate and return metadata for an already-started Mac routing run."""
+    """Validate and return metadata for an already-started routing run."""
     meta = json.loads(fetch(f"{run_folder(args, attempt)}/run.json").decode("utf-8"))
     provider = meta.get("provider", "claude")
     review_provider = meta.get("review_provider") or provider
@@ -877,17 +747,13 @@ def _resume_existing_attempt(args, attempt, branch, rel):
     if getattr(args, "review_provider", None) and args.review_provider != review_provider:
         raise Refused(f"attempt {attempt} already uses review provider {review_provider}; resume it with that provider")
     if (meta["attempt"], meta["branch"], meta["tasks"]) != (attempt, branch, rel):
-        raise Refused("the existing Mac run belongs to a different attempt, branch or task folder")
+        raise Refused("the existing run belongs to a different attempt, branch or task folder")
     return provider, review_provider, meta["commit"], meta.get("tool")
 
 
-def routing_tree(override: str | None, branch: str) -> str:
-    """Use the active checkout in one_machine mode, else the site worktree for `branch`."""
-    if override:
-        return override
-    if mac.ONE_MACHINE:
-        return str(ROOT.resolve())
-    return mac.SITE.worktree(branch)
+def routing_tree(branch: str) -> str:
+    """Use the active checkout on this VM."""
+    return str(ROOT.resolve())
 
 
 def run(args) -> int:
@@ -912,7 +778,7 @@ def run(args) -> int:
         database=str(where_from["path"]), records=str(state.records.resolve()),
         graph=str(pathlib.Path(args.graph).resolve()),
     )
-    tree = routing_tree(args.mac_tree, branch)
+    tree = routing_tree(branch)
     if getattr(args, "retain_only", False):
         return _handle_retain_only(args, graph, state, where_from, context, pending, marker)
     if pending:
@@ -940,22 +806,17 @@ def run(args) -> int:
             args.review_provider = getattr(args, "review_provider", None) or profile.get("review_provider") or args.provider
         check_tasks(args.tasks)
         level_with_main(branch)
-        tool = prepare_mac(branch, git("rev-parse", "HEAD").strip(), tree)
+        tool = prepare_host(git("rev-parse", "HEAD").strip(), tree)
     attempt = start(args, graph, state, where_from, args.note or f"routing run of {rel}", branch)
     commit = git("rev-parse", "HEAD").strip()
     print(f"attempt {attempt} on the Routing card")
-    try:
-        found = status(args, attempt)
-    except mac.MacError as error:
-        raise Refused(
-            f"the Mac did not answer ({error}); the attempt stays open: run this again with --attempt {attempt}"
-        ) from None
+    found = status(args, attempt)
     if found["state"] == "absent":
         provider, review_provider, tool = _launch_absent_attempt(
             args, graph, state, where_from, profile, branch, commit, tree, rel, attempt, tool
         )
     else:
-        print(f"found on the Mac: {found['state']}")
+        print(f"found run: {found['state']}")
         provider, review_provider, commit, tool = _resume_existing_attempt(args, attempt, branch, rel)
     found = wait(args, attempt)
     folder = run_folder(args, attempt)
@@ -979,19 +840,16 @@ def complete_delivery(args, graph, state, where_from, context, delivery, tree):
         name = board_graph.record_file_name(item["at"], item["node"], item["outcome"])
         return (state.records / name).resolve().relative_to(ROOT.resolve()).as_posix()
 
-    live = where_from["how"] in ("mac", "ssh")
+    live = where_from["how"] == "local"
     try:
         item = routing_delivery.finish(ROOT, delivery, context, state, record, record_path if live else None)
-    except (OSError, ValueError, mac.MacError) as error:
+    except (OSError, ValueError) as error:
         raise Refused(f"Delivery {attempt} retained at {delivery['stage']}: {error}. "
                       f"Resume this task with --attempt {attempt}.") from None
     sys.stdout.write(board_graph.recorded(graph, state, item))
     if live:
         print(board_graph.keep_pull_request(graph, state, item, ROOT, context["branch"]))
     print(f"Published {delivery['files'][0]} on {context['branch']}. {delivery['note']}")
-    pulled = mac.ssh(f"cd {tree} && git pull -q --ff-only && git rev-parse --short HEAD", timeout=120)
-    print(f"the Mac's {tree}: " + (f"at {mac.text(pulled.stdout).strip()}" if pulled.returncode == 0 else
-                                   f"did not pull: {mac.text(pulled.stderr).strip()}"))
     return 0 if chosen == "more_work" else 2
 
 

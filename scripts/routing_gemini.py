@@ -14,7 +14,6 @@ import threading
 import time
 
 import routing_codex
-from no_window import KWARGS as NO_WINDOW
 
 DEFAULT_MODEL = "gemini-4-neon-medium"
 DEFAULT_REVIEW_MODEL = "gemini-4-neon-low"
@@ -56,10 +55,10 @@ def preflight() -> str:
     else:
         fallback = pathlib.Path.home() / ".local" / "bin" / "agy"
         if not fallback.is_file() or not os.access(fallback, os.X_OK):
-            raise ValueError("Antigravity CLI (agy) was not found on the KiCad machine")
+            raise ValueError("Antigravity CLI (agy) was not found on this host")
         binary = fallback
     try:
-        proc = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=15, **NO_WINDOW)
+        proc = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"Cannot inspect the Antigravity CLI (agy): {error}") from error
     help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -354,7 +353,7 @@ def _step_summary(event: dict) -> str:
         return ""
     if tool == "run_command":
         cmd = str(((step.get("tool_info") or {}).get("parameters") or {}).get("CommandLine") or "").strip()
-        for name in ("kicad_lay.py", "kicad_route.py", "kicad_edit.py", "mac.py"):
+        for name in ("kicad_lay.py", "kicad_edit.py", "linux_screen.py"):
             if name in cmd:
                 return name
         return cmd.split()[0] if cmd else "run_command"

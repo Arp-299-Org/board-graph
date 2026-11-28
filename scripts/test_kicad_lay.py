@@ -12,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import kicad_lay as lay  # noqa: E402
-import kicad_route as kr  # noqa: E402
+import kicad_ipc as kr  # noqa: E402
 from kicad_route_quality import PadCopper, compass_direction  # noqa: E402
 
 
@@ -719,7 +719,6 @@ class PourAndZoneTests(unittest.TestCase):
             with self.subTest(idx=idx, raw_spec=raw_spec):
                 out = StringIO()
                 with mock.patch("sys.stdout", out), \
-                        mock.patch.object(lay.mac, "LOCAL", False), \
                         mock.patch.object(lay, "KipyLayBoard", side_effect=AssertionError("IPC should not be called")):
                     rc = lay.main(["batch", "--json", raw_spec])
                 self.assertEqual(rc, 1)

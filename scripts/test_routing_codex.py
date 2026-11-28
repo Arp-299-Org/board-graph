@@ -106,15 +106,15 @@ class CodexRoutingTests(unittest.TestCase):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "completed" if code == 0 else "failed"}}
-        route_cmd = "/bin/zsh -lc '.venv-kicad-ipc/bin/python scripts/kicad_route.py SP1.1 J1.1 --width 0.5 --pid 21'"
-        refused = shell(route_cmd, '{"ok": false, "status": "pad_entry"}', code=1)
-        closed = shell(route_cmd, '{"ok": true, "closed": true, "status": "closed"}', code=0)
-        read_script = shell("sed -n '1,20p' scripts/kicad_route.py", "#!/usr/bin/env python3")
+        lay_cmd = "/bin/bash -lc '.venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1'"
+        refused = shell(lay_cmd, '{"ok": false, "status": "pad_entry"}', code=1)
+        laid = shell(lay_cmd, '{"ok": true, "status": "laid"}', code=0)
+        read_script = shell("sed -n '1,20p' scripts/kicad_lay.py", "#!/usr/bin/env python3")
         edit = shell(".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 list --net /MOTOR_A", '{"ok": true}')
-        look = shell(".venv-kicad-ipc/bin/python scripts/mac.py look", "/tmp/look.png")
+        look = shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look", "/tmp/look.png")
         idle = shell(".venv-kicad-ipc/bin/python scripts/kicad_ipc_status.py", "idle")
         other = shell("date", "Wed Nov 18 17:40:00 MST 2026")
-        self.assertEqual(self.invoke([refused, closed, read_script, edit, look, idle, other, *self.messages()]), (True, "NOTHING"))
+        self.assertEqual(self.invoke([refused, laid, read_script, edit, look, idle, other, *self.messages()]), (True, "NOTHING"))
         self.assertEqual(self.invoke(self.messages()), (True, "NOTHING"))
         usage = routing.tokens(self.log, self.model)
         self.assertTrue(usage["complete"])
@@ -122,21 +122,21 @@ class CodexRoutingTests(unittest.TestCase):
         self.assertEqual(usage["by_model"][self.model],
                          {"input": 56, "cache_read": 144, "output": 22, "thinking": None, "cache_write": None})
         counts = routing.calls(self.log)
-        self.assertEqual((counts["route"], counts["route_closed"], counts["route_refused"]), (2, 1, 1))
-        self.assertEqual(counts["route_by_status"], {"closed": 1, "pad_entry": 1})
+        self.assertEqual((counts["lay"], counts["lay_laid"], counts["lay_refused"]), (2, 1, 1))
+        self.assertEqual(counts["lay_by_status"], {"laid": 1, "pad_entry": 1})
         self.assertEqual((counts["edit"], counts["edit_by_verb"]), (1, {"list": 1}))
         self.assertEqual((counts["look"], counts["mac"], counts["other"]), (1, 1, 2))
         self.assertTrue(counts["looked_after_edit"])
-        self.assertEqual(counts["repeats"], {route_cmd: 2})
+        self.assertEqual(counts["repeats"], {lay_cmd: 2})
 
-    def test_look_before_route_does_not_count_as_looked_after_edit(self):
+    def test_look_before_lay_does_not_count_as_looked_after_edit(self):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "completed"}}
-        look = shell(".venv-kicad-ipc/bin/python scripts/mac.py look", "/tmp/look.png")
-        closed = shell(".venv-kicad-ipc/bin/python scripts/kicad_route.py SP1.1 J1.1 --pid 21",
-                       '{"ok": true, "closed": true, "status": "closed"}')
-        self.assertEqual(self.invoke([look, closed, *self.messages()]), (True, "NOTHING"))
+        look = shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look", "/tmp/look.png")
+        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
+                     '{"ok": true, "status": "laid"}')
+        self.assertEqual(self.invoke([look, laid, *self.messages()]), (True, "NOTHING"))
         counts = routing.calls(self.log)
         self.assertEqual(counts["look"], 1)
         self.assertFalse(counts["looked_after_edit"])
@@ -145,35 +145,35 @@ class CodexRoutingTests(unittest.TestCase):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "completed"}}
-        closed = shell(".venv-kicad-ipc/bin/python scripts/kicad_route.py SP1.1 J1.1 --pid 21",
-                       '{"ok": true, "closed": true, "status": "closed"}')
+        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
+                     '{"ok": true, "status": "laid"}')
         chained = shell(
-            "/bin/zsh -lc \".venv-kicad-ipc/bin/python scripts/mac.py look 'PCB Editor'; "
+            "/bin/bash -lc \".venv-kicad-ipc/bin/python scripts/linux_screen.py look 'PCB Editor'; "
             ".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 list --net /MOTOR_A; "
             ".venv-kicad-ipc/bin/python scripts/kicad_ipc_status.py\"",
             "/tmp/look.png",
         )
-        self.assertEqual(self.invoke([closed, chained, *self.messages()]), (True, "NOTHING"))
+        self.assertEqual(self.invoke([laid, chained, *self.messages()]), (True, "NOTHING"))
         counts = routing.calls(self.log)
-        self.assertEqual((counts["route_closed"], counts["look"], counts["edit"], counts["mac"]), (1, 1, 1, 1))
+        self.assertEqual((counts["lay_laid"], counts["look"], counts["edit"], counts["mac"]), (1, 1, 1, 1))
         self.assertTrue(counts["looked_after_edit"])
 
     def test_failed_or_non_editor_look_does_not_count_as_visual_inspection(self):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "failed" if code else "completed"}}
-        closed = shell(".venv-kicad-ipc/bin/python scripts/kicad_route.py SP1.1 J1.1 --pid 21",
-                       '{"ok": true, "closed": true, "status": "closed"}')
+        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
+                     '{"ok": true, "status": "laid"}')
         cases = [
-            shell(".venv-kicad-ipc/bin/python scripts/mac.py look 'PCB Editor'", "MacError: screen locked", code=1),
-            shell(".venv-kicad-ipc/bin/python scripts/mac.py look 'PCB Editor'", "", code=0),
-            shell(".venv-kicad-ipc/bin/python scripts/mac.py look Finder", "/tmp/look.png\n100 x 100 px of window #9 (Finder: Desktop)", code=0),
-            shell(".venv-kicad-ipc/bin/python scripts/mac.py look '#9'", "/tmp/look.png\n100 x 100 px of window #9 (Finder: Desktop)", code=0),
+            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look 'PCB Editor'", "ScreenError: locked", code=1),
+            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look 'PCB Editor'", "", code=0),
+            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look Other", "/tmp/look.png\n100 x 100 px of window #9 (Other: Desktop)", code=0),
+            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#9'", "/tmp/look.png\n100 x 100 px of window #9 (Other: Desktop)", code=0),
         ]
         for bad_look in cases:
             with self.subTest(bad_look=bad_look["item"]["command"]):
                 self.log.unlink(missing_ok=True)
-                self.assertEqual(self.invoke([closed, bad_look, *self.messages()]), (True, "NOTHING"))
+                self.assertEqual(self.invoke([laid, bad_look, *self.messages()]), (True, "NOTHING"))
                 counts = routing.calls(self.log)
                 self.assertEqual(counts["look"], 0)
                 self.assertFalse(counts["looked_after_edit"])
@@ -182,31 +182,31 @@ class CodexRoutingTests(unittest.TestCase):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "completed"}}
-        closed = shell(".venv-kicad-ipc/bin/python scripts/kicad_route.py SP1.1 J1.1 --pid 21",
-                       '{"ok": true, "closed": true, "status": "closed"}')
+        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
+                     '{"ok": true, "status": "laid"}')
         other_board = shell(
-            ".venv-kicad-ipc/bin/python scripts/mac.py look '#99'",
+            ".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#99'",
             "/tmp/look.png\n1200 x 800 px of window #99 (PCB Editor: other_board \u2014 PCB Editor); 1 px = 1.000 points.",
         )
         right_board = shell(
-            ".venv-kicad-ipc/bin/python scripts/mac.py look '#21'",
+            ".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
             "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: *motor_board_v1 [Read Only] \u2014 PCB Editor); 1 px = 1.000 points.",
         )
-        self.assertEqual(self.invoke([closed, other_board, *self.messages()]), (True, "NOTHING"))
+        self.assertEqual(self.invoke([laid, other_board, *self.messages()]), (True, "NOTHING"))
         self.assertFalse(routing.calls(self.log, board_stem="motor_board_v1")["looked_after_edit"])
         self.log.unlink(missing_ok=True)
-        self.assertEqual(self.invoke([closed, right_board, *self.messages()]), (True, "NOTHING"))
+        self.assertEqual(self.invoke([laid, right_board, *self.messages()]), (True, "NOTHING"))
         self.assertTrue(routing.calls(self.log, board_stem="motor_board_v1")["looked_after_edit"])
 
-    def test_ad_hoc_python_wrapper_around_kicad_route_or_kipy_is_flagged(self):
+    def test_ad_hoc_python_wrapper_around_kipy_or_ipc_is_flagged(self):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "completed"}}
         for cmd in (
-            "/bin/zsh -lc \"PYTHONPATH=scripts python - <<'PY'\nimport kicad_route as r\nr.main()\nPY\"",
-            "/bin/zsh -lc 'PYTHONPATH=scripts /Users/builder/demo-board/.venv-kicad-ipc/bin/python /tmp/motorwidthroute.py'",
-            "/bin/zsh -lc 'python3 -c \"from kipy import KiCad\"'",
-            "/bin/zsh -lc 'python3 -c \"import kicad_lay\"'",
+            "/bin/bash -lc \"PYTHONPATH=scripts python - <<'PY'\nimport kicad_ipc as r\nPY\"",
+            "/bin/bash -lc 'PYTHONPATH=scripts /opt/board-graph/.venv-kicad-ipc/bin/python /tmp/motorwidthroute.py'",
+            "/bin/bash -lc 'python3 -c \"from kipy import KiCad\"'",
+            "/bin/bash -lc 'python3 -c \"import kicad_lay\"'",
         ):
             with self.subTest(cmd=cmd):
                 self.log.unlink(missing_ok=True)
@@ -222,7 +222,7 @@ class CodexRoutingTests(unittest.TestCase):
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route J1.1 J2.1", '{"ok": false, "status": "drc_failed"}', code=1),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 delete abc && .venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 batch --stdin", '{"ok": true, "verb": "delete", "status": "done"}\n{"ok": true, "status": "laid"}'),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py batch --help; .venv-kicad-ipc/bin/python scripts/kicad_lay.py route --help", "usage: kicad_lay.py batch [-h]"),
-            shell(".venv-kicad-ipc/bin/python scripts/mac.py look '#21'",
+            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
                   "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: motor [Read Only] \u2014 PCB Editor); 1 px = 1.000 points."),
             *self.messages(),
         ]
@@ -290,7 +290,7 @@ class CodexRoutingTests(unittest.TestCase):
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 zones", '{"ok": true, "verb": "zones", "status": "ok"}'),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 pour --layer In1.Cu --net GND --board-outline", '{"ok": true, "verb": "pour", "status": "laid"}'),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 delete-zones z-1", '{"ok": true, "verb": "delete-zones", "status": "deleted"}'),
-            shell(".venv-kicad-ipc/bin/python scripts/mac.py look '#21'",
+            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
                   "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: motor [Read Only] \u2014 PCB Editor); 1 px = 1.000 points."),
             *self.messages(),
         ]
@@ -298,49 +298,6 @@ class CodexRoutingTests(unittest.TestCase):
         ed_counts = routing.calls(self.log, board_stem="motor")
         self.assertEqual((ed_counts["lay"], ed_counts["lay_laid"], ed_counts["lay_refused"], ed_counts["ipc_copper_calls"]), (3, 2, 0, 2))
         self.assertTrue(ed_counts["looked_after_edit"])
-
-    def test_view_only_mac_commands_do_not_count_as_gui_copper_calls(self):
-        shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
-            "type": "command_execution", "command": command, "aggregated_output": output,
-            "exit_code": code, "status": "completed"}}
-        # IPC pour/route followed by view-only Home, pageup/pagedown, Zoom to Fit, and look:
-        view_events = [
-            shell('.venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 batch --json \'{"routes":[]}\'', '{"ok": true, "status": "laid"}'),
-            shell('.venv-kicad-ipc/bin/python scripts/mac.py keys "PCB Editor" Home', ""),
-            shell('.venv-kicad-ipc/bin/python scripts/mac.py keys "PCB Editor" pageup pagedown', ""),
-            shell('.venv-kicad-ipc/bin/python scripts/mac.py menu "PCB Editor" "View" "Zoom to Fit"', ""),
-            shell('.venv-kicad-ipc/bin/python scripts/mac.py look "PCB Editor"',
-                  '/tmp/look.png\n1600 x 800 px of window #21 (PCB Editor: motor \u2014 PCB Editor); 1 px = 1.000 points.'),
-            # Another view-only call after look must NOT clear looked_after_edit
-            shell('.venv-kicad-ipc/bin/python scripts/mac.py keys "PCB Editor" Home', ""),
-            *self.messages(),
-        ]
-        self.assertEqual(self.invoke(view_events), (True, "NOTHING"))
-        counts = routing.calls(self.log, board_stem="motor")
-        self.assertEqual((counts["mac"], counts["gui_copper_calls"], counts["ipc_copper_calls"]), (4, 0, 1))
-        self.assertTrue(counts["looked_after_edit"])
-
-        # Editing hotkeys/menus/type/mouse STILL increment gui_copper_calls and clear looked_after_edit
-        for gui_cmd in (
-            '.venv-kicad-ipc/bin/python scripts/mac.py keys "PCB Editor" x',
-            '.venv-kicad-ipc/bin/python scripts/mac.py keys "PCB Editor" v',
-            '.venv-kicad-ipc/bin/python scripts/mac.py keys "PCB Editor" cmd+z',
-            '.venv-kicad-ipc/bin/python scripts/mac.py menu "PCB Editor" "Edit" "Undo"',
-            '.venv-kicad-ipc/bin/python scripts/mac.py type "PCB Editor" "0.5"',
-            '.venv-kicad-ipc/bin/python scripts/mac.py mouse click 100 100',
-        ):
-            with self.subTest(gui_cmd=gui_cmd):
-                self.log.unlink(missing_ok=True)
-                ev = [
-                    shell('.venv-kicad-ipc/bin/python scripts/mac.py look "PCB Editor"',
-                          '/tmp/look.png\n1600 x 800 px of window #21 (PCB Editor: motor \u2014 PCB Editor); 1 px = 1.000 points.'),
-                    shell(gui_cmd, ""),
-                    *self.messages(),
-                ]
-                self.assertEqual(self.invoke(ev), (True, "NOTHING"))
-                c = routing.calls(self.log, board_stem="motor")
-                self.assertEqual(c["gui_copper_calls"], 1)
-                self.assertFalse(c["looked_after_edit"])
 
     def test_audit_commands_duration_and_passive_refusal_reasons(self):
         # 4-tuple entries still work without durations; 5-tuple entries aggregate seconds, help calls and reasons.
@@ -350,7 +307,7 @@ class CodexRoutingTests(unittest.TestCase):
             (".venv-kicad-ipc/bin/python scripts/kicad_lay.py --help", "usage: kicad_lay.py", 0, "completed", 1.25),
             (".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 batch --json '{}'",
              '{"ok": true, "status": "laid"}', 0, "completed", 6.0),
-            (".venv-kicad-ipc/bin/python scripts/kicad_route.py A.1 B.1 --pid 21",
+            (".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route A.1 B.1",
              '{"ok": false, "status": "pad_entry", "reason": "crossed edge diagonally"}', 1, "failed"),
         ]
         audited = routing.audit_commands(entries, board_stem="motor")
@@ -362,7 +319,7 @@ class CodexRoutingTests(unittest.TestCase):
             {"count": 1, "seconds": 4.5},
         )
         self.assertEqual(
-            audited["refusal_reasons"]["kicad_route: pad_entry: crossed edge diagonally"],
+            audited["refusal_reasons"]["kicad_lay: pad_entry: crossed edge diagonally"],
             {"count": 1, "seconds": 0.0},
         )
 
@@ -484,7 +441,7 @@ class V28TelemetryTests(unittest.TestCase):
 class V281AuditAndVerbTests(unittest.TestCase):
     def test_edit_verb_ignores_truncation_ellipses_and_refused_lay_keeps_looked_after_edit(self) -> None:
         look_ok = (
-            "python3 scripts/mac.py look \"PCB Editor\"",
+            "python3 scripts/linux_screen.py look \"PCB Editor\"",
             "/tmp/look.png\n1200 x 800 px of window #10 (PCB Editor: base \u2014 PCB Editor); 1 px = 1.000 points.",
             0,
             "completed",
@@ -493,7 +450,7 @@ class V281AuditAndVerbTests(unittest.TestCase):
         entries = [
             ("python3 scripts/kicad_lay.py --pid 10 batch --json '{}'", json.dumps({"status": "laid", "verb": "batch"}), 0, "completed", 1.2),
             look_ok,
-            ("python3 scripts/mac.py look \"PCB Editor\"; python3 scripts/kicad_edit.py \u2026", "/tmp/look.png", 0, "completed", 0.4),
+            ("python3 scripts/linux_screen.py look \"PCB Editor\"; python3 scripts/kicad_edit.py \u2026", "/tmp/look.png", 0, "completed", 0.4),
             ("python3 scripts/kicad_edit.py --pid 10\u2026", "{}", 0, "completed", 0.2),
             ("python3 scripts/kicad_lay.py --pid 10 batch --stdin", json.dumps({"status": "obstacle_collision", "reason": "hits via"}), 1, "failed", 0.2),
             ("python3 scripts/kicad_lay.py --pid 10 \u2026", json.dumps({"status": "bad_request", "reason": "bad"}), 1, "failed", 0.1),
@@ -514,7 +471,7 @@ class V281AuditAndVerbTests(unittest.TestCase):
 
     def test_chained_lay_orders_and_short_circuits_track_each_subcommand(self) -> None:
         look_ok = (
-            'python3 scripts/mac.py look "PCB Editor"',
+            'python3 scripts/linux_screen.py look "PCB Editor"',
             "/tmp/look.png\n1200 x 800 px of window #10 (PCB Editor: base \u2014 PCB Editor); 1 px = 1.000 points.",
             0,
             "completed",

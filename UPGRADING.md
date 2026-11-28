@@ -8,6 +8,24 @@ between your old version and the new one before upgrading to see whether any
 project-owned files need updates. A release that asks nothing of a project
 still has a section saying so.
 
+## 0.43.0
+
+Breaking platform simplification: `board-graph` now targets self-contained Linux + `Xvfb`
+VMs (Ubuntu 24.04 + KiCad 10) running boards in parallel with central monitoring via `board-graph hub`.
+
+- **Removed two-machine SSH, macOS host runtime, PowerShell runners, and GUI interactive routing:**
+  Deleted `scripts/mac.py`, `scripts/mac_keep_pace.py`, `scripts/mac_screen.sh`,
+  `scripts/launchd_job.py`, `scripts/no_window.py`, all `.ps1` runners (`scripts/kicad_run.ps1`,
+  `scripts/kicad_preflight.ps1`, `scripts/setup_kicad_ipc.ps1`, etc.), and `scripts/kicad_route.py` /
+  `scripts/kicad_hover_key.py` (`Mode: interactive` and `Mode: hybrid`).
+- **Consolidated Linux runtime & `Mode: ipc`:** Added `scripts/linux_screen.py` (X11/Xvfb window
+  inspection via `xdotool` and ImageMagick `import`) and `scripts/kicad_runner.py` (guarded POSIX
+  live/offline KiCad script runner). Consolidated shared IPC helpers into `scripts/kicad_ipc.py`.
+- **`tools/board_graph_site.json` cleanup:** Two-machine `kicad_machine` config and optional
+  `one_machine: false` are now rejected explicitly (`scripts/site_settings.py`). Set `"one_machine": true`,
+  `checkout`, `steps`, `editor_lock`, `worktree_prefix`, `cache`, `disposable_copies`, `state_database`,
+  and optional `graph_page.address`.
+
 ## 0.42.4
 
 - Collapsed verified `6/6` self-heal strips out of both the top local row and per-VM sub-rows in

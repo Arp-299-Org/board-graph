@@ -27,7 +27,7 @@ os.environ["BOARD_GRAPH_BOARDS"] = str(pathlib.Path(__file__).resolve().parent /
 import board_graph  # noqa: E402
 import board_graph_actions  # noqa: E402
 import board_graph_codex  # noqa: E402
-import mac  # noqa: E402
+import board_graph_view  # noqa: E402
 import site_settings  # noqa: E402
 import tidy  # noqa: E402
 from board_graph import (DONE, Graph, State, checkout_problems, checks, git_text, hash_at, hash_path,  # noqa: E402
@@ -36,7 +36,6 @@ import boards  # noqa: E402
 from board_graph_actions import ACTIONS, COMMANDS, LATER, Action, refs  # noqa: E402
 from board_graph_tool import MANIFEST  # noqa: E402
 from kicad_sexp import child, children  # noqa: E402
-from no_window import KWARGS as NO_WINDOW_KWARGS  # noqa: E402
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 # The graph fixture (with its side tracks, framework list and open issues), kept with the tests so every checkout
@@ -45,16 +44,13 @@ FIXTURE_GRAPH = SCRIPTS / "fixtures" / "board_graph.json"
 
 
 def no_network(*args, **kwargs):
-    raise AssertionError("a test reached for the real tidy, the Mac or GitHub")
+    raise AssertionError("a test reached for the real tidy or GitHub")
 
 
-# No test touches this repository's branches, the Mac or GitHub: each passes its own stand-ins.
+# No test touches this repository's branches or GitHub: each passes its own stand-ins.
 board_graph.run_tidy = no_network
 board_graph.pull_request_view = no_network
 board_graph.open_pull_requests = no_network
-board_graph.remote_call = no_network  # the SSH round trip to the Mac's database
-board_graph.mac_checkout = no_network  # on the Mac, the live database: every test names its own with --state
-tidy.mac_status = no_network
 
 PULLS = [
     {"number": 90, "title": "Nothing names it", "headRefName": "x", "isDraft": False, "url": "u90",
@@ -401,7 +397,7 @@ class PositionTests(unittest.TestCase):
             self.assertEqual(board_graph.main(["check"]), 0)
             self.assertEqual(board_graph.main(["graph"]), 0)
         self.assertIn("Board: before Inventory (auto), the track's start", full)
-        self.assertIn("Mac: not reached (offline)", full)
+        self.assertIn("GitHub: fetch failed (offline)", full)
         # The default reads this checkout and the database; the stand-in kept nothing, so the rest is not read.
         self.assertIn("Workspace, quick read (`where --full` reads it all now):", quick)
         self.assertIn("  Here, main at abc12345 (C:/demo): level with GitHub's main\n", quick)
@@ -1348,7 +1344,7 @@ class NextTests(unittest.TestCase):
         self.assertIn("    test_issue (nets /X): the test's own issue, in full\n", text)
         self.assertIn("Its files go on a branch and a pull request (board files; the owner merges): board/demo.kicad_pcb",
                       text)
-        self.assertIn("  Start it: py -3 scripts/board_graph.py next --track board --by <owner | agent:name>", text)
+        self.assertIn("  Start it: python3 scripts/board_graph.py next --track board --by <owner | agent:name>", text)
         text = board_graph.brief(self.graph, self.state, "automation", root=self.root)
         self.assertIn("  on Framework (off the board path), a list: no outcome recorded yet\n  Task: Connect", text)
         self.assertIn("    docs/PRODUCT_TRUTH.md (missing here)\n    docs/BOARD_PIPELINE_CONTRACT.md (missing here)", text)
@@ -2004,17 +2000,6 @@ class MergeTests(unittest.TestCase):
         self.assertIn("has uncommitted changes to files a node owns: board/demo.kicad_pro", err)
         self.assertEqual((self.state.attempts(), self.state.upkeeps()[-1]["outcome"]), ([], "refused"))
 
-    def test_a_mac_that_is_not_reached_is_a_note_and_next_goes_on(self):
-        self.ask()
-        self.merged()
-        self.tidy_result["mac"] = "ssh failed: Connection timed out"
-        code, out, err = self.step()
-        self.assertEqual(code, 0, err)
-        self.assertIn("  Mac: skipped (ssh failed: Connection timed out)", out)
-        self.assertIn("The Mac was not brought current; next goes on", out)
-        self.assertEqual(self.state.upkeeps()[-1]["mac"], "ssh failed: Connection timed out")
-        self.assertEqual(self.state.position(self.graph, "board"), "bom")
-
     def test_a_pull_request_closed_without_a_merge_needs_a_person(self):
         self.ask()
         self.pr["state"] = "CLOSED"
@@ -2074,9 +2059,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(problems[0], "main here (no checkout is on it) has diverged from GitHub's main: "
                                       "2 commit(s) behind and 1 ahead")
         self.assertRegex(problems[1], r"^this checkout \(.+pc\) is 2 commit\(s\) behind")
-        view = workspace(self.graph, self.state, self.work.pc, github=no_network, mac_status=lambda: {
-            "branch": "main", "behind": 0, "ahead": 0, "head": "abc1234", "tidy_pending": [], "notes": []},
-                         list_pull_requests=lambda root: [])
+        view = workspace(self.graph, self.state, self.work.pc, github=no_network, list_pull_requests=lambda root: [])
         text = "\n".join(board_graph.render_workspace(view))
         self.assertIn("(no checkout is on it): 2 commit(s) behind and 1 ahead of GitHub's main", text)
         self.assertIn("Here, this checkout (no branch) at", text)
@@ -2177,10 +2160,7 @@ class WorkspaceTests(unittest.TestCase):
         self.work.stop()
         self.directory.cleanup()
 
-    def unreachable(self):
-        raise mac.MacError("ssh failed: no route to host")
-
-    def test_where_reports_checkouts_tidy_pending_the_mac_and_the_pull_request(self):
+    def test_where_reports_checkouts_tidy_pending_and_the_pull_request(self):
         # A branch pushed under its own name and merged on GitHub, its worktree still here: tidy has work left.
         done = self.work.base / "done"
         git_text(self.work.pc, "worktree", "add", "-q", "-b", "done", str(done))
@@ -2199,21 +2179,19 @@ class WorkspaceTests(unittest.TestCase):
                root=self.work.pc, pull_request=84, then="pass", github=lambda number: pr)
         pr["headRefOid"] = "f" * 40
         view = workspace(self.graph, self.state, self.work.pc, github=lambda number: pr,
-                         mac_status=self.unreachable, list_pull_requests=lambda root: [])
+                         list_pull_requests=lambda root: [])
         [main] = view["here"]["checkouts"]
         self.assertEqual((main["branch"], main["this"], main["behind"], main["ahead"], main["dirty_owned"]),
                          ("main", True, 2, 0, []))
         [pending] = view["here"]["tidy_pending"]
         self.assertEqual(pending["branch"], "done")
         self.assertRegex(pending["kept"], r"it was used \d+ min ago")  # committed in just now: tidy keeps it for an hour
-        self.assertEqual(view["mac"], {"reached": False, "error": "ssh failed: no route to host"})
         [question] = view["merge_questions"]
         self.assertEqual((question["pull_request"], question["state"], question["draft"], question["checks"],
                           question["head_moved"]), (84, "open", True, "running (validate)", True))
         text = render(dict(where(self.graph, self.state), workspace=view))
         for line in ("  Here, main at", "2 commit(s) behind GitHub's main",
                      "  Here, tidy pending: done is merged and still holds",
-                     "  Mac: not reached (ssh failed: no route to host)",
                      "  Pull request 84 (schematic waits on its merge, then pass): open, draft; checks running "
                      "(validate); its head moved since the question"):
             self.assertIn(line, text)
@@ -2222,8 +2200,7 @@ class WorkspaceTests(unittest.TestCase):
 
         # The full read is kept in the database under this machine's name, and the quick read carries it, saying
         # from when. It reads this checkout now with no fetch (GitHub's main has moved on since: still 2 behind,
-        # not 3), and it asks neither the Mac nor GitHub (both stand-ins are gone; the real ones refuse in every
-        # test).
+        # not 3), and it asks neither tidy nor GitHub (the real ones refuse in every test).
         kept = self.state.last_full_read(board_graph.MACHINE)
         self.assertEqual((kept["at"], kept["read_on"]), (view["at"], board_graph.MACHINE))
         self.work.push_to_main({"docs/later.md": "later\n"}, "a commit after the full read")
@@ -2245,9 +2222,6 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("its head moved since the question (" + head[:8] + ", now ffffffff)" + since + "\n", text)
         self.assertIn("  Carried from the last full read, under a minute ago: each line ending \"as of\" that time",
                       text)
-        mac_line = ("  Mac: this machine, above\n" if sys.platform == "darwin" else
-                    f"  Mac: not reached (ssh failed: no route to host){since}\n")
-        self.assertIn(mac_line, text)
         # Tidy's rule: every branch whose tip is in origin/main counts, pushed under its own name or not.
         git_text(self.work.pc, "branch", "-q", "--track", "fresh", "origin/main")
         self.assertEqual(tidy.merged_branches(cwd=self.work.pc), {"done", "fresh"})
@@ -2264,7 +2238,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_the_full_read_lists_open_pull_requests_and_each_machine_keeps_its_own(self):
         self.state.append(self.graph, "board", "inventory", "pass", "decisions", "agent:test",
                           "seeded; pull request 90 is unrelated here")
-        view = workspace(self.graph, self.state, self.work.pc, github=no_network, mac_status=self.unreachable,
+        view = workspace(self.graph, self.state, self.work.pc, github=no_network,
                          list_pull_requests=lambda root: PULLS)
         found = {pr["number"]: pr for pr in view["pull_requests"]["open"]}
         self.assertEqual(list(found), [85, 90])
@@ -2285,7 +2259,7 @@ class WorkspaceTests(unittest.TestCase):
         text = "\n".join(board_graph.render_workspace(quick))
         self.assertIn(f"  Open pull request 90 (x): checks no checks; inventory names it (as of {board_graph.stamp(view['at'])})",
                       text)
-        failed = workspace(self.graph, self.state, self.work.pc, github=no_network, mac_status=self.unreachable,
+        failed = workspace(self.graph, self.state, self.work.pc, github=no_network,
                            list_pull_requests=lambda root: (_ for _ in ()).throw(ValueError("gh pr list: offline")))
         self.assertEqual(failed["pull_requests"], {"open": [], "error": "gh pr list: offline"})
         self.assertIn("  Open pull requests: GitHub did not say (gh pr list: offline)",
@@ -2306,9 +2280,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn(line, text)
         self.assertNotIn("tidy pending: not read", text)
         self.assertNotIn("as of", text)
-        if sys.platform != "darwin":
-            self.assertIn("  Mac: not read", text)
-        view = workspace(self.graph, self.state, self.work.pc, github=no_network, mac_status=self.unreachable,
+        view = workspace(self.graph, self.state, self.work.pc, github=no_network,
                          list_pull_requests=lambda root: [])
         quick = board_graph.quick_workspace(self.graph, self.state, side)
         main, this = quick["here"]["checkouts"]
@@ -2318,78 +2290,46 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(f"level with GitHub's main (as of {board_graph.stamp(view['at'])})", text)
         self.assertIn("1 commit(s) ahead of GitHub's main\n", text)
 
-    def test_the_mac_as_tidy_sees_it(self):
-        status = {"branch": "main", "behind": 2, "ahead": 0, "head": "abc1234",
-                  "tidy_pending": [{"path": "/Users/builder/demo-x", "branch": "x"}], "notes": ["Mac: kept y"]}
-        view = workspace(self.graph, self.state, self.work.pc, github=no_network, mac_status=lambda: status,
-                         list_pull_requests=lambda root: [])
-        self.assertTrue(view["mac"]["reached"])
-        text = "\n".join(board_graph.render_workspace(view))
-        self.assertIn("  Mac, main at abc1234: 2 commit(s) behind GitHub's main", text)
-        self.assertIn("  Mac, tidy pending: x is merged and still holds /Users/builder/demo-x", text)
-        self.assertIn("  Mac: kept y", text)
-        status["tidy_pending"] = [{"path": "/Users/builder/demo-loose", "branch": tidy.NO_BRANCH},
-                                  {"path": "/private/tmp/demo-copy", "branch": None}]
-        text = "\n".join(board_graph.render_workspace(dict(view, mac=dict(status, reached=True))))
-        self.assertIn("  Mac, tidy pending: a worktree on no branch has nothing main lacks and still holds "
-                      "/Users/builder/demo-loose", text)
-        self.assertIn("  Mac, tidy pending: /private/tmp/demo-copy is a disposable copy nothing has used for an hour", text)
-
 
 class OneDatabaseTests(unittest.TestCase):
-    """One database, on the Mac: place() names it from the PC and on the Mac; from the PC a Remote reaches it over
-    SSH (a stand-in here, running serve on a database of its own), one round trip per write and reads from the copy;
-    the Mac imports its records and refreshes the page on each write; a Mac that does not answer refuses with
-    nothing written anywhere."""
-
-    MAC_WORDS = "builder@kicad-host:~/demo-board/logs/board-graph/state.sqlite3"
+    """One local database on the Linux VM: place() resolves main_checkout unless --state or BOARD_GRAPH_STATE names another."""
 
     def setUp(self):
         self.graph = Graph(FIXTURE_GRAPH)
         self.directory = tempfile.TemporaryDirectory()
         self.base = pathlib.Path(self.directory.name)
-        self.mac = self.base / "mac"  # the Mac's main checkout: the database, the records it imports, the page's folder
-        self.mac_state = self.mac / "logs/board-graph/state.sqlite3"
-        self.mac_records = self.mac / "tools/board_graph_records"
-        self.mac_view = self.mac / "tools/board_graph_view"
-        self.pc_records = self.base / "pc/tools/board_graph_records"  # the PC checkout's record files
-        for folder in (self.mac_records, self.mac_view, self.pc_records):
+        self.home = self.base / "home"
+        self.home_state = self.home / "logs/board-graph/state.sqlite3"
+        self.home_records = self.home / "tools/board_graph_records"
+        self.home_view = self.home / "tools/board_graph_view"
+        for folder in (self.home_records, self.home_view):
             folder.mkdir(parents=True)
-        self.calls = []
-        self.landed = []  # what record would commit and push: (root, paths, message); no test touches git here
+        self.landed = []
 
         def fake_land(root, paths, message):
             self.landed.append((root, list(paths), message))
             return "committed abc1234 on main and pushed to origin"
 
-        for patcher in (mock.patch.object(board_graph, "remote_call", self.fake_ssh), mock.patch.object(mac, "LOCAL", False),
-                        mock.patch.object(board_graph, "land", fake_land), mock.patch.dict(os.environ),
-                        mock.patch.object(board_graph, "ACTIONS", {}),  # inventory's script is not connected here
+        for patcher in (mock.patch.object(board_graph.site_settings, "main_checkout", lambda r=None: str(self.home)),
+                        mock.patch.object(board_graph_view, "told", lambda *a, **k: None),
+                        mock.patch.object(board_graph, "land", fake_land),
+                        mock.patch.dict(os.environ),
+                        mock.patch.object(board_graph, "ACTIONS", {}),
                         mock.patch.object(board_graph, "bring_current", lambda *a, **k: True),
                         mock.patch.object(board_graph.board_heal, "check_tool_heal_gate", return_value=None)):
             patcher.start()
             self.addCleanup(patcher.stop)
         os.environ.pop(board_graph.STATE_ENV, None)
-        self.argv = ["--records", str(self.pc_records)]
+        self.argv = ["--records", str(self.home_records)]
 
     def tearDown(self):
         self.directory.cleanup()
 
-    def fake_ssh(self, request_text):
-        """The SSH round trip, without a Mac: serve runs in another process on the Mac's stand-in database."""
-        self.calls.append(json.loads(request_text)["op"])
-        done = subprocess.run([sys.executable, str(SCRIPTS / "board_graph.py"), "--state", str(self.mac_state),
-                               "--records", str(self.mac_records), "--view", str(self.mac_view), "serve"],
-                              input=request_text.encode("utf-8"), capture_output=True, **NO_WINDOW_KWARGS)
-        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
-        return json.loads(done.stdout)
-
-    def on_mac(self):
-        """The Mac's database, opened as the Mac opens it."""
-        return State(self.mac_state, self.mac_records)
+    def db(self):
+        return State(self.home_state, self.home_records)
 
     def view(self):
-        return json.loads((self.mac_view / "view.json").read_text(encoding="utf-8"))
+        return json.loads((self.home_view / "view.json").read_text(encoding="utf-8"))
 
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -2397,22 +2337,16 @@ class OneDatabaseTests(unittest.TestCase):
             code = board_graph.main([*self.argv, *argv])
         return code, out.getvalue(), err.getvalue()
 
-    def test_place_names_the_macs_database_from_the_pc_and_on_the_mac_and_another_only_when_named(self):
-        here = board_graph.place(root=self.base, environ={})
-        self.assertEqual(here, {"path": self.MAC_WORDS, "how": "ssh", "imports": None, "view": None})
+    def test_place_names_the_local_database_and_another_only_when_named(self):
+        here = board_graph.place(root=self.base / "worktree", environ={})
+        self.assertEqual(here, {"path": self.home_state, "how": "local", "imports": self.home_records,
+                                "view": self.home_view})
         self.assertEqual(board_graph.place(view=self.base / "v", root=self.base, environ={})["view"], self.base / "v")
-        self.assertEqual(board_graph.database_line(here),
-                         f"State: {self.MAC_WORDS}, the one database, on the Mac over SSH")
-        with mock.patch.object(mac, "LOCAL", True), mock.patch.object(board_graph, "mac_checkout", lambda: self.mac):
-            there = board_graph.place(root=self.base / "worktree", environ={})
-            self.assertEqual(there, {"path": self.mac_state, "how": "mac", "imports": self.mac_records,
-                                     "view": self.mac_view})
-            self.assertEqual(board_graph.place(records=self.pc_records, root=self.base, environ={})["imports"],
-                             self.pc_records)
-        self.assertEqual(board_graph.database_line(there), f"State: {self.mac_state}, the one database, on this Mac")
+        self.assertEqual(board_graph.database_line(here), f"State: {self.home_state}, the one database")
         odd = self.base / "odd.sqlite3"
         named = board_graph.place(root=self.base, environ={board_graph.STATE_ENV: str(odd)})
-        self.assertEqual(named, {"path": odd, "how": board_graph.STATE_ENV, "imports": self.base / "tools/board_graph_records",
+        self.assertEqual(named, {"path": odd, "how": board_graph.STATE_ENV,
+                                 "imports": self.base / "tools/board_graph_records",
                                  "view": None, "named": board_graph.STATE_ENV})
         given = board_graph.place(self.base / "given.sqlite3", view=self.base / "v", root=self.base,
                                   environ={board_graph.STATE_ENV: str(odd)})
@@ -2420,137 +2354,68 @@ class OneDatabaseTests(unittest.TestCase):
         self.assertEqual(board_graph.database_line(named), f"State: {odd}, named by {board_graph.STATE_ENV}")
         self.assertEqual(board_graph.database_line(given), f"State: {self.base / 'given.sqlite3'}, named by --state")
 
-    def test_origin_command_preserves_default_remote_mac_and_explicit_scratch_selection(self):
-        remote_place = board_graph.place(root=self.base, environ={})
-        remote = board_graph.open_state(remote_place, self.pc_records)
-        self.assertNotIn("--state", board_graph.origin_command(self.graph, remote, self.base))
-        with mock.patch.object(mac, "LOCAL", True), mock.patch.object(board_graph, "mac_checkout", lambda: self.mac):
-            live_place = board_graph.place(root=self.base, environ={})
-            live = board_graph.open_state(live_place, self.pc_records)
-            self.assertNotIn("--state", board_graph.origin_command(self.graph, live, self.base))
+    def test_origin_command_preserves_default_local_and_explicit_scratch_selection(self):
+        live_place = board_graph.place(root=self.base, environ={})
+        live = board_graph.open_state(live_place, self.home_records)
+        self.assertNotIn("--state", board_graph.origin_command(self.graph, live, self.base))
         scratch = self.base / "scratch.sqlite3"
-        scratch_place = board_graph.place(scratch, self.pc_records, root=self.base, environ={})
-        selected = board_graph.open_state(scratch_place, self.pc_records)
+        scratch_place = board_graph.place(scratch, self.home_records, root=self.base, environ={})
+        selected = board_graph.open_state(scratch_place, self.home_records)
         command = board_graph.origin_command(self.graph, selected, self.base)
         self.assertIn("--state", command)
         self.assertIn(str(scratch), command)
 
-    def test_serve_view_keeps_explicit_scratch_selection_but_omits_default_mac_state(self):
-        state = State(self.mac_state, self.mac_records)
-        attempt, _, _ = state.open_work(self.graph, "inventory", "agent:test", "fixture", {}, str(self.base), launch=True)
-        record(self.graph, state, "inventory", "more_work", "agent:test", "saved", (), root=self.base,
-               attempt_id=attempt["run_id"])
-        state.finish_launch(attempt["run_id"], "stopped", True)
-        for how, expected in (("--state", True), ("mac", False)):
-            location = {"path": self.mac_state, "how": how, "imports": self.mac_records, "view": self.mac_view}
-            answer = board_graph.serve({"op": "keep_tokens", "args": {"run_id": attempt["run_id"], "tokens": 1}},
-                                       location, self.mac_records)
-            self.assertNotIn("error", answer)
-            launch = self.view()["where"]["tracks"][0]["launches"][0]
-            self.assertEqual("--state" in launch["ack_command"], expected)
-            if expected:
-                self.assertIn(str(self.mac_state), launch["ack_command"])
-
-    def test_reconnect_recovers_the_exact_export_after_a_committed_reply_was_lost(self):
-        def lose_reply(request):
-            answer = self.fake_ssh(request)
-            if json.loads(request)["op"].endswith("append") and "error" not in answer:
-                raise mac.MacError("lost after commit")
-            return answer
-        with mock.patch.object(board_graph, "remote_call", lose_reply):
-            code, _, err = self.cli("record", "inventory", "more_work", "--by", "agent:pc", "--note", "observed")
-        self.assertEqual(code, 1)
-        self.assertIn("acknowledgment", err)
-        self.assertEqual(len(self.on_mac().transitions()), 1)
-        self.assertEqual(list(self.pc_records.glob("*.json")), [])
-        self.cli("where")
-        row, = self.on_mac().transitions()
-        self.assertEqual(json.loads((self.pc_records / row["record_name"]).read_bytes()), json.loads(board_graph.record_text(row)))
-
-    def test_from_the_pc_every_command_reaches_the_macs_database_one_round_trip_per_write(self):
-        # where: one round trip, the copy; it says which database it read.
+    def test_every_command_uses_the_local_database_and_refreshes_the_view(self):
         code, out, err = self.cli("where")
-        self.assertEqual((code, err, self.calls), (0, "", ["read"]))
-        self.assertIn(f"State: {self.MAC_WORDS}, the one database, on the Mac over SSH", out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"State: {self.home_state}, the one database", out)
         self.assertIn("Board: before Inventory (auto), the track's start", out)
-        self.assertFalse(self.mac_state.with_name("workspace.json").exists())
-        # next: the attempt opens on the Mac, under its lock, and the Mac's page shows it at once.
-        self.calls.clear()
         code, out, err = self.cli("next", "--by", "agent:pc", "--note", "reading")
-        wire_prefix = "approval_" if Graph().data.get("approval_mode") == "enforce" else ""
-        self.assertEqual((code, err, self.calls), (2, "", ["read", wire_prefix + "open_work"]))
+        self.assertEqual((code, err), (2, ""))
         self.assertIn("Inventory is on: working since", out)
         self.assertNotIn("--state", next(line for line in out.splitlines() if line.startswith("  Close it:")))
-        [held] = self.on_mac().attempts(open_only=True)
+        [held] = self.db().attempts(open_only=True)
         self.assertEqual((held["actor"], held["note"], held["checkout"]), ("agent:pc", "reading", str(board_graph.ROOT.resolve())))
         self.assertEqual(self.view()["state"]["nodes"]["inventory"]["attempt"]["by"], "agent:pc")
-        # Another session's next finds the card on, from the copy it read: no write is asked for.
-        self.calls.clear()
         code, out, err = self.cli("next", "--by", "agent:two")
-        self.assertEqual((code, err, self.calls), (2, "", ["read"]))
+        self.assertEqual((code, err), (2, ""))
         self.assertIn("Inventory is on: working since", out)
         self.assertIn("by agent:pc (under a minute ago): reading", out)
-        self.assertEqual(len(self.on_mac().attempts(open_only=True)), 1)
-        # record: the Mac writes the row and closes the attempt; this checkout writes the record file, named alike.
-        self.calls.clear()
+        self.assertEqual(len(self.db().attempts(open_only=True)), 1)
         code, out, err = self.cli("record", "inventory", "pass", "--attempt", held["run_id"], "--by", "agent:pc", "--note", "read cleanly",
                                   "--evidence", "tools/board_graph.json", "--tokens", "1234")
-        self.assertEqual((code, err, self.calls), (0, "", ["read", wire_prefix + "append"]))
-        # A manual thread's tokens go on the attempt its record closes, and where says them on the transition.
-        self.assertEqual([attempt["tokens"] for attempt in self.on_mac().attempts("inventory")], [1234])
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual([attempt["tokens"] for attempt in self.db().attempts("inventory")], [1234])
         self.assertIn("inventory pass -> decisions (agent:pc): read cleanly [1,234 tokens]", self.cli("where")[1])
         code, _, err = self.cli("record", "decisions", "more_work", "--by", "owner", "--note", "no thread", "--tokens", "5")
         self.assertEqual((code, err.strip()), (1, "--tokens needs an open attempt on the card to keep them on"))
         self.assertIn("closed the open attempt by agent:pc", out)
         self.assertIn("board is between inventory and decisions", out)
-        [record_file] = list(self.pc_records.glob("*.json"))
-        there = self.on_mac()
+        [record_file] = list(self.home_records.glob("*.json"))
+        there = self.db()
         [row] = there.transitions()
         self.assertEqual((row["record_name"], row["actor"], row["target"]), (record_file.name, "agent:pc", "decisions"))
         self.assertEqual(json.loads(record_file.read_text(encoding="utf-8"))["evidence"], row["evidence"])
-        self.assertEqual(list(self.mac_records.iterdir()), [])
         [held] = there.attempts("inventory")
         self.assertEqual((held["outcome"], bool(held["finished_at"])), ("pass", True))
         self.assertEqual(self.view()["where"]["tracks"][0]["position"], "decisions")
         self.assertIsNone(self.view()["state"]["nodes"]["inventory"]["attempt"])
-        # where on the PC and on the Mac agree.
-        code, from_pc, _ = self.cli("where", "--json")
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(board_graph.main(["--state", str(self.mac_state), "--records", str(self.mac_records),
-                                               "where", "--json"]), 0)
-        pc, on_mac = json.loads(from_pc), json.loads(out.getvalue())
-        self.assertEqual(pc["tracks"], on_mac["tracks"])
-        self.assertEqual((pc["database"]["how"], on_mac["database"]["how"]), ("ssh", "--state"))
-        # A record file that reached the Mac's main through git is imported when the Mac opens the database, and
-        # a record this checkout already wrote is known by its name, not imported twice.
-        shutil.copy(record_file, self.mac_records / record_file.name)
-        State(self.base / "elsewhere.sqlite3", self.mac_records).append(
+        # Importing a second record file written elsewhere advances the state when opened again.
+        State(self.base / "elsewhere.sqlite3", self.home_records).append(
             self.graph, "board", "decisions", "pass", "constraints", "owner", "came through git", export=True)
         code, out, _ = self.cli("where")
         self.assertIn("Board: between Decisions and Constraints (agent)", out)
-        self.assertEqual([row["actor"] for row in self.on_mac().transitions()], ["agent:pc", "owner"])
-        self.assertEqual(self.view()["where"]["tracks"][0]["position"], "constraints")
-        # A record file corrected on main corrects the database's note when the Mac opens it again; nothing else.
-        copied = self.mac_records / record_file.name
-        item = json.loads(copied.read_text(encoding="utf-8"))
-        item["note"] = "the words, with their spaces back"
-        copied.write_text(json.dumps(item, indent=1, sort_keys=True), encoding="utf-8")
-        self.assertEqual([(row["note"], row["actor"]) for row in self.on_mac().transitions()
-                          if row["record_name"] == record_file.name],
-                         [("the words, with their spaces back", "agent:pc")])
-        self.assertEqual(len(self.on_mac().transitions()), 2)
-        # where --full keeps its read on the Mac, and the Mac's page carries it at once.
-        this = {"path": "C:/pc", "branch": "main", "this": True, "head": "abc12345", "behind": 0, "ahead": 0,
+        # where --full keeps its read in the database and the page carries it at once.
+        this = {"path": "/vm/board", "branch": "main", "this": True, "head": "abc12345", "behind": 0, "ahead": 0,
                 "dirty_owned": []}
         full = {"at": "2026-11-06T04:00:00+00:00", "fetch_error": None, "here": {"checkouts": [this], "tidy_pending": []},
-                "mac": {"reached": False, "error": "offline"}, "merge_questions": [], "last_upkeep": None}
-        self.calls.clear()
+                "merge_questions": [], "last_upkeep": None}
         with mock.patch.object(board_graph, "checkout_here", lambda *a, **k: dict(this)), \
-                mock.patch.object(board_graph, "workspace", lambda graph, state, root=None: state.keep_full_read("pc", full) or full):
+                mock.patch.object(board_graph, "workspace", lambda graph, state, root=None: state.keep_full_read("vm", full) or full):
             code, out, err = self.cli("where", "--full")
-        self.assertEqual((code, self.calls), (0, ["read", "keep_full_read"]))
+        self.assertEqual((code, err), (0, ""))
         self.assertEqual(self.view()["workspace"]["quick"]["carried_from"], "2026-11-06T04:00:00+00:00")
-        self.assertEqual(self.on_mac().last_full_read("pc")["at"], "2026-11-06T04:00:00+00:00")
+        self.assertEqual(self.db().last_full_read("vm")["at"], "2026-11-06T04:00:00+00:00")
 
     def test_a_record_carries_itself_to_its_branch_and_one_on_another_database_stays(self):
         code, out, err = self.cli("record", "inventory", "more_work", "--by", "agent:pc", "--note", "  the words,\n said ")
@@ -2558,7 +2423,7 @@ class OneDatabaseTests(unittest.TestCase):
         self.assertTrue(out.endswith("committed abc1234 on main and pushed to origin\n"), out)
         (root, paths, message), = self.landed
         self.assertEqual(root, board_graph.ROOT)
-        self.assertEqual([p.parent for p in paths], [self.pc_records])
+        self.assertEqual([p.parent for p in paths], [self.home_records])
         self.assertTrue(paths[0].exists() and paths[0].name.endswith("-inventory-more_work.json"), paths)
         self.assertEqual(message, "Record: Inventory, more_work by agent:pc: the words, said")
         # Another database, named with --state: a test's or an experiment's record stays where it is.
@@ -2571,140 +2436,12 @@ class OneDatabaseTests(unittest.TestCase):
         self.assertEqual((code, err.getvalue(), self.landed), (0, "", []))
         self.assertNotIn("committed", out.getvalue())
 
-    def test_a_local_view_follows_the_copy_when_named_and_the_copy_is_read_only_and_goes_at_close(self):
-        local = self.base / "pc-view"
+    def test_a_local_view_follows_when_named(self):
+        local = self.base / "local-view"
         code, out, err = self.cli("--view", str(local), "next", "--by", "agent:pc")
         self.assertEqual((code, err), (2, ""))
         self.assertEqual(json.loads((local / "view.json").read_text(encoding="utf-8"))["state"]["nodes"]["inventory"]
                          ["attempt"]["by"], "agent:pc")
-        remote = board_graph.Remote(self.MAC_WORDS, self.pc_records)
-        self.assertTrue(remote.copy_path.exists())
-        self.assertEqual([a["actor"] for a in remote.attempts(open_only=True)], ["agent:pc"])
-        with contextlib.closing(remote.connect()) as db, self.assertRaises(sqlite3.OperationalError):
-            db.execute("DELETE FROM attempts")
-        with self.assertRaises(RuntimeError):
-            with remote.writing():
-                pass
-        remote.close()
-        self.assertFalse(remote.copy_path.exists())
-
-    def test_the_mac_not_answering_refuses_in_one_line_and_writes_nothing(self):
-        def down(request_text):
-            raise mac.MacError("ssh failed: no route to host")
-
-        with mock.patch.object(board_graph, "remote_call", down):
-            code, out, err = self.cli("where")
-            self.assertEqual((code, out), (1, ""))
-            self.assertEqual(err, f"where: the graph's database is on the Mac ({self.MAC_WORDS}) and the Mac did not "
-                                  "answer (ssh failed: no route to host); it was not read\n")
-            code, out, err = self.cli("record", "inventory", "pass", "--by", "agent:pc", "--note", "n",
-                                      "--evidence", "tools/board_graph.json")
-            self.assertEqual((code, out), (1, ""))
-            self.assertEqual(err, f"record: the graph's database is on the Mac ({self.MAC_WORDS}) and the Mac did not "
-                                  "answer (ssh failed: no route to host); nothing was written, here or there\n")
-            code, out, err = self.cli("next", "--by", "agent:pc")
-            self.assertEqual((code, err.split(":")[0]), (1, "next"))
-            code, out, err = self.cli("next")
-            self.assertEqual((code, err.split(":")[0]), (1, "next"))
-        self.assertEqual(list(self.pc_records.iterdir()), [])
-        self.assertFalse(self.mac_state.exists())
-        self.assertFalse(list(self.base.rglob("*.sqlite3")))
-        # The Mac going away between the read and the write: the record file is not written either.
-        answers = [self.fake_ssh]
-
-        def flaky(request_text):
-            if json.loads(request_text)["op"] != "read":
-                raise mac.MacError("the Mac did not finish within 60 s")
-            return answers[0](request_text)
-
-        with mock.patch.object(board_graph, "remote_call", flaky):
-            code, out, err = self.cli("record", "inventory", "pass", "--by", "agent:pc", "--note", "n",
-                                      "--evidence", "tools/board_graph.json")
-        self.assertEqual((code, out), (1, ""))
-        self.assertIn("Mac write acknowledgment missing for append", err)
-        self.assertEqual(list(self.pc_records.iterdir()), [])
-        self.assertEqual(self.on_mac().transitions(), [])
-        # serve itself refuses what it does not know, and an error there is the same error here.
-        where_from = board_graph.place(self.mac_state, self.mac_records, None, self.base, {})
-        answer = board_graph.serve({"op": "drop_tables"}, where_from, self.mac_records)
-        self.assertEqual(answer["error"], {"type": "ValueError", "message": "serve does not know the operation 'drop_tables'"})
-        answer = board_graph.serve({"op": "append", "graph": self.graph.data,
-                                    "args": {"track": "board", "node": "decisions", "outcome": "pass", "target": "x",
-                                             "actor": "a", "note": "n"}}, where_from, self.mac_records)
-        self.assertEqual(answer["error"], {"type": "ValueError", "message": "unknown target x"})
-        answer = board_graph.serve({"op": "read"}, where_from, self.mac_records)
-        self.assertIsNone(answer["result"])
-        copy = self.base / "copy.sqlite3"
-        copy.write_bytes(base64.b64decode(answer["copy"]))
-        self.assertEqual(State(copy, self.base / "no-records").transitions(), [])
-        with mock.patch.object(board_graph, "remote_call", lambda text: {"error": {"type": "OperationalError",
-                                                                                   "message": "database is locked"}}):
-            code, out, err = self.cli("where")
-        self.assertEqual(code, 1)
-        self.assertIn(f"the state database {self.MAC_WORDS} did not answer (database is locked)", err)
-
-    def test_where_refreshes_mac_from_live_keep_pace_status_over_ssh(self):
-        old_full = {
-            "at": "2026-11-10T01:00:00+00:00",
-            "fetch_error": None,
-            "here": {"checkouts": [], "tidy_pending": []},
-            "mac": {
-                "reached": True, "branch": "main", "head": "old1234", "behind": 7, "ahead": 0,
-                "tidy_pending": [{"path": "/Users/builder/demo-old", "branch": "old-branch"}],
-                "notes": ["Mac: kept stale"],
-                "keep_pace": {"at": "2026-11-10T00:59:00Z", "by": "push", "result": "held",
-                              "said": "held earlier"},
-            },
-            "merge_questions": [],
-            "last_upkeep": None,
-        }
-        self.on_mac().keep_full_read(board_graph.MACHINE, old_full)
-        kp_dir = self.mac / "logs" / "mac-keep-pace"
-        kp_dir.mkdir(parents=True, exist_ok=True)
-        kp_status = {
-            "at": "2026-11-21T06:32:50Z", "by": "tidy", "result": "level",
-            "said": "main is level with GitHub's main", "head": "983061a5",
-            "branch": "main", "behind": 0, "ahead": 0, "pending": [],
-        }
-        (kp_dir / "status.json").write_text(json.dumps(kp_status), encoding="utf-8")
-        this = {"path": "C:/pc", "branch": "main", "this": True, "head": "983061a5", "behind": 0, "ahead": 0,
-                "dirty_owned": []}
-        self.calls.clear()
-        with (mock.patch.object(mac, "ONE_MACHINE", False),
-              mock.patch.object(board_graph, "checkout_here", lambda *a, **k: dict(this)),
-              mock.patch.object(board_graph, "branches_here", lambda *a, **k: {"tidy_pending": [], "not_on_main": []})):
-            code, out, err = self.cli("where")
-        self.assertEqual((code, err, self.calls), (0, "", ["read"]))
-        self.assertIn("  Mac, main at 983061a5: level with GitHub's main (as of 2026-11-21T06:32:50Z, keep-pace)", out)
-        self.assertIn("  Mac, keep-pace: last run 2026-11-21T06:32:50Z by tidy", out)
-        for stale in ("old1234", "7 commit(s) behind", "tidy pending", "Mac: kept stale"):
-            self.assertNotIn(stale, out)
-
-        # A second board database with no full_read of its own picks up the same checkout's status.json.
-        strip_state = self.mac / "logs" / "board-graph" / "strip" / "state.sqlite3"
-        strip_records = self.base / "strip-records"
-        strip_records.mkdir()
-        State(strip_state, strip_records)
-        def fake_strip_ssh(request_text):
-            self.calls.append(json.loads(request_text)["op"])
-            done = subprocess.run(
-                [sys.executable, str(SCRIPTS / "board_graph.py"), "--state", str(strip_state),
-                 "--records", str(strip_records), "serve"],
-                input=request_text.encode("utf-8"), capture_output=True, **NO_WINDOW_KWARGS,
-            )
-            self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
-            return json.loads(done.stdout)
-        self.calls.clear()
-        out_buf, err_buf = io.StringIO(), io.StringIO()
-        with (mock.patch.object(board_graph, "remote_call", fake_strip_ssh),
-              mock.patch.object(mac, "ONE_MACHINE", False),
-              mock.patch.object(board_graph, "checkout_here", lambda *a, **k: dict(this)),
-              mock.patch.object(board_graph, "branches_here", lambda *a, **k: {"tidy_pending": [], "not_on_main": []}),
-              contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf)):
-            code = board_graph.main(["--records", str(strip_records), "where"])
-        self.assertEqual((code, err_buf.getvalue(), self.calls), (0, "", ["read"]))
-        self.assertIn("  Mac, main at 983061a5: level with GitHub's main (as of 2026-11-21T06:32:50Z, keep-pace)",
-                      out_buf.getvalue())
 
 
 # A session writing the state, for TwoWritersTests: it says it is ready, waits for the go, then does its job.
@@ -2770,8 +2507,8 @@ class TwoWritersTests(unittest.TestCase):
     def both(self, job, *args):
         """Run `job` in two processes that start at one go; what each said, by name."""
         children = {me: subprocess.Popen([sys.executable, str(self.base / "writer.py"), str(SCRIPTS), job,
-                                          str(self.base), me, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         **NO_WINDOW_KWARGS) for me in ("a", "b")}
+                                          str(self.base), me, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    for me in ("a", "b")}
         deadline = time.monotonic() + 120
         while not all((self.base / f"ready-{me}").exists() for me in children):
             if time.monotonic() > deadline or any(child.poll() is not None for child in children.values()):
@@ -2853,64 +2590,7 @@ class QuickReadTests(unittest.TestCase):
         text = "\n".join(board_graph.render_workspace(view))
         self.assertIn("  Pull request 84 (schematic waits on its merge, then pass): GitHub not asked since the "
                       "question (`where --full` asks)", text)
-        self.assertIn("  Mac: not read", text)
         self.assertEqual(board_graph.stamp("2026-11-06T01:34:31.943682+00:00"), "2026-11-06T01:34:31Z")
-
-
-class KeepPaceTests(unittest.TestCase):
-    """The Mac's last keep-pace run in where's workspace: who made it, when, and what it said."""
-
-    READ_AT = "2026-11-06T03:00:00+00:00"
-
-    def lines(self, keep_pace, **mac_view):
-        view = {"at": self.READ_AT, "fetch_error": None, "here": {"checkouts": [], "tidy_pending": []},
-                "mac": dict({"reached": True, "branch": "main", "behind": 0, "ahead": 0, "head": "abc1234",
-                             "tidy_pending": [], "notes": [], "keep_pace": keep_pace}, **mac_view),
-                "merge_questions": [], "last_upkeep": None}
-        return [line for line in board_graph.render_workspace(view) if "keep-pace" in line]
-
-    def test_the_last_run_against_the_time_of_the_read(self):
-        status = {"at": "2026-11-06T02:59:00Z", "by": "push", "result": "forwarded",
-                  "said": "fast-forwarded main by 3 commit(s), aaaaaaaa to bbbbbbbb; the page was told"}
-        self.assertEqual(self.lines(status), [
-            "  Mac, keep-pace: last run 2026-11-06T02:59:00Z by push (1 min before this read): forwarded, "
-            "fast-forwarded main by 3 commit(s), aaaaaaaa to bbbbbbbb; the page was told"])
-
-    def test_no_status_a_broken_one_and_a_read_from_before_the_job(self):
-        self.assertEqual(self.lines(None), ["  Mac, keep-pace: no run recorded (no logs/mac-keep-pace/status.json "
-                                            "there: has nothing been pushed to main since the Mac was set up?)"])
-        self.assertEqual(self.lines({"error": "its status.json did not read (Expecting value)"}),
-                         ["  Mac, keep-pace: its status.json did not read (Expecting value)"])
-        view = {"reached": True, "branch": "main", "behind": 0, "ahead": 0, "head": "abc1234", "tidy_pending": [],
-                "notes": []}
-        self.assertEqual(board_graph.keep_pace_lines(view, self.READ_AT), [])
-
-
-class PageLinesTests(unittest.TestCase):
-    """The graph page, served from the Mac, in where's workspace: answering, stopped, not installed, not read."""
-
-    def lines(self, **mac_view):
-        view = {"at": "2026-11-06T03:00:00+00:00", "fetch_error": None, "here": {"checkouts": [], "tidy_pending": []},
-                "mac": dict({"reached": True, "branch": "main", "behind": 0, "ahead": 0, "head": "abc1234",
-                             "tidy_pending": [], "notes": []}, **mac_view), "merge_questions": [], "last_upkeep": None}
-        return [line for line in board_graph.render_workspace(view) if "graph page" in line]
-
-    def test_answering_stopped_not_installed_and_not_read(self):
-        served = {"address": "http://kicad-host:8000", "job": "installed", "launchd": {"state": "running", "pid": 7},
-                  "answers": "yes"}
-        self.assertEqual(self.lines(page=served), ["  Mac, graph page: http://kicad-host:8000 answers; launchd job running, pid 7"])
-        stopped = dict(served, launchd={"state": "not running", "pid": None}, answers="no (connection refused)")
-        self.assertEqual(self.lines(page=stopped),
-                         ["  Mac, graph page: http://kicad-host:8000 does not answer (no (connection refused)); launchd job "
-                          "not running"])
-        self.assertEqual(self.lines(page=dict(served, launchd=None, job="not installed")),
-                         ["  Mac, graph page: http://kicad-host:8000 answers; launchd job not loaded; launchd's copy of its "
-                          "plist: not installed (run `python3 scripts/board_graph_serve.py --install` there)"])
-        self.assertEqual(self.lines(page=None), ["  Mac, graph page: no status (scripts/board_graph_serve.py --status "
-                                                 "said nothing there: is the Mac's main current?)"])
-        self.assertEqual(self.lines(page={"error": "its status line did not read (x)"}),
-                         ["  Mac, graph page: its status line did not read (x)"])
-        self.assertEqual(self.lines(), [])
 
 
 class ChecksTests(unittest.TestCase):
@@ -3609,7 +3289,6 @@ class CiChecksTests(unittest.TestCase):
         self.directory.cleanup()
 
     def test_keep_checks_writes_a_row_from_summary_json_and_where_reads_it_back(self):
-        self.assertIn("record_checks", board_graph.OPS)  # a PC writes it through serve on the Mac
         drc = "Board rules check, DRC (G2), zones refilled"
         checks = [{"check": drc, "ok": True, "detail": "0 copper violations", "open": 0},
                   {"check": "Routing progress", "ok": True, "detail": "none open"}]
@@ -3678,7 +3357,7 @@ class FindingTests(unittest.TestCase):
 
 
 def git_in(cwd, *args):
-    done = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False, **NO_WINDOW_KWARGS)
+    done = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
     if done.returncode:
         raise AssertionError(f"git {' '.join(args)}: {done.stderr}")
     return done.stdout
@@ -3705,9 +3384,6 @@ class LandTests(unittest.TestCase):
         self.records.mkdir(parents=True)
         self.record = self.records / "2026-11-06T18-00-00Z-inventory-more_work.json"
         self.record.write_text("{}\n")
-        patcher = mock.patch.object(mac, "LOCAL", False)  # these play the PC, wherever they run
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.directory.cleanup()
@@ -3845,22 +3521,18 @@ class LandTests(unittest.TestCase):
         self.record.write_text(json.dumps(item), encoding="utf-8")  # the record carry commits, whole
         state = State(pathlib.Path(self.directory.name) / "state.sqlite3", self.records)
         calls = []
-        said = board_graph.carry(graph, state, item, {"how": "ssh"}, root=self.pc,
+        said = board_graph.carry(graph, state, item, {"how": "local"}, root=self.pc,
                                  github=lambda root, *args: calls.append(args) or "[]")
         self.assertTrue(said.endswith("on main and pushed to origin\n"), said)
         self.assertEqual(calls, [])  # main: no pull request
-        self.assertEqual(board_graph.carry(graph, state, item, {"how": "file"}, root=self.pc), "")
+        self.assertEqual(board_graph.carry(graph, state, item, {"how": "--state"}, root=self.pc), "")
 
-    def test_no_branch_the_macs_main_and_a_record_outside_the_checkout_commit_nothing(self):
+    def test_no_branch_and_a_record_outside_the_checkout_commit_nothing(self):
         git_in(self.pc, "checkout", "-q", "--detach")
         self.assertEqual(board_graph.land(self.pc, [self.record], "Record: x"),
                          f"not committed: this checkout is on no branch; tools/board_graph_records/{self.record.name} "
                          "waits in the working tree")
         git_in(self.pc, "checkout", "-q", "main")
-        with mock.patch.object(mac, "LOCAL", True):
-            self.assertEqual(board_graph.land(self.pc, [self.record], "Record: x"),
-                             "not committed: on the Mac's main a record travels by pull request; "
-                             f"tools/board_graph_records/{self.record.name} waits in the working tree")
         self.assertEqual(board_graph.land(self.pc, [pathlib.Path(self.directory.name) / "elsewhere.json"], "Record: x"),
                          "not committed: the record is outside this checkout")
         self.assertEqual(git_in(self.pc, "log", "-1", "--format=%s").strip(), "one")
@@ -3874,7 +3546,7 @@ class LandTests(unittest.TestCase):
                 "note": "  many   words\nhere  "}
         seen = []
         with mock.patch.object(board_graph, "land", lambda root, paths, message: seen.append((root, paths, message)) or "done"):
-            self.assertEqual(board_graph.carry(graph, state, item, {"how": "ssh"}, ["board/reports/board-graph/r.json"],
+            self.assertEqual(board_graph.carry(graph, state, item, {"how": "local"}, ["board/reports/board-graph/r.json"],
                                                root=self.pc), "done\n")
             self.assertEqual(board_graph.carry(graph, state, item, {"how": "--state"}, root=self.pc), "")
         (root, paths, message), = seen
@@ -3884,7 +3556,7 @@ class LandTests(unittest.TestCase):
 
 
 class ReportPublicationTests(unittest.TestCase):
-    """The public record command publishes its reports to a local bare origin, with a stand-in Mac database."""
+    """The public record command publishes its reports to a local bare origin against the local VM database."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -3910,20 +3582,14 @@ class ReportPublicationTests(unittest.TestCase):
         git_in(self.pc, "commit", "-q", "-m", "fixture")
         git_in(self.pc, "push", "-q", "-u", "origin", "main")
         self.records = self.pc / "tools/board_graph_records"
-        self.mac_records = self.base / "mac-records"
-        self.mac_records.mkdir()
-        self.mac_place = board_graph.place(self.base / "mac.sqlite3", self.mac_records, root=self.pc, environ={})
-        patchers = (mock.patch.object(mac, "LOCAL", False),
-                    mock.patch.object(board_graph, "remote_call", self.fake_ssh),
+        patchers = (mock.patch.object(board_graph.site_settings, "main_checkout", lambda r=None: str(self.pc)),
+                    mock.patch.object(board_graph_view, "told", lambda *a, **k: None),
                     mock.patch.dict(os.environ))
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
         for name in (board_graph.STATE_ENV, board_graph_codex.ATTEMPT_ENV, board_graph_codex.RECORDS_ENV):
             os.environ.pop(name, None)
-
-    def fake_ssh(self, request):
-        return board_graph.serve(json.loads(request), self.mac_place, self.mac_records, self.graph_path)
 
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -4103,44 +3769,31 @@ class ReportPublicationTests(unittest.TestCase):
                          [record_path.relative_to(self.pc).as_posix()])
 
 
-@unittest.skipUnless(os.name == "nt", "the Windows wrapper shadows a different codex.exe")
 class CodexExecutableTests(unittest.TestCase):
-    def test_official_node_package_native_cli_wins_over_stale_codex_exe(self):
+    def test_native_codex_binary_is_resolved_and_verified(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = pathlib.Path(directory)
-            wrapper = root / "codex.cmd"
-            wrapper.write_text("fixture", encoding="utf-8")
-            package = root / "node_modules/@openai/codex"
-            package.mkdir(parents=True)
-            (package / "package.json").write_text("{}", encoding="utf-8")
-            native_package = package / "node_modules/@openai/codex-win32-x64"
-            native = native_package / "vendor/x86_64-pc-windows-msvc/bin/codex.exe"
-            native.parent.mkdir(parents=True)
-            native.write_text("fixture", encoding="utf-8")
-            package_json = native_package / "package.json"
-            package_json.write_text("{}", encoding="utf-8")
+            native = pathlib.Path(directory) / "codex"
+            native.write_text("#!/bin/sh\n", encoding="utf-8")
             invoked = []
             def fake_run(args, **kwargs):
-                invoked.append(args[0])
-                if args[0] == "node.exe":
-                    return subprocess.CompletedProcess(args, 0, json.dumps({"arch": "x64", "path": str(package_json)}).encode(), b"")
-                if args[0] == str(native):
-                    if args[1:] == ["exec", "--help"]:
-                        return subprocess.CompletedProcess(args, 0, b"--approve-for-me\n", b"")
-                    return subprocess.CompletedProcess(args, 0, b"codex-cli 0.167.0\n", b"")
-                self.fail(f"unexpected executable {args[0]}")
-            def which(name):
-                return {"codex.cmd": str(wrapper), "node.exe": "node.exe", "codex.exe": "stale.exe"}.get(name)
+                invoked.append(args)
+                if args[1:] == ["exec", "--help"]:
+                    return subprocess.CompletedProcess(args, 0, b"--approve-for-me\n", b"")
+                return subprocess.CompletedProcess(args, 0, b"codex-cli 0.167.0\n", b"")
             with mock.patch.dict(os.environ, {board_graph_codex.CLI_ENV: ""}), \
-                    mock.patch.object(board_graph_codex.shutil, "which", side_effect=which), \
+                    mock.patch.object(board_graph_codex.shutil, "which", return_value=str(native)), \
                     mock.patch.object(board_graph_codex.subprocess, "run", side_effect=fake_run):
                 path, version = board_graph_codex.codex_cli()
             self.assertEqual((path, version), (str(native.resolve()), "codex-cli 0.167.0"))
-            self.assertNotIn("stale.exe", invoked)
+            self.assertEqual(len(invoked), 2)
 
-    def test_rejects_native_cli_without_automatic_review_flag(self):
+    def test_rejects_cmd_override_and_native_cli_without_automatic_review_flag(self):
         with tempfile.TemporaryDirectory() as directory:
-            native = pathlib.Path(directory) / "codex.exe"
+            cmd = pathlib.Path(directory) / "codex.cmd"
+            cmd.write_text("fixture", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "native executable"):
+                board_graph_codex.codex_cli(str(cmd))
+            native = pathlib.Path(directory) / "codex"
             native.write_text("fixture", encoding="utf-8")
             replies = [subprocess.CompletedProcess([], 0, b"codex-cli 0.167.0\n", b""),
                        subprocess.CompletedProcess([], 0, b"--sandbox workspace-write\n", b"")]
@@ -4474,9 +4127,7 @@ class CodexHandoffTests(unittest.TestCase):
             return {"reason": "fixture returned", "ok": True, "tokens": None}
         argv = ["--graph", str(graph_path), "--state", str(self.state.path), "--records", str(self.state.records),
                 "next", "--codex", "--minutes", "60", "--by", "agent:fixture", "--note", "finish review"]
-        simulated_os = mock.Mock(wraps=os)
-        simulated_os.name, simulated_os.environ = "nt", os.environ
-        with mock.patch.object(board_graph, "os", simulated_os), \
+        with mock.patch.object(board_graph.sys, "platform", "linux"), \
                 mock.patch.object(board_graph, "git_text", side_effect=self.git), \
                 mock.patch.object(board_graph, "bring_current", return_value=True), \
                 mock.patch.object(board_graph_codex, "codex_cli", return_value=("fixture-cli", "codex-cli 0.167.0")), \
@@ -4490,7 +4141,8 @@ class CodexHandoffTests(unittest.TestCase):
         self.assertEqual(pathlib.Path(options["records_path"]), self.state.records)
         self.assertEqual(pathlib.Path(options["graph_path"]), graph_path)
         self.assertEqual(options["executable"], "fixture-cli")
-        for value in (str(self.state.path), str(self.state.records), str(graph_path), run_id, "Do not assume"):
+        for value in (str(self.state.path), str(self.state.records), str(graph_path), run_id,
+                      "Use the existing card instructions and stop after this one card."):
             self.assertIn(value, prompt)
         close = next(line for line in prompt.splitlines() if line.startswith("  Close it: "))
         for value in ("--graph", str(graph_path), "--state", str(self.state.path), "--records",
@@ -4498,22 +4150,19 @@ class CodexHandoffTests(unittest.TestCase):
             self.assertIn(value, close)
         self.assertNotIn(";", close)
 
-    def test_non_windows_launch_refuses_before_opening_an_attempt(self):
+    def test_non_linux_launch_refuses_before_opening_an_attempt(self):
         graph_path = self.root / "tools/board_graph.json"
         graph_path.parent.mkdir(parents=True)
         graph_path.write_text(json.dumps(self.graph.data), encoding="utf-8")
-        simulated_os = mock.Mock(wraps=os)
-        simulated_os.name, simulated_os.environ = "posix", os.environ
         error = io.StringIO()
-        with mock.patch.object(board_graph, "os", simulated_os), \
+        with mock.patch.object(board_graph.sys, "platform", "win32"), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(error):
             code = board_graph.main(["--graph", str(graph_path), "--state", str(self.state.path),
                                      "--records", str(self.state.records), "next", "--codex", "--minutes", "60"])
         self.assertEqual(code, 1)
-        self.assertIn("verified on Windows only", error.getvalue())
+        self.assertIn("Linux VMs only", error.getvalue())
         self.assertEqual(self.state.attempts(), [])
 
-    @unittest.skipUnless(os.name == "nt", "automatic launch is verified on Windows")
     def test_unsupported_cli_refuses_before_opening_an_attempt(self):
         graph_path = self.root / "tools/board_graph.json"
         graph_path.parent.mkdir(parents=True)
@@ -4521,121 +4170,12 @@ class CodexHandoffTests(unittest.TestCase):
         argv = ["--graph", str(graph_path), "--state", str(self.state.path), "--records", str(self.state.records),
                 "next", "--codex", "--minutes", "60", "--by", "agent:fixture", "--note", "finish review"]
         error = io.StringIO()
-        with mock.patch.object(board_graph_codex, "codex_cli", side_effect=ValueError("missing --approve-for-me")), \
+        with mock.patch.object(board_graph.sys, "platform", "linux"), \
+                mock.patch.object(board_graph_codex, "codex_cli", side_effect=ValueError("missing --approve-for-me")), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(error):
             self.assertEqual(board_graph.main(argv), 1)
         self.assertIn("no attempt was opened", error.getvalue())
         self.assertEqual(self.state.attempts(), [])
-
-
-class StaleMacCacheTests(unittest.TestCase):
-    """carried_workspace, render_workspace and quick_snapshot freshness against live keep-pace, upkeep and age."""
-
-    def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.root = pathlib.Path(self.dir.name)
-        self.graph = Graph(FIXTURE_GRAPH)
-        self.state = State(self.root / "logs" / "board-graph" / "state.sqlite3", self.root / "records")
-        self.one_machine_patch = mock.patch.object(mac, "ONE_MACHINE", False)
-        self.one_machine_patch.start()
-        self.addCleanup(self.one_machine_patch.stop)
-        self.addCleanup(self.dir.cleanup)
-
-    def _base_full(self, at="2026-11-21T06:30:00+00:00", behind=3, keep_pace=None):
-        mac_view = {
-            "reached": True, "branch": "main", "head": "old1234", "behind": behind, "ahead": 0,
-            "tidy_pending": [], "notes": [],
-        }
-        if keep_pace is not None:
-            mac_view["keep_pace"] = keep_pace
-        return {
-            "at": at, "fetch_error": None, "here": {"checkouts": [], "tidy_pending": []},
-            "mac": mac_view, "merge_questions": [], "last_upkeep": None,
-        }
-
-    def test_keep_pace_timestamp_tiebreak_and_fresher_full_read_protection(self):
-        full_kp = {"at": "2026-11-21T06:35:00Z", "by": "push", "result": "held", "said": "held",
-                   "head": "old1234", "branch": "main", "behind": 2, "ahead": 0, "pending": []}
-        prev = self._base_full(at="2026-11-21T06:35:00.400000+00:00", behind=2, keep_pace=full_kp)
-
-        # Older status.json does not overwrite a fresher full read.
-        self.state.mac_keep_pace = dict(full_kp, at="2026-11-21T06:34:59Z", behind=0, head="new9999", result="level")
-        section = board_graph.carried_workspace(self.graph, self.state, prev)
-        self.assertEqual((section["mac"]["head"], section["mac"]["behind"]), ("old1234", 2))
-        self.assertFalse(section["mac"].get("from_keep_pace"))
-
-        # Identical status.json in the same whole second preserves the full read (including tidy_pending / page).
-        self.state.mac_keep_pace = dict(full_kp)
-        section = board_graph.carried_workspace(self.graph, self.state, prev)
-        self.assertEqual((section["mac"]["head"], section["mac"]["behind"]), ("old1234", 2))
-        self.assertFalse(section["mac"].get("from_keep_pace"))
-
-        # Different status.json updated within the same whole second supersedes the full read.
-        self.state.mac_keep_pace = dict(full_kp, by="tidy", result="level", said="level now",
-                                        head="983061a5", behind=0)
-        section = board_graph.carried_workspace(self.graph, self.state, prev)
-        self.assertTrue(section["mac"].get("from_keep_pace"))
-        self.assertEqual((section["mac"]["head"], section["mac"]["behind"]), ("983061a5", 0))
-
-    def test_broken_keep_pace_status_renders_error_safely(self):
-        prev = self._base_full(at="2026-11-20T00:00:00+00:00", behind=4)
-        self.state.mac_keep_pace = {
-            "at": "2026-11-21T06:40:00Z", "by": "tidy", "result": "failed",
-            "said": "ssh timed out", "head": "old1234", "branch": "main",
-            "behind": None, "ahead": None, "pending": [],
-        }
-        with mock.patch.object(board_graph, "now", return_value="2026-11-21T06:45:00+00:00"):
-            section = board_graph.carried_workspace(self.graph, self.state, prev)
-        text = "\n".join(board_graph.render_workspace(section))
-        self.assertIn("  Mac: reached, but ssh timed out (as of 2026-11-21T06:40:00Z, keep-pace)", text)
-        self.assertIn("  Mac, keep-pace: last run 2026-11-21T06:40:00Z by tidy (5 min before this read): failed, "
-                      "ssh timed out", text)
-        self.assertNotIn("4 commit(s) behind", text)
-
-    def test_upkeep_sync_without_status_json_hides_stale_behind_count(self):
-        prev = self._base_full(at="2026-11-21T06:00:00+00:00", behind=5)
-        run_id = self.state.start_upkeep("inventory", "starting it", "2026-11-21T06:05:00+00:00")
-        self.state.finish_upkeep(run_id, "2026-11-21T06:05:10+00:00", "current", "ok\n", None, [])
-        with mock.patch.object(board_graph, "now", return_value="2026-11-21T06:10:00+00:00"):
-            section = board_graph.carried_workspace(self.graph, self.state, prev)
-        text = "\n".join(board_graph.render_workspace(section))
-        self.assertIn("  Mac: synced during upkeep at 2026-11-21T06:05:10Z (cached full read from "
-                      "2026-11-21T06:00:00Z omitted; run `where --full` to check now)", text)
-        self.assertNotIn("5 commit(s) behind", text)
-
-    def test_stale_full_read_over_one_hour_omits_stale_behind_count(self):
-        prev = self._base_full(at="2026-11-20T00:00:00+00:00", behind=9)
-        with mock.patch.object(board_graph, "now", return_value="2026-11-20T02:00:00+00:00"):
-            section = board_graph.carried_workspace(self.graph, self.state, prev)
-        text = "\n".join(board_graph.render_workspace(section))
-        self.assertIn("  Mac: cached status from 2 h ago (2026-11-20T00:00:00Z) is stale; run `where --full` "
-                      "to check the Mac now", text)
-        self.assertNotIn("9 commit(s) behind", text)
-        self.assertNotIn("old1234", text)
-
-    def test_quick_snapshot_reads_live_keep_pace_from_logs_dir(self):
-        import board_graph_view
-        self.state.keep_full_read("pc", self._base_full(at="2026-11-10T01:00:00+00:00", behind=6))
-        kp_dir = self.root / "logs" / "mac-keep-pace"
-        kp_dir.mkdir(parents=True, exist_ok=True)
-        kp_status = {
-            "at": "2026-11-21T06:32:50Z", "by": "tidy", "result": "level",
-            "said": "main is level with GitHub's main", "head": "983061a5",
-            "branch": "main", "behind": 0, "ahead": 0, "pending": [],
-        }
-        (kp_dir / "status.json").write_text(json.dumps(kp_status), encoding="utf-8")
-        out_dir = self.root / "view"
-        out_dir.mkdir()
-        opened = board_graph.open_state(
-            {"path": self.state.path, "how": "--state", "imports": self.state.records, "view": None},
-            self.state.records,
-        )
-        view, view_file = board_graph_view.quick_snapshot(self.graph, opened, out_dir, self.root)
-        written = json.loads(view_file.read_text(encoding="utf-8"))
-        self.assertEqual(written["workspace"]["mac"]["head"], "983061a5")
-        self.assertEqual(written["workspace"]["mac"]["behind"], 0)
-        self.assertEqual(written["workspace"]["mac"]["tidy_pending"], [])
-        self.assertTrue(view["workspace"]["mac"]["from_keep_pace"])
 
 
 if __name__ == "__main__":

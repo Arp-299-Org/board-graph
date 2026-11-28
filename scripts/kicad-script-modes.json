@@ -40,9 +40,6 @@
     "scripts/kicad_report_thermal_relief.py": [
       "Offline"
     ],
-    "scripts/kicad_route.py": [
-      "Live"
-    ],
     "scripts/kicad_route_elegance.py": [
       "Offline"
     ],

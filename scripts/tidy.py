@@ -16,12 +16,6 @@ It fetches origin with --prune, then:
 - fast-forwards the checkout on main to origin/main, unless KiCad has a board
   open there (a `~*.lck` file in a project folder) or local changes are in the
   way;
-- brings the KiCad host checkout level the same way, by one run of
-  `scripts/mac_keep_pace.py` over SSH (`scripts/mac.py sync --by tidy`; that
-  script says when it refuses and how it reloads the Mac's editors);
-- then removes the Mac's worktrees and deletes its branches by the same rule,
-  also keeping a worktree with a file open in KiCad (a `~*.lck` lock). A Mac
-  that does not answer is skipped;
 - lists every branch, on GitHub and here, and every worktree on no branch,
   with work not on main (its commit count, the last commit's date and subject,
   the worktree that holds it), so a stalled branch, and any decision that
@@ -66,33 +60,16 @@ import tool_paths
 if __name__ == "__main__":
     tool_paths.take_argument()
 
-import mac  # noqa: E402
-import no_window  # noqa: E402
-
 ROOT = tool_paths.project_root()
 LANDED_AGE = 3600  # seconds a worktree whose work is on main must have sat untouched before it goes
 FRESH_AGE = 86400  # seconds a worktree nothing was committed in is kept: a session may be about to work there
-STEP_RUN_AGE = 7 * 86400  # seconds a finished, inactive Mac routing run folder is kept before removal
 FRESH = ("checkout", "reset", "branch", "clone")  # reflog entries that set HEAD without committing anything
-NO_BRANCH = "(no branch)"  # in the Mac's plan: a worktree on no branch, all of whose commits are on main
-# The Mac's disposable KiCad copies, detached worktrees: the site settings' prefix, also as macOS resolves /tmp.
-_COPIES = mac.SITE.disposable_copies
-DISPOSABLE = (f"/private{_COPIES}", _COPIES) if _COPIES.startswith("/tmp/") else (_COPIES,)
-STEPS_DIR = mac.SITE.steps
-LOCK_DIR = mac.SITE.editor_lock
-
-
-def _shell_path(word: str) -> str:
-    """A word for the Mac's shell: quoted, with a leading ~/ still the Mac user's home."""
-    if word.startswith("~/") and not any(c in word for c in '"$`\\'):
-        return f'"$HOME/{word[2:]}"'
-    return mac.quote(word)
 
 
 def git(*args: str, cwd: pathlib.Path = ROOT, timeout: int = 60) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-        check=False, timeout=timeout, **no_window.KWARGS,
+        check=False, timeout=timeout,
     )
 
 
@@ -241,10 +218,8 @@ def not_on_main(cwd: pathlib.Path = ROOT, trees: list[dict[str, str]] | None = N
 
 
 def remove_tree(path: pathlib.Path) -> bool:
-    """Delete a folder git left behind: the submodules' files, caches, and on Windows a file with a reserved name
-    (one called NUL, which git itself could not delete), reached through the long-path prefix. True once it is gone."""
-    target = "\\\\?\\" + str(path.resolve()) if os.name == "nt" else str(path)
-    shutil.rmtree(target, ignore_errors=True)
+    """Delete a folder git left behind (submodules, caches). True once it is gone."""
+    shutil.rmtree(str(path), ignore_errors=True)
     return not path.exists()
 
 
@@ -309,21 +284,13 @@ def tidy(apply: bool, keep: tuple = (), root: pathlib.Path = ROOT) -> tuple[int,
         git("worktree", "prune", cwd=root)
 
     fast_forward_main(trees, apply, say, root)
-    skipped = None
-    if not mac.LOCAL:  # on the Mac, or on a project's one machine, its checkout is the one above
-        try:
-            mac.sync(apply, by="tidy")
-            tidy_mac(apply, say)
-        except mac.MacError as exc:
-            print(f"Mac: skipped ({exc})")
-            skipped = str(exc)
     for name in sorted(set(github) - merged_remote):
         ahead = git("rev-list", "--count", f"origin/main..origin/{name}", cwd=root).stdout.strip()
         last = git("log", "-1", "--format=%cs %s", f"origin/{name}", cwd=root).stdout.strip()
         print(f"not on main yet: {name}, {ahead} commit(s), last {last[:110]}")
     for line in not_on_main_lines(not_on_main(root, worktrees(cwd=root), merged_local)):
         print(line)
-    return 0, skipped
+    return 0, None
 
 
 def not_on_main_lines(found: list[dict]) -> list[str]:
@@ -355,265 +322,6 @@ def main() -> int:
         description="Clear the branches and worktrees whose work is on main, and bring main up to date.")
     parser.add_argument("--apply", action="store_true", help="do it; without this, only show what would be done")
     return tidy(parser.parse_args().apply)[0]
-
-
-# The Mac's worktrees, its branches whose work is on main, why a worktree must stay, and its worktrees on no branch
-# whose commits are on main. landed and work_in are landed() and work_in() above, in the Mac's shell.
-MAC_LISTING = r'''cd @CHECKOUT@
-git fetch --prune -q origin
-landed() {
-  git rev-parse -q --verify "$1^{commit}" >/dev/null 2>&1 || return 1
-  git merge-base --is-ancestor "$1" origin/main 2>/dev/null && return 0
-  past=$(git cherry origin/main "$1" 2>/dev/null) || return 1
-  printf '%s\n' "$past" | grep -q '^+' && return 1
-  for m in $(git rev-list --merges "origin/main..$1"); do
-    [ "$(git merge-tree --write-tree "$m^1" "$m^2" 2>/dev/null | head -1)" = "$(git rev-parse "$m^{tree}")" ] || return 1
-  done
-  return 0
-}
-work_in() {
-  git -C "$1" status --porcelain -uall --no-renames 2>/dev/null | cut -c4- | while IFS= read -r f; do
-    case "$f" in '"'*) echo "$f"; break;; esac
-    on_main=$(git -C "$1" rev-parse -q --verify "origin/main:$f" 2>/dev/null)
-    here=""
-    [ -f "$1/$f" ] && here=$(git -C "$1" hash-object -- "$f" 2>/dev/null)
-    [ "$here" = "$on_main" ] || { echo "$f"; break; }
-  done
-}
-git worktree list --porcelain
-echo ::merged
-for b in $(git for-each-ref --format='%(refname:short)' refs/heads); do
-  [ "$b" != main ] && landed "refs/heads/$b" && echo "$b"
-done
-echo ::kept
-git worktree list --porcelain | sed -n 's/^worktree //p' | tail -n +2 | while read -r p; do
-  f=$(work_in "$p")
-  [ -n "$f" ] && printf '%s\tit has uncommitted work (%s)\n' "$p" "$f"
-  lock=$(find "$p" -maxdepth 3 -name '~*.lck' 2>/dev/null | head -1)
-  [ -n "$lock" ] && printf '%s\tKiCad has %s open there\n' "$p" "${lock#$p/}"
-done
-echo ::reflog
-git worktree list --porcelain | sed -n 's/^worktree //p' | tail -n +2 | while read -r p; do
-  tip=$(git -C "$p" rev-parse HEAD 2>/dev/null)
-  echo "$p"
-  git -C "$p" reflog --format='%H %ct %gs' HEAD 2>/dev/null | head -1 | grep . || echo
-  git -C "$p" reflog --format='%H %ct %gs' HEAD 2>/dev/null | grep -m1 "^$tip " || echo
-done
-echo ::unmerged
-for b in $(git for-each-ref --format='%(refname:short)' refs/heads); do
-  [ "$b" != main ] && ! landed "refs/heads/$b" && printf '%s\t%s\t%s\n' "$b" "$(git rev-list --count "origin/main..$b")" \
-    "$(git log -1 --format='%cs %s' "$b" | cut -c1-110)"
-done
-echo ::detached
-git worktree list --porcelain | sed -n 's/^worktree //p' | tail -n +2 | while read -r p; do
-  git -C "$p" symbolic-ref -q HEAD >/dev/null 2>&1 && continue
-  tip=$(git -C "$p" rev-parse HEAD 2>/dev/null)
-  if landed "$tip"; then printf '%s\t\n' "$p"; else
-    printf '%s\t%s commit(s), last %s\n' "$p" "$(git rev-list --count "origin/main..$tip")" \
-      "$(git log -1 --format='%cs %s' "$tip" | cut -c1-110)"
-  fi
-done
-echo ::step_runs
-steps_dir=@STEPS@
-lock_dir=@LOCK@
-printf 'dir\t%s\n' "$steps_dir"
-if [ -d "$steps_dir" ]; then
-  for d in "$steps_dir"/run-*; do
-    [ -d "$d" ] || continue
-    base=${d##*/}
-    attempt=${base#run-}
-    mtime=$(stat -f %m "$d" 2>/dev/null || stat -c %Y "$d" 2>/dev/null || echo 0)
-    finished=0
-    [ -f "$d/exit" ] && finished=1
-    active=0
-    if [ -f "$d/pid" ]; then
-      p=$(cat "$d/pid" 2>/dev/null)
-      [ -n "$p" ] && kill -0 "$p" 2>/dev/null && active=1
-    fi
-    [ -n "$(find "$d" -maxdepth 3 -name '~*.lck' 2>/dev/null | head -1)" ] && active=1
-    [ -e "$lock_dir/routing-run-$attempt" ] && active=1
-    printf '%s\t%s\t%s\t%s\n' "$d" "$mtime" "$finished" "$active"
-  done
-fi
-true
-'''.replace("@CHECKOUT@", mac.CHECKOUT).replace("@STEPS@", _shell_path(STEPS_DIR)).replace("@LOCK@", _shell_path(LOCK_DIR))
-
-
-def mac_plan(listing: str, now: float | None = None) -> tuple[list[tuple[str, str | None]], list[str], list[str]]:
-    """From MAC_LISTING's output: worktrees to remove (path, and its branch, NO_BRANCH for one on no branch whose
-    commits are on main, or None for a disposable copy), branches to delete, and notes."""
-    git_listing, _, _ = listing.partition("::step_runs\n")
-    trees_text, _, rest = git_listing.partition("::merged\n")
-    merged_text, _, rest = rest.partition("::kept\n")
-    kept_text, _, rest = rest.partition("::reflog\n")
-    reflog_text, _, rest = rest.partition("::unmerged\n")
-    unmerged_text, _, detached_text = rest.partition("::detached\n")
-    trees, merged = worktrees(trees_text), set(merged_text.split())
-    kept = {}
-    for line in kept_text.splitlines():
-        path, _, reason = line.partition("\t")
-        kept.setdefault(path, []).append(reason)
-    lines = reflog_text.splitlines()
-    reflogs = {lines[i]: (lines[i + 1], lines[i + 2]) for i in range(0, len(lines) - 2, 3)}
-    detached = dict(line.split("\t", 1) for line in detached_text.splitlines() if "\t" in line)  # "" when on main
-    remove, notes, busy = [], [], {tree.get("branch") for tree in trees[:1]}
-    moment = now if now is not None else time.time()
-    for tree in trees[1:]:
-        branch, path = tree.get("branch"), tree["path"]
-        if branch is None and path.startswith(DISPOSABLE):
-            # A disposable KiCad copy: its changes are nobody's work, so only an open editor or recent use keeps it.
-            reason = (next((why for why in kept.get(path, []) if why.startswith("KiCad")), None)
-                      or recent(reflogs.get(path, ("", ""))[0], moment))
-            if reason:
-                notes.append(f"Mac: kept {path} (a disposable copy): {reason}")
-            else:
-                remove.append((path, None))
-            continue
-        if branch is None and detached.get(path) != "":
-            ahead = detached.get(path)
-            notes.append(f"Mac: not on main yet, on no branch: {path}, {ahead}" if ahead
-                         else f"Mac: left alone (no branch): {path}")
-            continue
-        if branch is not None and branch not in merged:
-            busy.add(branch)
-            continue
-        reason = (kept.get(path) or [None])[0] or stays(*reflogs.get(path, ("", "")), moment)
-        if reason:
-            notes.append(f"Mac: kept {path} ({branch or 'no branch'}): {reason}")
-            busy.add(branch)
-        else:
-            remove.append((path, branch or NO_BRANCH))
-    for line in unmerged_text.splitlines():
-        name, _, rest = line.partition("\t")
-        ahead, _, last = rest.partition("\t")
-        notes.append(f"Mac: not on main yet, only there: {name}, {ahead} commit(s), last {last}")
-    return remove, sorted(merged - busy), notes
-
-
-def _valid_steps_dir(candidate: str, configured: str) -> bool:
-    cand = candidate.rstrip("/")
-    if not cand.startswith("/") or ".." in pathlib.PurePosixPath(cand).parts:
-        return False
-    if configured.startswith("~/"):
-        return cand.endswith("/" + configured[2:].rstrip("/"))
-    return cand == configured.rstrip("/")
-
-
-def mac_step_runs_plan(listing: str, now: float | None = None, *,
-                       steps_dir: str = STEPS_DIR) -> tuple[list[tuple[str, int]], list[str]]:
-    """From MAC_LISTING's ::step_runs section: finished inactive Mac run-* folders >= 7 days old and notes."""
-    _, sep, step_text = listing.partition("::step_runs\n")
-    if not sep:
-        return [], []
-    moment = now if now is not None else time.time()
-    lines = step_text.splitlines()
-    resolved_dir = steps_dir.rstrip("/")
-    if lines and lines[0].startswith("dir\t"):
-        listed_dir = lines[0].split("\t", 1)[1].strip()
-        lines = lines[1:]
-        if _valid_steps_dir(listed_dir, steps_dir):
-            resolved_dir = listed_dir.rstrip("/")
-    if not resolved_dir.startswith("/"):
-        return [], []
-    prefix = resolved_dir + "/run-"
-    remove: list[tuple[str, int]] = []
-    notes: list[str] = []
-    for line in lines:
-        parts = line.split("\t")
-        if len(parts) != 4:
-            continue
-        path, mtime_s, finished_s, active_s = parts
-        if not path.startswith(prefix) or "/" in path[len(prefix):] or ".." in path:
-            continue
-        try:
-            mtime = int(mtime_s)
-        except ValueError:
-            continue
-        finished = finished_s == "1"
-        active = active_s == "1"
-        age = max(0, int(moment - mtime))
-        if active:
-            continue
-        if not finished:
-            if age >= STEP_RUN_AGE:
-                notes.append(f"Mac: kept unfinished routing run folder {path} (no exit file)")
-            continue
-        if age >= STEP_RUN_AGE:
-            remove.append((path, age // 86400))
-    return remove, notes
-
-
-def tidy_mac(apply: bool, say) -> None:
-    """The Mac's worktrees, branches whose work is on main, and old finished step run folders, by the rule used here.
-    Its KiCad stays open, so a worktree or run folder with a file open in KiCad is kept like one with uncommitted work.
-    Runs after the Mac's main is brought up to date."""
-    listing = mac.bash(MAC_LISTING, timeout=300)
-    remove, branches, notes = mac_plan(listing)
-    old_runs, run_notes = mac_step_runs_plan(listing)
-    for note in [*notes, *run_notes]:
-        print(note)
-    failed = set()
-    for path, branch in remove:
-        say(f"remove the Mac's worktree {path} ({branch or 'a disposable copy'})")
-        if apply:
-            result = mac.ssh("bash -s", mac.PATH + f"cd {mac.CHECKOUT} && git worktree remove --force {mac.quote(path)}")
-            if result.returncode != 0:
-                print(f"  failed: {(mac.text(result.stderr) + mac.text(result.stdout)).strip()}")
-                failed.add(branch)
-    for branch in branches:
-        if branch in failed:
-            continue
-        say(f"delete the Mac's branch {branch}")
-        if apply:
-            # The Mac's landed decided; `git branch -d` refuses a branch whose commits reached main as patches.
-            result = mac.ssh("bash -s", mac.PATH + f"cd {mac.CHECKOUT} && git branch -D {mac.quote(branch)}")
-            if result.returncode != 0:
-                print(f"  failed: {(mac.text(result.stderr) + mac.text(result.stdout)).strip()}")
-    if apply and remove:
-        mac.bash(f"cd {mac.CHECKOUT} && git worktree prune")
-    for path, days in old_runs:
-        say(f"remove old Mac routing run folder {path} (finished, {days} day(s) old)")
-        if apply:
-            result = mac.ssh("bash -s", mac.PATH + f"rm -rf -- {mac.quote(path)}")
-            if result.returncode != 0:
-                print(f"  failed: {(mac.text(result.stderr) + mac.text(result.stdout)).strip()}")
-
-
-# The Mac's listing, then where its checkout stands against GitHub's main, then its keep-pace job's last status.
-MAC_STATUS = MAC_LISTING + '''echo ::main
-echo "$(git symbolic-ref --short -q HEAD || echo detached) $(git rev-list --count HEAD..origin/main) \\
-$(git rev-list --count origin/main..HEAD) $(git rev-parse --short HEAD)"
-echo ::keep_pace
-cat logs/mac-keep-pace/status.json 2>/dev/null || true
-echo ::page
-''' + (f'BOARD_GRAPH_PROJECT="$PWD" python3 {mac.TOOL_CHECKOUT}/scripts/board_graph_serve.py --status 2>/dev/null || true'
-       if mac.TOOL_CHECKOUT else "python3 scripts/board_graph_serve.py --status 2>/dev/null || true") + "\n"
-
-
-def mac_status() -> dict:
-    """Where the Mac's checkout stands, what tidy would remove there, the last run of its keep-pace job
-    (scripts/mac_keep_pace.py) and the graph page's status (scripts/board_graph_serve.py --status); it changes
-    nothing but a fetch. Raises mac.MacError when the Mac does not answer."""
-    listing, _, rest = mac.bash(MAC_STATUS, timeout=300).partition("::main\n")
-    line, _, rest = rest.partition("::keep_pace\n")
-    kept, _, page = rest.partition("::page\n")
-    branch, behind, ahead, head = line.split()
-    remove, _, notes = mac_plan(listing)
-    return {"branch": branch, "behind": int(behind), "ahead": int(ahead), "head": head,
-            "tidy_pending": [{"path": path, "branch": name} for path, name in remove], "notes": notes,
-            "keep_pace": json_status(kept, "its status.json"), "page": json_status(page, "its status line")}
-
-
-def json_status(text: str, what: str) -> dict | None:
-    """A status another script wrote as JSON (`what` names it): None when there is none, else the status, or
-    {"error": why} when it does not read."""
-    if not text.strip():
-        return None
-    try:
-        status = json.loads(text)
-    except ValueError as error:
-        return {"error": f"{what} did not read ({error})"}
-    return status if isinstance(status, dict) else {"error": f"{what} is not an object"}
 
 
 def fast_forward_main(trees: list[dict[str, str]], apply: bool, say, root: pathlib.Path = ROOT) -> None:

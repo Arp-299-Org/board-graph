@@ -12,7 +12,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import kicad_route as kr  # noqa: E402
+import kicad_ipc as kr  # noqa: E402
 import kicad_rules_geom as rg  # noqa: E402
 import pad_exits  # noqa: E402
 from kicad_route_quality import ANGLE_TOLERANCE_MM, compass_direction  # noqa: E402

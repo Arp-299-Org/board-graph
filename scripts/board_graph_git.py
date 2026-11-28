@@ -21,7 +21,7 @@ def run_git(root, *args, data=None, timeout=120):
     """git in `root`, its output as bytes. Raises ValueError with git's own words when it fails."""
     try:
         result = subprocess.run(["git", *args], cwd=str(root), input=data, capture_output=True, timeout=timeout,
-                                check=False, **_bg().NO_WINDOW_KWARGS)
+                                check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"git {' '.join(args)}: {error}")
     if result.returncode != 0:
@@ -32,11 +32,6 @@ def run_git(root, *args, data=None, timeout=120):
 
 def git_text(root, *args, **options):
     return _bg().run_git(root, *args, **options).decode("utf-8", "replace")
-
-
-def mac_checkout():
-    """The Mac's main checkout as a path on the Mac (mac.CHECKOUT, with ~ the Mac user's home)."""
-    return pathlib.Path(_bg().mac.CHECKOUT).expanduser()
 
 
 def hashes_at(root, commit, paths):
@@ -92,7 +87,7 @@ def pull_request_view(number, root=_bg().ROOT):
     """What GitHub says of pull request `number` (gh pr view). Raises ValueError when gh cannot say."""
     try:
         result = subprocess.run(["gh", "pr", "view", str(number), "--json", _bg().PULL_REQUEST_FIELDS], cwd=str(root),
-                                capture_output=True, timeout=60, check=False, **_bg().NO_WINDOW_KWARGS)
+                                capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"gh pr view {number}: {error}")
     if result.returncode != 0:
@@ -123,8 +118,7 @@ def checks(rollup):
 def gh(root, *args, timeout=60):
     """GitHub's command line in `root`: its stdout, or ValueError with what it said."""
     try:
-        result = subprocess.run(["gh", *args], cwd=str(root), capture_output=True, timeout=timeout, check=False,
-                                **_bg().NO_WINDOW_KWARGS)
+        result = subprocess.run(["gh", *args], cwd=str(root), capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"gh {' '.join(args[:2])}: {error}")
     if result.returncode != 0:
@@ -382,11 +376,8 @@ def bring_current(graph, state, root, node, why, out, err, tidy_run=None):
                       if line.startswith(("main is", "  failed", "git fetch failed", "tidy stopped"))]
         if tidy_words:
             problems.append("tidy said: " + "; ".join(tidy_words))
-    state.finish_upkeep(run_id, _bg().now(), "refused" if problems else "current", said, result["mac"], problems)
+    state.finish_upkeep(run_id, _bg().now(), "refused" if problems else "current", said, None, problems)
     out.write("Upkeep (tidy --apply):\n" + "".join(f"  {line}\n" for line in said.splitlines()))
-    if result["mac"] is not None:
-        out.write("The Mac was not brought current; next goes on, because every script next runs reads this "
-                  "computer's checkout.\n")
     if problems:
         err.write(f"{node}: next runs nothing, because the checkouts are not current: " + "; ".join(problems) + "\n")
         return False
@@ -597,7 +588,7 @@ def open_pull_requests(root=_bg().ROOT):
     """GitHub's open pull requests (gh pr list). Raises ValueError when gh cannot say."""
     try:
         result = subprocess.run(["gh", "pr", "list", "--state", "open", "--limit", "50", "--json", _bg().PULL_REQUEST_LIST],
-                                cwd=str(root), capture_output=True, timeout=60, check=False, **_bg().NO_WINDOW_KWARGS)
+                                cwd=str(root), capture_output=True, timeout=60, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ValueError(f"gh pr list: {error}")
     if result.returncode != 0:

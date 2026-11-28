@@ -28,20 +28,11 @@ settles a run once its thread has ended: the thread's tokens on its attempt, and
 the card. `graph` prints
 the graph in Mermaid form. `check` validates the JSON and what the cards name.
 
-The state is one SQLite database, on the KiCad machine (the agents' machine, always on):
-the site settings' state_database in its main checkout, mac.CHECKOUT. On the Mac every checkout opens
-it as a file (place()); from the owner's PC every checkout reaches it over the SSH path scripts/mac.py
-uses (Remote): a read fetches a copy of the database and answers from it, and each write is one
-round trip that runs the same State method on the Mac (`serve`), one transaction under SQLite's write
-lock there, with the check that decides it (the position, who holds the node) under the same lock,
-and brings a fresh copy back. When the Mac does not answer, the command refuses in one line and
-writes nothing, here or there: there is no other live database. `--state` or BOARD_GRAPH_STATE
-names another database (a test's, a scratch one), opened as a file. Record files are written in this
-checkout, to be committed from its branch; the Mac's database imports, under its lock, the record
-files its main checkout holds. Every write on the Mac rewrites view.json in its main checkout's
-tools/board_graph_view, the folder scripts/board_graph_serve.py serves the page from, at once from
-the database with no git and no network (board_graph_view.py's quick snapshot); with another
-database, nothing follows unless `--view` names a folder.
+The state is one SQLite database on this Linux VM (typically `logs/board-graph/state.sqlite3`,
+configured in site settings' `state_database`). `--state` or `BOARD_GRAPH_STATE` names another database
+(a test's or scratch one). Record files are written in this checkout and imported under SQLite's lock;
+every state write refreshes `view.json` in `tools/board_graph_view`, which `scripts/board_graph_serve.py`
+serves over HTTP/SSE.
 
 A repository may list several boards (scripts/boards.py). Each has its own cards file, records folder, database
 and view, and one process works on one board: `--board <name>`, before or after the command's name, or
@@ -84,7 +75,7 @@ if __name__ == "__main__":
 import site_settings  # noqa: E402
 
 try:
-    import mac  # noqa: E402
+    SITE = site_settings.load()
 except site_settings.SiteError as error:  # the settings file is missing or wrong: one line, not a traceback
     if __name__ != "__main__":
         raise
@@ -97,7 +88,6 @@ import board_approvals  # noqa: E402
 import board_autonomy  # noqa: E402
 import graph_pack  # noqa: E402
 from graph_pack import PROJECT_ACTIONS, file_sha256, sha256  # noqa: E402
-from no_window import KWARGS as NO_WINDOW_KWARGS  # noqa: E402
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
 ROOT = tool_paths.project_root()
@@ -110,25 +100,16 @@ except boards.BoardsError as error:
         raise
     sys.exit(str(error))
 GRAPH = ROOT / CHOSEN.graph  # tools/board_graph.json
-STATE_IN = CHOSEN.state(mac.SITE.state_database)  # under the Mac's main checkout (place()), from the site settings
+STATE_IN = CHOSEN.state(SITE.state_database)  # from the site settings
 RECORDS_IN = CHOSEN.records  # tools/board_graph_records
 VIEW_IN = CHOSEN.view  # tools/board_graph_view
-COMMAND = ("board-graph" if tool_paths.is_external() else "py -3 scripts/board_graph.py") + CHOSEN.argument
+COMMAND = ("board-graph" if tool_paths.is_external() else "python3 scripts/board_graph.py") + CHOSEN.argument
 PROGRAM = pathlib.Path(__file__).resolve()  # what every_board runs once per board
-# What a Remote runs on the Mac, in its main checkout: this script's serve, told the board unless it is the first.
-SERVE = (f'cd {mac.CHECKOUT} && BOARD_GRAPH_PROJECT="$PWD" exec python3 {mac.TOOL_CHECKOUT}/scripts/board_graph.py'
-         f'{CHOSEN.remote_argument} serve' if mac.TOOL_CHECKOUT else
-         f"cd {mac.CHECKOUT} && exec python3 scripts/board_graph.py{CHOSEN.remote_argument} serve")
 DATABASE = "the one database"  # with several listed, "the board <name>'s database", set below with the pack
 RECORDS = ROOT / RECORDS_IN
 VIEW = ROOT / VIEW_IN
 STATE_ENV = "BOARD_GRAPH_STATE"
 BUSY = 5  # seconds a write waits for another writer's lock before it gives up
-SERVE_TIMEOUT = 60  # seconds one round trip to the Mac may take
-# What a Remote may ask serve to run on the Mac's database: read (a copy) and the State methods that write.
-OPS = ("read", "append", "start_attempt", "open_work", "finish_attempt", "keep_tokens", "keep_launcher",
-       "finish_launch", "ack_launch", "start_upkeep", "finish_upkeep",
-       "keep_full_read", "record_checks")
 # What the engine takes from the kind of work the graph runs (scripts/graph_pack.py): the card scripts, the views a
 # card compares with its last pass, the reports folder and the folders that go on a branch. Nothing below this
 # names a circuit board's files.
@@ -268,14 +249,13 @@ GATED = ("pass", "more_work")  # the outcomes that say the card's work moved for
 WAITS_ON = {"needs_owner": "the owner", "needs_lead": "the lead", "needs_skill": "a skill"}
 # What GitHub said of a merge question, which a quick read carries while the record still asks it.
 CARRIED_QUESTION = ("state", "draft", "checks", "merge_commit", "head", "head_moved", "url", "error")
-STALE_MAC_READ_SECONDS = 3600
 
 sys.modules.setdefault("board_graph", sys.modules[__name__])
 
 from board_graph_git import (  # noqa: E402
     branch_progress, branch_records, bring_current, checkout_here, checkout_problems,
     checks, dirty_owned, fetch_pull_request, gh, git_text, hash_at, hashes_at,
-    head_here, keep_pull_request, lfs_content, local_upkeep, mac_checkout, main_checkout, main_head,
+    head_here, keep_pull_request, lfs_content, local_upkeep, main_checkout, main_head,
     main_state, merge_ask_readiness, merge_check, naming_record, on_a_branch,
     open_pull_requests, pull_request_body, pull_request_view, records_on_branch,
     run_git, shell_quote, short, tied_pull_requests,
@@ -283,23 +263,20 @@ from board_graph_git import (  # noqa: E402
 from board_graph_model import (  # noqa: E402
     Graph, acknowledged_approach, approval_inputs, approval_review, check_presentation,
     check_routing_terms, counts, database_line, default_views, gate_findings, hash_path,
-    last_transition, local_report, mac_keep_pace_path, owed_return, parse_time, place,
-    read_mac_keep_pace, record_file_name, record_text, report_path,
+    last_transition, local_report, owed_return, parse_time, place,
+    record_file_name, record_text, report_path,
     require_answered_wait, review_at_revision, routing_terms, status, unchanged_pass,
     view_at, verify_approval_sequence,
 )
-from board_graph_state import (  # noqa: E402
-    Remote, State, UnconfirmedWrite, open_state, remote_call, serve, unreached,
-)
+from board_graph_state import State, open_state  # noqa: E402
 import board_heal  # noqa: E402
 from board_graph_workspace import (  # noqa: E402
-    _is_stale_mac_read, _keep_pace_is_newer, _merge_live_mac, _parse_time_or_none,
-    _upkeep_synced_mac_after, ago, branches_here, brief, card_lines, card_view,
+    ago, branches_here, brief, card_lines, card_view,
     carried_workspace, carry, carry_report, checked, checks_words, ci_lines,
     ci_section, codex_handoff, every_board, findings_note, follow, held, keep_checks,
-    keep_pace_lines, kept_report, land, last_upkeep, launch_lines, merge_questions,
+    kept_report, land, last_upkeep, launch_lines, merge_questions,
     next_step, node_lines, origin_command, origin_record_command,
-    origin_settle_command, page_lines, quick_workspace, record, recorded, render,
+    origin_settle_command, quick_workspace, record, recorded, render,
     render_track, render_workspace, report_notes, run_codex, run_node, run_script,
     run_tidy, settle, stamp, standing, stop_shape, unresolved, where, with_tokens,
     work, working, workspace,
@@ -312,21 +289,17 @@ def _build_cli_parser():
     boards.add_argument(parser)
     parser.add_argument("--graph", type=pathlib.Path, default=site_settings.env(board_graph_codex.GRAPH_ENV, GRAPH))
     parser.add_argument("--state", type=pathlib.Path,
-                        help=f"another database than the one on the Mac ({mac.CHECKOUT}/{STATE_IN} there), for a "
-                             f"test or a scratch run; {STATE_ENV} names one too")
+                        help=f"another database than {STATE_IN}, for a test or a scratch run; {STATE_ENV} names one too")
     parser.add_argument("--records", type=pathlib.Path, default=site_settings.env(board_graph_codex.RECORDS_ENV),
-                        help=f"the folder record files are written to, and imported from with --state or on the Mac; "
-                             f"by default this checkout's {RECORDS_IN}, and the Mac's database imports its main "
-                             f"checkout's")
+                        help=f"the folder record files are written to and imported from (default {RECORDS_IN})")
     parser.add_argument("--view", type=pathlib.Path,
-                        help=f"the view folder whose view.json follows every write to the state; by default the Mac's "
-                             f"main checkout's {VIEW_IN} on the Mac, and none here")
+                        help=f"the view folder whose view.json follows every write to the state (default {VIEW_IN})")
     commands = parser.add_subparsers(dest="command", required=True)
     show = commands.add_parser("where", help="print the position on every track, then the workspace: this checkout "
                                              "and the database read now, the rest as of the last full read")
     show.add_argument("--json", action="store_true")
     show.add_argument("--full", action="store_true",
-                      help="read the whole workspace now: fetch, main here, tidy pending, the Mac and GitHub, and "
+                      help="read the whole workspace now: fetch, main here, tidy pending, and GitHub, and "
                            "keep it for the quick reads after")
     compare = commands.add_parser("approvals", help="compare historical passes with current inputs from local records (read-only)")
     compare.add_argument("--json", action="store_true")
@@ -382,8 +355,6 @@ def _build_cli_parser():
     commands.add_parser("graph", help="print the graph in Mermaid form")
     commands.add_parser("check", help="validate the graph file, and refuse a line a Read would cut or a doc a card names "
                                       "that is missing or over a loader's cut")
-    commands.add_parser("serve", help="answer one request from another machine's board_graph.py (stdin to stdout, "
-                                      "JSON) on this machine's database: how the PC reaches the Mac's")
     for command in commands.choices.values():  # --board is taken after the command's name too
         boards.add_argument(command, default=argparse.SUPPRESS)
     return parser
@@ -409,9 +380,9 @@ def main(argv=None):
     own_files = any(word.split("=", 1)[0] in ("--graph", "--state", "--records", "--view") for word in argv)
     if several and args.command in ("where", "check") and not own_files:
         return every_board(argv, several, args.command, getattr(args, "json", False))
-    if several and args.command != "serve":
+    if several:
         print(f"{args.command}: this repository has {len(several)} {ONE}s ({', '.join(several)}); name the one "
-              f"this is for, e.g. py -3 scripts/board_graph.py {boards.ARGUMENT} {several[0]} "
+              f"this is for, e.g. board-graph {boards.ARGUMENT} {several[0]} "
               f"{args.command}", file=sys.stderr)
         return 2
     try:
@@ -448,24 +419,18 @@ def main(argv=None):
         sys.stdout.write(graph.mermaid())
         return 0
     where_from = place(args.state, args.records, args.view, root=graph.root)
-    if CHOSEN.name is None and where_from["how"] in ("mac", "ssh") and boards.read(ROOT):
+    if CHOSEN.name is None and where_from["how"] == "local" and boards.read(ROOT):
         # A description the list does not name would read and write the first board's position with another
         # board's files. A scratch database (--state) is the test's own, so that stays allowed.
         print(f"{args.command}: {CHOSEN.description} is not a board {boards.LIST} lists "
               f"({', '.join(boards.read(ROOT))}); list it there, or name a scratch database with --state",
               file=sys.stderr)
         return 2
-    if args.command == "serve":
-        sys.stdout.write(json.dumps(serve(json.load(sys.stdin), where_from, args.records or RECORDS, args.graph)) + "\n")
-        return 0
     try:
         return run(args, graph, where_from)
     except sqlite3.OperationalError as error:
         print(f"the state database {where_from['path']} did not answer ({error}); a write waits {BUSY} s for "
               f"another session's, so another may have held it longer", file=sys.stderr)
-        return 1
-    except mac.MacError as error:
-        print(unreached(where_from, error, args.command), file=sys.stderr)
         return 1
 
 
@@ -474,7 +439,7 @@ def run(args, graph, where_from):
     if args.command in ("next", "record"):
         heal_err = board_heal.check_tool_heal_gate(
             graph_path=graph.path,
-            state_path=where_from.get("path") if where_from.get("how") != "ssh" else None,
+            state_path=where_from.get("path"),
             records_path=getattr(args, "records", None) or (graph.root / RECORDS_IN),
             command=args.command,
             outcome=getattr(args, "outcome", None),
@@ -511,8 +476,8 @@ def run(args, graph, where_from):
         state_path = where_from["path"] if where_from["how"] in ("--state", STATE_ENV) else None
         launcher = None
         if args.codex:
-            if os.name != "nt":
-                print("Codex dispatch is verified on Windows only; manual graph starts remain available here",
+            if not sys.platform.startswith("linux"):
+                print("Codex dispatch runs on Linux VMs only; manual graph starts remain available here",
                       file=sys.stderr)
                 return 1
             try:

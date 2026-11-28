@@ -119,7 +119,7 @@ class BoardHealTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             tool = _init_fake_tool_repo(root)
-            for rel in ("scripts/board_graph_tool.py", "scripts/no_window.py", ".gitignore"):
+            for rel in ("scripts/board_graph_tool.py", "scripts/site_settings.py", ".gitignore"):
                 (tool / rel).write_text((REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
             (tool / "tools" / "board_graph_tool.json").unlink()
             board_graph_tool.manifest(tool, "0.42.0", add=("scripts/board_graph.py",))

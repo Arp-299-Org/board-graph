@@ -8,31 +8,22 @@ and observed from what is still unfinished.
 ## The ways copper is laid
 
 Copper reaches the board one way: the Routing batch card's routing run
-(`board-graph route`, `scripts/routing_run.py`) driving the locked PCB Editor
-under one of three declared modes (`Mode:` header in each task, defaulting to
-`hybrid`):
+(`board-graph route`, `scripts/routing_run.py`) driving the locked Linux PCB Editor
+under `Mode: ipc`:
 
 - **`Mode: ipc`:** Checked atomic IPC laying via `scripts/kicad_lay.py`
-  (`route`, `batch --json` / `--stdin`, `pads`) for clean open channels,
-  parallel buses and straight joiner/trunk chunks where speed and exact
-  geometry win. Pass batch JSON inline with `--json` or heredoc `--stdin`
-  (never call `write_file` or create scratch files). Every `kicad_lay.py` commit
-  snaps to pad centers, enforces `Pad exits: centered` before editing, checks
-  45-degree geometry and live route quality, confirms connectivity, runs
-  `kicad-cli` DRC diffing, and rolls back on any error.
-- **`Mode: hybrid` (default):** Combines `scripts/kicad_lay.py` for clean
-  runs with `scripts/kicad_route.py` (`--mode shove`) in dense spots within
-  the same locked step.
-- **`Mode: interactive`:** KiCad's interactive Push-and-Shove / Walk-Around
-  router only (`scripts/kicad_route.py` and GUI `X`). Right for dense IC
-  escapes and surgical rework inside existing copper.
+  (`route`, `batch --json` / `--stdin`, `pads`), plus `scripts/kicad_edit.py` for
+  verified track/via/text adjustments. Pass batch JSON inline with `--json` or
+  heredoc `--stdin` (never call `write_file` or create scratch files). Every
+  `kicad_lay.py` commit snaps to pad centers, enforces `Pad exits: centered`
+  before editing, checks 45-degree geometry and live route quality, confirms
+  connectivity, runs `kicad-cli` DRC diffing, and rolls back on any error.
 
-Forbidden in all modes: ad-hoc scripts importing `kipy`/`pcbnew`/`kicad_lay`/
-`kicad_route` (`wrapper_calls`), calling `create_items` outside `kicad_lay.py`,
-editing `.kicad_pcb` directly, and unauthorized external autorouters. Receipts
-record `routing_mode`, `lay` counts, and `route` counts truthfully (while
-retaining legacy `autoroute` provenance on older receipts): IPC-laid copper
-is recorded as such, never "routed by hand".
+Forbidden: ad-hoc scripts importing `kipy`/`pcbnew`/`kicad_lay` (`wrapper_calls`),
+calling `create_items` outside `kicad_lay.py`, editing `.kicad_pcb` directly,
+and unauthorized external autorouters. Receipts record `routing_mode` (`"ipc"`)
+and `lay` counts truthfully (while retaining legacy `autoroute` provenance on
+older receipts): IPC-laid copper is recorded as such, never "routed by hand".
 
 The graph holds this: the card refuses `pass` and `more_work`, and the board
 checks fail, while the branch holds copper that no adopted run committed
@@ -48,19 +39,15 @@ When the run cannot lay a connection, record `needs_lead` with what the tool
 returned, word for word, and bring it to the owner. Do not bypass the locked run
 or use another router.
 
-## Planning when to use which mode
+## Planning tasks
 
-Plan the routing mode per task/chunk when authoring `tasks/` on the Routing
-batch (and note batch method in Constraints):
-- Use **`Mode: ipc`** (multi-`Connection:` chunks of clean buses/joiners) when
-  paths are unobstructed and shoving is unneeded, turning ~30-90 s/wire GUI
-  routing into ~1-2 s per chunk while keeping full DRC, pad-exit and cold review.
-- Use **`Mode: hybrid`** when a chunk mixes clear runs with tight crossings or
-  existing tracks nearby.
-- Use **`Mode: interactive`** for dense fanout, tight shoving, or delicate rework.
+When authoring `tasks/` on the Routing batch (and noting batch method in Constraints):
+- Group clear buses, joiners, and fanouts into clean `Connection:` chunks with
+  explicit `Mode: ipc`.
+- Keep one focused chunk per task so each step finishes quickly with full DRC,
+  pad-exit, and cold review checks.
 - If an `ipc` chunk fails repeatedly with `drc_failed` or obstacle collisions,
-  escalate that wire to `hybrid`/`interactive` (`--mode shove`) or stop cleanly
-  with `needs_lead`.
+  revise the planned path/layer assignment or split the chunk cleanly.
 
 ## What was learned
 
@@ -81,7 +68,7 @@ not isolate which changes each operator needed.
 | Change | How |
 |---|---|
 | Limit each step | Name the pads on one net |
-| Make it cheap | `scripts/kicad_route.py`: the agent names pads, and KiCad's own router does the work |
+| Make it cheap | `scripts/kicad_lay.py`: checked atomic copper chunks with DRC and rollback |
 | Limit the routing operator's tools | The current routing subprocess locks the board file and disables the general shell. This describes that subprocess only. |
 | Check the saved board | Check the connection, DRC, route quality and electrical audit. Preserve a qualifying candidate for an owner decision when quality warnings remain. Passing requires independent review. |
 
@@ -97,23 +84,20 @@ lays checked 45-degree copper chunks atomically over IPC (`route`, `batch
 connectivity and `kicad-cli` DRC before committing (and rolling back on any
 failure). `scripts/board_context.py` gives operators an offline world-coordinate,
 courtyard, rule and copper brief (plus `routing_agent.plan` when configured) at
-startup so IPC chunks need no discovery calls before planning. `scripts/kicad_route.py`
-plans straight surface-mount pad escapes and guides KiCad's interactive router
-inside the bends (`--mode shove` / Walk Around); it checks pad crossings and
-route quality before committing and undoes a rejected route.
+startup so IPC chunks need no discovery calls before planning.
 `scripts/kicad_edit.py` makes exact edits over IPC (list, delete, move a via
 with its track ends, move a text) and never creates copper.
 
 `scripts/editor_step.py` runs one task, or a folder of tasks one step each, in
-one open editor on the KiCad machine, on a throwaway copy outside the
-checkout, with that machine's screen unlocked; its docstring has the usage and
-how a step passes. On the Routing batch card the lead does not run it by hand:
+one open editor inside Linux Xvfb, on a disposable copy outside the
+checkout; its docstring has the usage and how a step passes. On the Routing
+batch card the lead does not run it by hand:
 `scripts/routing_run.py` runs a committed folder of tasks through it, adopts
 the board only when tracks, arcs and vias alone changed, and records the
 outcome with the step lines and tokens.
 
-Not finished in the tool: no agreed measure of a better route; `Mode: interactive`
-GUI shoving (`scripts/kicad_route.py`) remains macOS-only (`Mode: ipc` runs on macOS and Linux + `Xvfb`).
+Not finished in the tool: no agreed measure of a better route. `Mode: ipc`
+runs on Linux + `Xvfb` inside Docker or GCE VMs.
 
 ## This project
 

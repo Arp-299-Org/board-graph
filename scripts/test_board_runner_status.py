@@ -77,9 +77,10 @@ class RunnerStatusTests(unittest.TestCase):
             thread.start()
             base_url = f"http://127.0.0.1:{httpd.server_port}"
             try:
-                with urllib.request.urlopen(f"{base_url}/runner.json", timeout=5) as resp:
+                open_local = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+                with open_local(f"{base_url}/runner.json", timeout=5) as resp:
                     self.assertEqual(json.loads(resp.read().decode("utf-8")), {"state": "unknown"})
-                with urllib.request.urlopen(f"{base_url}/events", timeout=5) as stream:
+                with open_local(f"{base_url}/events", timeout=5) as stream:
                     first_line = stream.readline().decode("utf-8").strip()
                     self.assertTrue(first_line.startswith("data: "))
                     initial_stamps = json.loads(first_line[len("data: "):])
@@ -94,7 +95,7 @@ class RunnerStatusTests(unittest.TestCase):
                     updated_stamps = json.loads(next_line[len("data: "):])
                     self.assertIn("runner", updated_stamps)
                     self.assertGreater(updated_stamps["runner"], 0)
-                with urllib.request.urlopen(f"{base_url}/runner.json", timeout=5) as resp:
+                with open_local(f"{base_url}/runner.json", timeout=5) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(payload["state"], "exited")
                 self.assertEqual(payload["provider"], "claude")

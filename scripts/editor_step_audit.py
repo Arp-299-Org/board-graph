@@ -360,7 +360,7 @@ def route_status(text: str) -> str:
                 continue
             if isinstance(found, dict) and found.get("status"):
                 status = str(found["status"])
-    return status or ("usage" if "usage: kicad_route.py" in text else "no_status")
+    return status or ("usage" if "usage: kicad_lay.py" in text else "no_status")
 
 
 def calls(lines) -> dict:
@@ -395,12 +395,7 @@ def calls(lines) -> dict:
     looks = other = ipc_copper_calls = gui_copper_calls = 0
     for call_id, command in commands:
         words = command.split()
-        if _find_script(words, "kicad_route.py") is not None:
-            status = route_status(results[call_id]) if call_id in results else "no_result"
-            route[status] += 1
-            if status != "usage":
-                gui_copper_calls += 1
-        elif (idx := _find_script(words, "kicad_lay.py")) is not None:
+        if (idx := _find_script(words, "kicad_lay.py")) is not None:
             verb = _edit_verb(words[idx + 1:])
             status = route_status(results[call_id]) if call_id in results else "no_result"
             lay[status] += 1
@@ -409,7 +404,7 @@ def calls(lines) -> dict:
         elif (idx := _find_script(words, "kicad_edit.py")) is not None:
             verb = _edit_verb(words[idx + 1:])
             edit[verb] += 1
-        elif (idx := _find_script(words, "mac.py")) is not None and words[idx + 1:][:1] == ["look"]:
+        elif (idx := _find_script(words, "linux_screen.py")) is not None and words[idx + 1:][:1] == ["look"]:
             looks += 1
         else:
             other += 1

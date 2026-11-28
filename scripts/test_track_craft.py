@@ -319,12 +319,11 @@ class TrackCraftRunnerSafetyTests(unittest.TestCase):
             self.assertEqual(data["reported_failing_items"], 0)
             self.assertIn("board_sha256", data)
 
-    def test_board_track_craft_local_and_remote_dispatch(self):
+    def test_board_track_craft_local_dispatch(self):
         scripts_dir = pathlib.Path(__file__).resolve().parent
         if str(scripts_dir) not in sys.path:
             sys.path.insert(0, str(scripts_dir))
         import board_track_craft  # noqa: E402
-        import mac  # noqa: E402
 
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -337,7 +336,6 @@ class TrackCraftRunnerSafetyTests(unittest.TestCase):
 
             with (
                 patch.object(board_track_craft, "ROOT", root),
-                patch.object(mac, "LOCAL", True),
                 patch.object(board_track_craft, "_local_kicad_python", return_value="kicad-py"),
                 patch("subprocess.run", return_value=subprocess.CompletedProcess(["x"], 0, "ok\n", "")) as mocked,
             ):
@@ -345,24 +343,6 @@ class TrackCraftRunnerSafetyTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(out.parent.is_dir())
             self.assertEqual(mocked.call_args.kwargs["timeout"], 45)
-
-            payload = json.dumps({"reported_failing_items": 1, "inspection_candidates": 0, "findings": {"x": ["y"]}})
-            stdout_bytes = (
-                f"craft check: 1 failing items, 0 inspection candidates\n"
-                f"{board_track_craft.REPORT_START}\n{payload}\n{board_track_craft.REPORT_END}\n"
-            ).encode("utf-8")
-            remote_out = root / "remote" / "tc.json"
-            with (
-                patch.object(board_track_craft, "ROOT", root),
-                patch.object(mac, "LOCAL", False),
-                patch.object(mac, "HOST", "bot@mac"),
-                patch.object(mac, "KEY", root / "id_key"),
-                patch("subprocess.run", return_value=subprocess.CompletedProcess(["ssh"], 1, stdout_bytes, b"")) as ssh_mock,
-            ):
-                rc2 = board_track_craft.main([str(pcb), "--output", str(remote_out)])
-            self.assertEqual(rc2, 1)
-            self.assertEqual(ssh_mock.call_args.args[0][0], "ssh")
-            self.assertEqual(json.loads(remote_out.read_text(encoding="utf-8"))["reported_failing_items"], 1)
 
 
 if __name__ == "__main__":

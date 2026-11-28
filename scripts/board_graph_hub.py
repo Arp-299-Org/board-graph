@@ -29,6 +29,15 @@ from board_graph_hub_page import HUB_HTML  # noqa: E402
 KEEPALIVE = 15
 
 
+def _urlopen(target, timeout: float):
+    """Bypass HTTP_PROXY env vars for loopback URLs while honoring system proxies elsewhere."""
+    url = target.full_url if isinstance(target, urllib.request.Request) else str(target)
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(target, timeout=timeout)
+    return urllib.request.urlopen(target, timeout=timeout)
+
+
 class HubListeners:
     """Thread-safe set of SSE client queues."""
 
@@ -122,7 +131,7 @@ def fetch_source_view(src: dict, timeout: float = 3.0) -> dict:
         if not view_path.is_file():
             raise FileNotFoundError(f"missing {view_path}")
         return json.loads(view_path.read_text(encoding="utf-8"))
-    with urllib.request.urlopen(f"{src['url']}/view.json", timeout=timeout) as resp:
+    with _urlopen(f"{src['url']}/view.json", timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -133,7 +142,7 @@ def _fetch_source_runner(src: dict, timeout: float = 2.0) -> dict | None:
         data = board_runner_status.read_runner_status(pathlib.Path(src["project"]))
     else:
         try:
-            with urllib.request.urlopen(f"{src['url']}/runner.json", timeout=timeout) as resp:
+            with _urlopen(f"{src['url']}/runner.json", timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except Exception:  # noqa: BLE001
             return None
@@ -280,7 +289,7 @@ def _fetch_source_file(src: dict, rel: str, raw: bool = False, timeout: float = 
         return target.read_bytes(), ctype
     encoded = "/".join(urllib.parse.quote(p, safe="") for p in parts)
     suffix = "?raw=1" if raw else ""
-    with urllib.request.urlopen(f"{src['url']}/files/{encoded}{suffix}", timeout=timeout) as resp:
+    with _urlopen(f"{src['url']}/files/{encoded}{suffix}", timeout=timeout) as resp:
         return resp.read(), resp.headers.get_content_type() or "application/octet-stream"
 
 
@@ -293,7 +302,7 @@ def _fetch_live_pcb_bytes(src: dict, timeout: float = 5.0) -> tuple[bytes, str]:
             return png.read_bytes(), "image/png"
     else:
         try:
-            with urllib.request.urlopen(f"{src['url']}/live-pcb.png", timeout=timeout) as resp:
+            with _urlopen(f"{src['url']}/live-pcb.png", timeout=timeout) as resp:
                 return resp.read(), resp.headers.get_content_type() or "image/png"
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
@@ -314,7 +323,7 @@ def _start_source_watchers(
         while not stop_event.is_set():
             try:
                 req = urllib.request.Request(sse_url, headers={"Accept": "text/event-stream"})
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with _urlopen(req, timeout=30) as resp:
                     while not stop_event.is_set():
                         raw = resp.readline()
                         if not raw:

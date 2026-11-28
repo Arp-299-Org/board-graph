@@ -390,7 +390,9 @@ class DeterministicToolsTests(unittest.TestCase):
 
     def test_sync_pcb_worker_fab_fields_dnp_lcsc_models_and_back_face_flip(self) -> None:
         kicad_py = board_sync_pcb.board_sync_models._kicad_python()
-        if kicad_py is None:
+        if kicad_py is None or subprocess.run(
+            [str(kicad_py), "-c", "import pcbnew"], capture_output=True, check=False
+        ).returncode != 0:
             self.skipTest("KiCad Python with pcbnew not installed")
         lib = self.root / "lib.pretty"
         lib.mkdir()

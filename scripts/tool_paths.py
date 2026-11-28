@@ -19,8 +19,6 @@ import shlex
 import subprocess
 import sys
 
-from no_window import KWARGS as NO_WINDOW
-
 TOOL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENV = "BOARD_GRAPH_PROJECT"
 ARGUMENT = "--project"
@@ -180,7 +178,6 @@ def tool_commit(tool_root: pathlib.Path = TOOL_ROOT) -> str | None:
             encoding="utf-8",
             timeout=30,
             check=False,
-            **NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -216,7 +213,6 @@ def tool_dirty(tool_root: pathlib.Path = TOOL_ROOT) -> list[str]:
             encoding="utf-8",
             timeout=30,
             check=False,
-            **NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
         return ["git status failed"]
@@ -257,7 +253,6 @@ def _git_out(tool_root: pathlib.Path, *args: str) -> str | None:
             encoding="utf-8",
             timeout=5,
             check=False,
-            **NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

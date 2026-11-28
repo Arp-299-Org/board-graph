@@ -42,7 +42,6 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 ROOT = HERE.parent
 MANIFEST = "tools/board_graph_tool.json"
@@ -216,7 +215,7 @@ def export(root, to, replace=False):
 
 
 def _git(checkout, *args):
-    done = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, check=False, **NO_WINDOW)
+    done = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, check=False)
     if done.returncode:
         said = done.stderr.decode("utf-8", "replace").strip().splitlines()
         raise ToolError(f"git {' '.join(args)} in {checkout}: {said[-1] if said else 'failed'}")
@@ -380,7 +379,7 @@ def _prune_empty_dirs(start: pathlib.Path, stop_at: pathlib.Path) -> None:
         cur = cur.parent
 
 
-def unvendor(root, mac_tool_checkout=None, dry_run=False):
+def unvendor(root, dry_run=False):
     """Remove unmodified vendored tool files and manifest so a project uses an external board-graph checkout."""
     root = pathlib.Path(root)
     current = load(root)
@@ -392,42 +391,15 @@ def unvendor(root, mac_tool_checkout=None, dry_run=False):
                  if path not in KEEP_ON_UNVENDOR and (root / path).is_file()]
     if (root / MANIFEST).is_file():
         to_remove.append(MANIFEST)
-    site_file = root / "tools" / "board_graph_site.json"
-    updated_site = None
-    if mac_tool_checkout is not None:
-        if not site_file.is_file():
-            raise ToolError(f"cannot set tool_checkout: {site_file} does not exist")
-        import site_settings
-        try:
-            site_data = json.loads(site_file.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError) as error:
-            raise ToolError(f"site settings {site_file} cannot be read: {error}") from None
-        if not isinstance(site_data, dict):
-            raise ToolError(f"{site_file}: must be a JSON object")
-        if site_data.get("one_machine"):
-            raise ToolError(f"{site_file}: one_machine is true, so kicad_machine.tool_checkout cannot be set")
-        if not isinstance(site_data.get("kicad_machine"), dict):
-            raise ToolError(f"{site_file}: missing required key kicad_machine")
-        site_data["kicad_machine"]["tool_checkout"] = mac_tool_checkout
-        try:
-            site_settings.validate(site_data, str(site_file))
-        except site_settings.SiteError as error:
-            raise ToolError(str(error)) from None
-        updated_site = json.dumps(site_data, indent=2, ensure_ascii=False) + "\n"
     if not dry_run:
         for rel in to_remove:
             target = root / rel
             if target.is_file():
                 target.unlink()
                 _prune_empty_dirs(target.parent, root)
-        if updated_site is not None:
-            _write(site_file, updated_site.encode("utf-8"), _ending(site_file))
     verb = "would remove" if dry_run else "removed"
     print(f"unvendored {current['name']} {current['version']}: {verb} {len(to_remove)} file(s), "
           f"kept {', '.join(sorted(KEEP_ON_UNVENDOR))}")
-    if updated_site is not None:
-        print(f"  {'would update' if dry_run else 'updated'} tools/board_graph_site.json "
-              f"(kicad_machine.tool_checkout = {mac_tool_checkout!r})")
     return 0
 
 
@@ -503,8 +475,6 @@ def main(argv=None):
     first.add_argument("--skip", nargs="+", default=[], metavar="PATH",
                        help="starter files to leave out: the ones this project keeps under another name")
     drop = commands.add_parser("unvendor", help="remove unmodified vendored tool files to use external board-graph")
-    drop.add_argument("--mac-tool-checkout", metavar="PATH",
-                      help="set kicad_machine.tool_checkout in tools/board_graph_site.json")
     drop.add_argument("--dry-run", action="store_true", help="print what would change without deleting files")
     sync = commands.add_parser("sync-agents", help="refresh shared AGENTS.md rules while preserving ## Product")
     sync.add_argument("--from", dest="source", default=None,
@@ -523,7 +493,7 @@ def main(argv=None):
         if args.command == "starter":
             return starter(args.root, args.source, args.ref, args.skip)
         if args.command == "unvendor":
-            return unvendor(args.root, args.mac_tool_checkout, args.dry_run)
+            return unvendor(args.root, args.dry_run)
         if args.command == "sync-agents":
             return sync_agents(args.root, args.source, args.ref)
         return update(args.root, args.source, args.ref)

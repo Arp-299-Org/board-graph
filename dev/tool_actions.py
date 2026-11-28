@@ -41,6 +41,7 @@ IPC_ROUTING_PREFIXES = (
 )
 IPC_ROUTING_EXACT = {
     "scripts/board_context.py",
+    "scripts/linux_screen.py",
     "scripts/pad_exits.py",
     "scripts/validate_board.py",
 }
@@ -369,10 +370,10 @@ def changed_ipc_routing_files(root: pathlib.Path, base_ref: str | None = None) -
     return base_ref, matched
 
 
-def check_mac_idle(host: str, key: pathlib.Path) -> tuple[bool, str]:
-    """Verify the configured KiCad machine has zero active pcbnew, editor_step, or routing_run processes."""
+def check_linux_idle(host: str, key: pathlib.Path) -> tuple[bool, str]:
+    """Verify the configured Linux KiCad VM has zero active pcbnew, editor_step, or routing_run processes."""
     if not host:
-        return False, "BOARD_GRAPH_DEV_MAC_HOST is not set"
+        return False, "BOARD_GRAPH_DEV_LINUX_HOST is not set"
     cmd = ["ssh", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no",
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
            "pgrep -fl '[p]cbnew|[e]ditor_step|[r]outing_run' || echo NONE_RUNNING"]
@@ -382,46 +383,43 @@ def check_mac_idle(host: str, key: pathlib.Path) -> tuple[bool, str]:
 
 
 def _run_remote_linux_smoke(root: pathlib.Path, linux_host: str, linux_key: pathlib.Path, changed_ipc: list[str], base_ref: str) -> dict:
-    idle, pgrep_out = check_mac_idle(linux_host, linux_key)
-    if not idle:
-        return {"outcome": "needs_lead", "findings": [f"Linux KiCad host {linux_host} is busy or unreachable ({pgrep_out})"], "detail": {"mac_idle": False, "pgrep": pgrep_out}}
     archive = subprocess.run(["git", "archive", "--format=tar", "HEAD", "scripts", "tools", "board"], cwd=str(root), capture_output=True)
     if archive.returncode != 0:
-        return {"outcome": "needs_lead", "findings": [f"git archive failed: {archive.stderr.decode('utf-8', errors='replace').strip()}"], "detail": {"mac_idle": True, "ipc_changed": True}}
+        return {"outcome": "needs_lead", "findings": [f"git archive failed: {archive.stderr.decode('utf-8', errors='replace').strip()}"], "detail": {"linux_idle": True, "ipc_changed": True}}
     smoke_dir = f"/tmp/board-graph-smoke-{uuid.uuid4().hex[:10]}"
     ssh_base = ["ssh", "-i", str(linux_key), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10", linux_host]
     unpack = subprocess.run([*ssh_base, f"mkdir -p {shlex.quote(smoke_dir)} && tar -xf - -C {shlex.quote(smoke_dir)}"], input=archive.stdout, capture_output=True)
     if unpack.returncode != 0:
-        return {"outcome": "needs_lead", "findings": [f"Failed to stage Linux smoke bundle on {linux_host}: {unpack.stderr.decode('utf-8', errors='replace').strip()}"], "detail": {"mac_idle": True, "ipc_changed": True}}
+        return {"outcome": "needs_lead", "findings": [f"Failed to stage Linux smoke bundle on {linux_host}: {unpack.stderr.decode('utf-8', errors='replace').strip()}"], "detail": {"linux_idle": True, "ipc_changed": True}}
     smoke_cmd = f"trap 'rm -rf {shlex.quote(smoke_dir)}' EXIT; DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 /opt/board-graph/.venv-kicad-ipc/bin/python - {shlex.quote(smoke_dir)}"
-    done = subprocess.run([*ssh_base, smoke_cmd], input=_MAC_SMOKE_SCRIPT, capture_output=True, text=True, timeout=180)
+    done = subprocess.run([*ssh_base, smoke_cmd], input=_LINUX_SMOKE_SCRIPT, capture_output=True, text=True, timeout=180)
     if done.returncode != 0:
         err_text = ((done.stdout or "") + "\n" + (done.stderr or "")).strip()
-        return {"outcome": "needs_lead", "findings": [f"Linux live KiCad 10 smoke failed (exit {done.returncode}): {_tail(err_text)}"], "detail": {"mac_idle": True, "ipc_changed": True, "changed_files": changed_ipc, "raw_output": err_text[-2000:]}}
+        return {"outcome": "needs_lead", "findings": [f"Linux live KiCad 10 smoke failed (exit {done.returncode}): {_tail(err_text)}"], "detail": {"linux_idle": True, "ipc_changed": True, "changed_files": changed_ipc, "raw_output": err_text[-2000:]}}
     last_json = next((json.loads(line) for line in reversed(done.stdout.splitlines()) if line.strip().startswith("{")), {})
-    return {"outcome": "pass", "findings": [], "detail": {"mac_idle": True, "ipc_changed": True, "base_ref": base_ref, "changed_files": changed_ipc, "smoke": last_json}}
+    return {"outcome": "pass", "findings": [], "detail": {"linux_idle": True, "ipc_changed": True, "base_ref": base_ref, "changed_files": changed_ipc, "smoke": last_json}}
 
 
 def _run_local_linux_smoke(root: pathlib.Path, changed_ipc: list[str], base_ref: str) -> dict:
     local_busy = subprocess.run(["pgrep", "-fl", "pcbnew|editor_step|routing_run"], capture_output=True, text=True)
     if local_busy.returncode == 0 and local_busy.stdout.strip():
-        return {"outcome": "needs_lead", "findings": [f"Local KiCad editor is busy ({_tail(local_busy.stdout)})"], "detail": {"mac_idle": False}}
+        return {"outcome": "needs_lead", "findings": [f"Local KiCad editor is busy ({_tail(local_busy.stdout)})"], "detail": {"linux_idle": False}}
     smoke_dir = pathlib.Path(f"/tmp/board-graph-smoke-{uuid.uuid4().hex[:10]}")
     smoke_dir.mkdir(parents=True, exist_ok=True)
     try:
         archive = subprocess.run(["git", "archive", "--format=tar", "HEAD", "scripts", "tools", "board"], cwd=str(root), capture_output=True)
         subprocess.run(["tar", "-xf", "-", "-C", str(smoke_dir)], input=archive.stdout, check=True, capture_output=True)
-        done = subprocess.run([sys.executable, "-", str(smoke_dir)], input=_MAC_SMOKE_SCRIPT, capture_output=True, text=True, timeout=180)
+        done = subprocess.run([sys.executable, "-", str(smoke_dir)], input=_LINUX_SMOKE_SCRIPT, capture_output=True, text=True, timeout=180)
         if done.returncode != 0:
             err_text = ((done.stdout or "") + "\n" + (done.stderr or "")).strip()
-            return {"outcome": "needs_lead", "findings": [f"Local Linux KiCad 10 smoke failed (exit {done.returncode}): {_tail(err_text)}"], "detail": {"mac_idle": True, "ipc_changed": True, "changed_files": changed_ipc}}
+            return {"outcome": "needs_lead", "findings": [f"Local Linux KiCad 10 smoke failed (exit {done.returncode}): {_tail(err_text)}"], "detail": {"linux_idle": True, "ipc_changed": True, "changed_files": changed_ipc}}
         last_json = next((json.loads(line) for line in reversed(done.stdout.splitlines()) if line.strip().startswith("{")), {})
-        return {"outcome": "pass", "findings": [], "detail": {"mac_idle": True, "ipc_changed": True, "base_ref": base_ref, "changed_files": changed_ipc, "smoke": last_json}}
+        return {"outcome": "pass", "findings": [], "detail": {"linux_idle": True, "ipc_changed": True, "base_ref": base_ref, "changed_files": changed_ipc, "smoke": last_json}}
     finally:
         subprocess.run(["rm", "-rf", str(smoke_dir)], capture_output=True)
 
 
-_MAC_SMOKE_SCRIPT = """
+_LINUX_SMOKE_SCRIPT = """
 import json, pathlib, shutil, sys, tempfile, traceback
 
 smoke_dir = pathlib.Path(sys.argv[1])
@@ -432,7 +430,6 @@ sys.path.insert(0, str(smoke_dir / "tools" / "kicad"))
 import editor_step_kicad
 import kicad_ipc
 import kicad_lay
-import kicad_route
 import test_dense_board_integration as dense
 from invoke_kicad_cli import run_kicad_cli
 
@@ -454,7 +451,7 @@ editor_step_kicad.refuse_if_editor_running()
 proc, socket = editor_step_kicad.open_editor(pcb_path)
 try:
     connected = kicad_ipc.connect_board(socket_path=socket, expected_project=pro_path)
-    route = kicad_route.KipyBoard(str(proc.pid))
+    route = kicad_ipc.KipyBoard(str(proc.pid))
     board = kicad_lay.KipyLayBoard.__new__(kicad_lay.KipyLayBoard)
     board.route = route
     board.board = route.board
@@ -491,28 +488,21 @@ finally:
 
 
 def run_live_smoke(root: pathlib.Path) -> dict:
-    """Check KiCad machine idle state and run a disposable KiCad 10 CLI + live IPC smoke in /tmp if IPC/routing changed."""
+    """Check Linux KiCad VM idle state and run a disposable KiCad 10 CLI + live IPC smoke in /tmp if IPC/routing changed."""
     root = pathlib.Path(root)
-    host = os.environ.get("BOARD_GRAPH_DEV_MAC_HOST", "").strip()
-    key = pathlib.Path(os.environ.get("BOARD_GRAPH_DEV_MAC_KEY", "~/.ssh/id_ed25519")).expanduser()
     linux_host = os.environ.get("BOARD_GRAPH_DEV_LINUX_HOST", "").strip()
     linux_key = pathlib.Path(os.environ.get("BOARD_GRAPH_DEV_LINUX_KEY", "~/.ssh/google_compute_engine")).expanduser()
-    if not host and linux_host:
+    if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and not linux_host:
         base_ref, changed_ipc = changed_ipc_routing_files(root)
         if not changed_ipc:
-            return {"outcome": "pass", "findings": [], "detail": {"mac_idle": True, "ipc_changed": False, "base_ref": base_ref, "skipped": "no production IPC or routing files changed"}}
-        return _run_remote_linux_smoke(root, linux_host, linux_key, changed_ipc, base_ref)
-    if not host and sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
-        base_ref, changed_ipc = changed_ipc_routing_files(root)
-        if not changed_ipc:
-            return {"outcome": "pass", "findings": [], "detail": {"mac_idle": True, "ipc_changed": False, "base_ref": base_ref, "skipped": "no production IPC or routing files changed"}}
+            return {"outcome": "pass", "findings": [], "detail": {"linux_idle": True, "ipc_changed": False, "base_ref": base_ref, "skipped": "no production IPC or routing files changed"}}
         return _run_local_linux_smoke(root, changed_ipc, base_ref)
-    idle, pgrep_out = check_mac_idle(host, key)
+    idle, pgrep_out = check_linux_idle(linux_host, linux_key)
     if not idle:
         return {
             "outcome": "needs_lead",
-            "findings": [f"Mac {host} is not idle or unreachable ({pgrep_out}); never interrupt an active run"],
-            "detail": {"mac_idle": False, "pgrep": pgrep_out},
+            "findings": [f"Linux KiCad VM {linux_host or '(unset)'} is not idle or unreachable ({pgrep_out}); never interrupt an active run"],
+            "detail": {"linux_idle": False, "pgrep": pgrep_out},
         }
     base_ref, changed_ipc = changed_ipc_routing_files(root)
     if not changed_ipc:
@@ -520,68 +510,13 @@ def run_live_smoke(root: pathlib.Path) -> dict:
             "outcome": "pass",
             "findings": [],
             "detail": {
-                "mac_idle": True,
+                "linux_idle": True,
                 "ipc_changed": False,
                 "base_ref": base_ref,
                 "skipped": "no production IPC or routing files changed",
             },
         }
-    archive = subprocess.run(
-        ["git", "archive", "--format=tar", "HEAD", "scripts", "tools", "board"],
-        cwd=str(root),
-        capture_output=True,
-    )
-    if archive.returncode != 0:
-        return {
-            "outcome": "needs_lead",
-            "findings": [f"git archive failed: {archive.stderr.decode('utf-8', errors='replace').strip()}"],
-            "detail": {"mac_idle": True, "ipc_changed": True, "changed_files": changed_ipc},
-        }
-    smoke_dir = f"/tmp/board-graph-smoke-{uuid.uuid4().hex[:10]}"
-    # Stream archive separately from inline python script so binary tar never collides with bash stdin
-    unpack = subprocess.run(
-        ["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
-         f"mkdir -p {shlex.quote(smoke_dir)} && tar -xf - -C {shlex.quote(smoke_dir)}"],
-        input=archive.stdout,
-        capture_output=True,
-    )
-    if unpack.returncode != 0:
-        err = unpack.stderr.decode("utf-8", errors="replace").strip()
-        return {
-            "outcome": "needs_lead",
-            "findings": [f"Failed to stage disposable smoke bundle on {host}: {err}"],
-            "detail": {"mac_idle": True, "ipc_changed": True, "changed_files": changed_ipc},
-        }
-    smoke_cmd = (
-        f"trap 'rm -rf {shlex.quote(smoke_dir)}' EXIT; "
-        f"~/board-graph/.venv-kicad-ipc/bin/python - {shlex.quote(smoke_dir)}"
-    )
-    done = subprocess.run(
-        ["ssh", "-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, smoke_cmd],
-        input=_MAC_SMOKE_SCRIPT,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if done.returncode != 0:
-        err_text = ((done.stdout or "") + "\n" + (done.stderr or "")).strip()
-        return {
-            "outcome": "needs_lead",
-            "findings": [f"Mac live KiCad 10 smoke failed (exit {done.returncode}): {_tail(err_text)}"],
-            "detail": {"mac_idle": True, "ipc_changed": True, "changed_files": changed_ipc, "raw_output": err_text[-2000:]},
-        }
-    last_json = next((json.loads(line) for line in reversed(done.stdout.splitlines()) if line.strip().startswith("{")), {})
-    return {
-        "outcome": "pass",
-        "findings": [],
-        "detail": {
-            "mac_idle": True,
-            "ipc_changed": True,
-            "base_ref": base_ref,
-            "changed_files": changed_ipc,
-            "smoke": last_json,
-        },
-    }
+    return _run_remote_linux_smoke(root, linux_host, linux_key, changed_ipc, base_ref)
 
 
 def _pyproject_version(root: pathlib.Path) -> str | None:

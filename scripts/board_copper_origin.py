@@ -49,7 +49,6 @@ from routing_evidence import adoption_problem  # noqa: E402
 import kicad_rules_geom as rg  # noqa: E402
 import kicad_sexp  # noqa: E402
 from kicad_sexp import child, copper_layers as _board_copper_layers, parse  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 CARD = "routing_batch"  # the Routing card: the owner's record there accepts copper
 OWNER = "owner"
@@ -162,7 +161,7 @@ def said(items):
 
 
 def git(root, *args, check=True):
-    done = subprocess.run(["git", *args], cwd=str(root), capture_output=True, check=False, **NO_WINDOW)
+    done = subprocess.run(["git", *args], cwd=str(root), capture_output=True, check=False)
     if done.returncode and check:
         raise Unreadable(f"git {' '.join(args)}: {done.stderr.decode('utf-8', 'replace').strip()}")
     return done.stdout if done.returncode == 0 else None

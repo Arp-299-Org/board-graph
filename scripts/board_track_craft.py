@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
-"""Run check_track_craft.py safely via the configured KiCad machine (or locally under one_machine)."""
+"""Run check_track_craft.py on this Linux VM's KiCad Python."""
 from __future__ import annotations
 
 import argparse
-import io
-import json
 import os
 import pathlib
-import shlex
 import subprocess
 import sys
-import tarfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -26,14 +22,9 @@ import boards  # noqa: E402
 if __name__ == "__main__":
     boards.take_argument()
 
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
-
 TOOL_ROOT = tool_paths.TOOL_ROOT
 ROOT = tool_paths.project_root()
 CHECKER_REL = "tools/kicad/check_track_craft.py"
-MAC_KICAD_PYTHON = "/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3"
-REPORT_START = "__BOARD_GRAPH_TRACK_CRAFT_REPORT_START__"
-REPORT_END = "__BOARD_GRAPH_TRACK_CRAFT_REPORT_END__"
 
 
 def _local_kicad_python() -> str:
@@ -55,32 +46,6 @@ def _resolve_project_file(raw: str | None, default_rel: str | None = None) -> pa
     return None
 
 
-def _build_stage_tar(
-    board_path: pathlib.Path,
-    checker_path: pathlib.Path,
-    witness_path: pathlib.Path | None,
-) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tf:
-        for arcname, src in (
-            ("check_track_craft.py", checker_path),
-            ("board.kicad_pcb", board_path),
-        ):
-            tf.add(str(src), arcname=arcname)
-        if witness_path is not None:
-            tf.add(str(witness_path), arcname="witnesses.json")
-    return buf.getvalue()
-
-
-def _extract_remote_report(stdout: str) -> tuple[str, str | None]:
-    if REPORT_START not in stdout or REPORT_END not in stdout:
-        return stdout, None
-    before, rest = stdout.split(REPORT_START, 1)
-    payload, after = rest.split(REPORT_END, 1)
-    cleaned = (before.rstrip("\n") + "\n" + after.lstrip("\n")).strip()
-    return (cleaned + "\n") if cleaned else "", payload.strip() + "\n"
-
-
 def _run_local(
     board_path: pathlib.Path,
     checker_path: pathlib.Path,
@@ -98,7 +63,7 @@ def _run_local(
     if witness_path is not None:
         cmd.extend(["--witnesses", str(witness_path)])
     try:
-        done = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout, check=False, **NO_WINDOW)
+        done = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         print(f"track-craft timed out after {timeout}s", file=sys.stderr)
         return 124
@@ -109,60 +74,8 @@ def _run_local(
     return done.returncode
 
 
-def _run_remote(
-    mac_mod,
-    board_path: pathlib.Path,
-    checker_path: pathlib.Path,
-    output_path: pathlib.Path | None,
-    geometry: bool,
-    witness_path: pathlib.Path | None,
-    timeout: int,
-) -> int:
-    tar_bytes = _build_stage_tar(board_path, checker_path, witness_path)
-    extra_flags: list[str] = []
-    if output_path is not None:
-        extra_flags.extend(["--json", '"$tmp/report.json"'])
-    if geometry:
-        extra_flags.append("--geometry")
-    if witness_path is not None:
-        extra_flags.extend(["--witnesses", '"$tmp/witnesses.json"'])
-    kicad_py = shlex.quote(MAC_KICAD_PYTHON)
-    flags_str = " ".join(extra_flags)
-    remote_cmd = (
-        'tmp=$(mktemp -d /tmp/board-graph-tc.XXXXXX) && '
-        'trap \'rm -rf "$tmp"\' EXIT && '
-        'tar -xf - -C "$tmp" && '
-        'rc=0 && '
-        f'KICAD_PY="${{KICAD_PYTHON:-{kicad_py}}}" && '
-        f'"$KICAD_PY" "$tmp/check_track_craft.py" "$tmp/board.kicad_pcb" {flags_str} || rc=$?; '
-        'if [ -f "$tmp/report.json" ]; then '
-        f'printf "\\n{REPORT_START}\\n"; cat "$tmp/report.json"; printf "\\n{REPORT_END}\\n"; '
-        'fi; exit "$rc"'
-    )
-    argv = [
-        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-        "-i", str(mac_mod.KEY), mac_mod.HOST, remote_cmd,
-    ]
-    try:
-        done = subprocess.run(argv, input=tar_bytes, capture_output=True, timeout=timeout, check=False, **NO_WINDOW)
-    except subprocess.TimeoutExpired:
-        print(f"track-craft on {mac_mod.HOST} timed out after {timeout}s", file=sys.stderr)
-        return 124
-    stdout_text, report_payload = _extract_remote_report(done.stdout.decode("utf-8", errors="replace"))
-    stderr_text = done.stderr.decode("utf-8", errors="replace")
-    if stdout_text:
-        sys.stdout.write(stdout_text)
-    if stderr_text:
-        sys.stderr.write(stderr_text)
-    if output_path is not None and report_payload is not None:
-        json.loads(report_payload)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(report_payload, encoding="utf-8")
-    return done.returncode
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run track-craft check on the configured KiCad machine")
+    parser = argparse.ArgumentParser(description="Run track-craft check using KiCad Python")
     parser.add_argument("board_path", nargs="?", help="path to .kicad_pcb (defaults to board description pcb)")
     parser.add_argument("--json", "--output", dest="output", help="write JSON report to this path")
     parser.add_argument("--geometry", action="store_true")
@@ -172,7 +85,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     import board_description  # noqa: E402
-    import mac  # noqa: E402
 
     board_path = _resolve_project_file(args.board_path, board_description.load().rel("pcb"))
     if board_path is None or not board_path.is_file():
@@ -184,10 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     output_path = _resolve_project_file(args.output)
     checker_path = TOOL_ROOT / CHECKER_REL
-
-    if mac.LOCAL:
-        return _run_local(board_path, checker_path, output_path, args.geometry, witness_path, args.timeout)
-    return _run_remote(mac, board_path, checker_path, output_path, args.geometry, witness_path, args.timeout)
+    return _run_local(board_path, checker_path, output_path, args.geometry, witness_path, args.timeout)
 
 
 if __name__ == "__main__":

@@ -1,17 +1,14 @@
-"""SQLite State, Remote SSH state proxy, and HTTP serve helpers for board_graph."""
+"""Local SQLite State helpers for board_graph."""
 from __future__ import annotations
 
-import sys
-import atexit
-import base64
 import hashlib
 import json
 import pathlib
 import sqlite3
-import subprocess
-import tempfile
+import sys
 import uuid
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
+
 
 def _bg():
     mod = sys.modules.get("board_graph")
@@ -21,27 +18,11 @@ def _bg():
 
 
 def open_state(where_from, records):
-    """The State at `where_from` (place()): the Mac's over SSH, or a file. Raises mac.MacError when the Mac does
-    not answer."""
-    state = (_bg().Remote(where_from["path"], records) if where_from["how"] == "ssh" else
-             _bg().State(where_from["path"], records, where_from["imports"]))
+    """Open the local SQLite State at `where_from`."""
+    state = _bg().State(where_from["path"], records, where_from["imports"])
     state.selected_state_path = where_from["path"] if where_from["how"] in ("--state", _bg().STATE_ENV) else None
-    state.publish_reports = where_from["how"] in ("mac", "ssh")
-    if where_from["how"] != "ssh":
-        state.mac_keep_pace = _bg().read_mac_keep_pace(where_from)
+    state.publish_reports = where_from["how"] == "local"
     return state
-
-
-class UnconfirmedWrite(_bg().mac.MacError):
-    """The server may have committed the request before the response was lost."""
-
-
-def unreached(where_from, error, command):
-    """The one line a command prints when the Mac, which holds the database, does not answer."""
-    if isinstance(error, _bg().UnconfirmedWrite):
-        return f"{command}: {error}. Reopen this checkout to reconcile the receipt with the Mac before retrying."
-    return (f"{command}: the graph's database is on the Mac ({where_from['path']}) and the Mac did not answer "
-            f"({error}); " + ("it was not read" if command == "where" else "nothing was written, here or there"))
 
 
 class State:
@@ -60,7 +41,6 @@ class State:
         self.records = pathlib.Path(records)
         self.imports = pathlib.Path(imports) if imports is not None else self.records
         self.on_change = None
-        self.mac_keep_pace = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db:
             if self.schema_changes(db):
@@ -576,235 +556,3 @@ class State:
         if last["outcome"] != "needs_owner" or not isinstance(question, dict):
             return None
         return dict(question, node=last["node"], asked_at=last["at"])
-
-
-class Remote(State):
-    """The Mac's database from another machine, over the SSH path scripts/mac.py uses.
-
-    Opening it fetches a copy of the database (one round trip; the Mac imports its main checkout's record files
-    first), and every read answers from that copy, read-only. Every write is one round trip: `serve` on the Mac
-    runs the same State method there, one transaction under SQLite's write lock with the check that decides it
-    under the same lock, refreshes the page's view.json there, and sends the database back, so the copy is current
-    after each write. A record file this checkout exports is written here after the Mac's write. A Mac that does
-    not acknowledge a write leaves its result uncertain. Reopening reads committed state and recovers the local export.
-    """
-
-    def __init__(self, path, records=_bg().RECORDS):
-        self.path = path  # the database on the Mac, in words
-        self.records = pathlib.Path(records)
-        self.imports = None
-        self.on_change = None
-        self.mac_keep_pace = None
-        self.imported = 0
-        self.copy_path = pathlib.Path(tempfile.gettempdir()) / f"board-graph-{uuid.uuid4().hex}.sqlite3"
-        atexit.register(self.close)
-        self.call("read")
-        self.recover_deliveries()
-
-    def pending_folder(self):
-        parent = self.records.parent
-        if parent.is_dir():
-            directory = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=parent, capture_output=True,
-                                       text=True, **_bg().NO_WINDOW_KWARGS)
-            if directory.returncode == 0:
-                namespace = hashlib.sha256(str(self.records.resolve()).encode()).hexdigest()
-                return pathlib.Path(directory.stdout.strip()) / "board-graph-pending" / namespace
-        return self.records.with_name("." + self.records.name + ".pending")
-
-    def recover_deliveries(self):
-        pending = self.pending_folder()
-        if not pending.is_dir():
-            return
-        rows = {r["record_name"]: r for r in self.transitions()}
-        for marker in pending.glob("*.json"):
-            committed = rows.get(marker.name)
-            if committed:
-                intended = json.loads(marker.read_bytes())
-                _bg().workflow_history.identical_record(committed, intended, marker.name)
-                _bg().workflow_history.publish(self.records / marker.name, _bg().record_text(committed))
-                marker.unlink(missing_ok=True)
-
-    def close(self):
-        with suppress(OSError):
-            self.copy_path.unlink()
-
-    def connect(self):
-        db = sqlite3.connect(f"{self.copy_path.as_uri()}?mode=ro", uri=True, timeout=_bg().BUSY, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        return db
-
-    @contextmanager
-    def writing(self):
-        raise RuntimeError("a Remote writes through call(), one round trip to the Mac per write")
-        yield  # noqa: unreachable, makes this a generator as the base's is
-
-    def call(self, op, graph=None, **args):
-        """One round trip: `op` (OPS) with `args` on the Mac's database, with this checkout's `graph` when the op
-        needs one. Returns what it returned there and keeps the copy it sent back; raises what it raised there (a
-        ValueError as ValueError, a busy database as sqlite3.OperationalError, else RuntimeError), and
-        mac.MacError when the Mac did not answer."""
-        wire_op = "approval_" + op if "approval_history_seq" in (args.get("inputs") or {}) else op
-        request = {"op": wire_op, "args": args, "graph": graph.data if graph is not None else None}
-        try:
-            answer = _bg().remote_call(json.dumps(request))
-        except _bg().mac.MacError as error:
-            if op != "read":
-                raise _bg().UnconfirmedWrite(f"Mac write acknowledgment missing for {op}: {error}") from error
-            raise
-        if "error" in answer:
-            kind = answer["error"].get("type")
-            raise {"ValueError": ValueError, "OperationalError": sqlite3.OperationalError}.get(kind, RuntimeError)(
-                answer["error"].get("message", "serve on the Mac failed"))
-        self.copy_path.write_bytes(base64.b64decode(answer["copy"]))
-        if "mac_keep_pace" in answer:
-            self.mac_keep_pace = answer["mac_keep_pace"]
-        elif op == "read":
-            self.mac_keep_pace = None
-        if op != "read":
-            self.changed()
-        return answer["result"]
-
-    def append(self, graph, track, node, outcome, target, actor, note, evidence=None, inputs=None, at=None,
-               export=False, close_open=False, from_position=False, record_name=None, tokens=None, attempt_id=None,
-               release_launch=False, launch_note=None):
-        at = at or _bg().now()
-        path = None
-        if export:
-            record_name = record_name or _bg().record_file_name(at, node, outcome)
-            self.records.mkdir(parents=True, exist_ok=True)
-            path = self.records / record_name
-            if path.exists():
-                raise ValueError(f"record already exists: {path}")
-        # tokens travels only when set: the Mac's serve may still run the code before this argument for the minute
-        # after a push to main, until its keep-pace sync, and must not refuse every record meanwhile.
-        extra = {"tokens": tokens} if tokens is not None else {}
-        if attempt_id is not None:
-            extra["attempt_id"] = attempt_id
-        if release_launch:
-            extra["release_launch"] = release_launch
-        if launch_note is not None:
-            extra["launch_note"] = launch_note
-        marker = None
-        if path is not None:
-            marker = self.pending_folder() / record_name
-            intended = dict(at=at, track=track, node=node, outcome=outcome, target=target, actor=actor, note=note,
-                            evidence=evidence or [], inputs=inputs or {})
-            _bg().workflow_history.publish(marker, _bg().record_text(intended))
-        try:
-            item = self.call("append", graph, track=track, node=node, outcome=outcome, target=target, actor=actor,
-                             note=note, evidence=evidence, inputs=inputs, at=at, export=False, close_open=close_open,
-                             from_position=from_position, record_name=record_name, **extra)
-        except ValueError:
-            if marker:
-                marker.unlink(missing_ok=True)
-            raise
-        if path is not None:
-            _bg().workflow_history.publish(path, _bg().record_text(item))
-            marker.unlink(missing_ok=True)
-        return item
-
-    def start_attempt(self, node, action, inputs, started_at, actor=None, note="", checkout=None, track=None,
-                      db=None, brief=None, run_id=None, graph=None, launch=False):
-        extra = {"run_id": run_id} if run_id is not None else {}
-        if launch:
-            extra["launch"] = True
-        return self.call("start_attempt", graph, node=node, action=action, inputs=inputs, started_at=started_at,
-                         actor=actor, note=note, checkout=checkout, track=track, brief=brief, **extra)
-
-    def open_work(self, graph, node, actor, note, inputs, checkout, take=False, at=None, brief=None, run_id=None,
-                  launch=False):
-        extra = {"run_id": run_id} if run_id is not None else {}
-        if launch:
-            extra["launch"] = True
-        attempt, already, others = self.call("open_work", graph, node=node, actor=actor, note=note, inputs=inputs,
-                                             checkout=checkout, take=take, at=at or _bg().now(), brief=brief, **extra)
-        return attempt, already, others
-
-    def finish_attempt(self, run_id, finished_at, outcome, report_path, report_sha256, report=None):
-        return self.call("finish_attempt", run_id=run_id, finished_at=finished_at, outcome=outcome,
-                         report_path=report_path, report_sha256=report_sha256, report=report)
-
-    def keep_tokens(self, run_id, tokens):
-        return self.call("keep_tokens", run_id=run_id, tokens=tokens)
-
-    def keep_launcher(self, run_id, result):
-        return self.call("keep_launcher", run_id=run_id, result=result)
-
-    def finish_launch(self, run_id, reason, abnormal, termination_unconfirmed=False):
-        return self.call("finish_launch", run_id=run_id, reason=reason, abnormal=abnormal,
-                         termination_unconfirmed=termination_unconfirmed)
-
-    def ack_launch(self, run_id, actor, note, verified_stopped=False):
-        return self.call("ack_launch", run_id=run_id, actor=actor, note=note, verified_stopped=verified_stopped)
-
-    def start_upkeep(self, node, why, started_at):
-        return self.call("start_upkeep", node=node, why=why, started_at=started_at)
-
-    def finish_upkeep(self, run_id, finished_at, outcome, said, mac_skipped, problems):
-        return self.call("finish_upkeep", run_id=run_id, finished_at=finished_at, outcome=outcome, said=said,
-                         mac_skipped=mac_skipped, problems=problems)
-
-    def keep_full_read(self, machine, view):
-        return self.call("keep_full_read", machine=machine, view=view)
-
-    def record_checks(self, at, commit, run_id, event, passed, open_count, checks, note=None):
-        return self.call("record_checks", at=at, commit=commit, run_id=run_id, event=event, passed=passed,
-                         open_count=open_count, checks=checks, note=note)
-
-
-def remote_call(request_text):
-    """One request to `serve` on the Mac, run in its main checkout over SSH; the answer, parsed. Raises
-    mac.MacError when the Mac does not answer, or serve there did not answer in JSON."""
-    result = _bg().mac.ssh(_bg().SERVE, request_text, _bg().SERVE_TIMEOUT)
-    out = _bg().mac.text(result.stdout).strip()
-    try:
-        answer = json.loads(out.splitlines()[-1]) if out else None
-    except ValueError:
-        answer = None
-    if not isinstance(answer, dict):
-        said = _bg().mac.text(result.stderr).strip() or out or f"exit {result.returncode}"
-        raise _bg().mac.MacError(f"serve on the Mac did not answer: {' '.join(said.split())[:300]}")
-    return answer
-
-
-def serve(request, where_from, records=_bg().RECORDS, graph_path=_bg().GRAPH):
-    """One request from a Remote, on this machine's database (`where_from`, place()): {"op", "args", "graph"}.
-    The answer: {"result", "copy"} (the database's bytes after the op, base64) or {"error": {"type", "message"}}.
-
-    Opening the database imports the record files in where_from["imports"] it has not seen, and the view in
-    where_from["view"] follows every write, drawn with this checkout's graph (the Mac's main); the op itself
-    uses the graph the request sent, the caller's, which can hold a node this checkout's does not.
-    """
-    try:
-        op = request.get("op")
-        if op in ("approval_append", "approval_open_work", "approval_start_attempt"):
-            op = op[len("approval_"):]
-        if op not in _bg().OPS:
-            raise ValueError(f"serve does not know the operation {op!r}")
-        state = _bg().State(where_from["path"], records, where_from["imports"])
-        state.selected_state_path = where_from["path"] if where_from["how"] in ("--state", _bg().STATE_ENV) else None
-        keep_pace = _bg().read_mac_keep_pace(where_from)
-        state.mac_keep_pace = keep_pace
-        if where_from["view"]:
-            try:
-                _bg().follow(_bg().Graph(graph_path), state, where_from["view"])
-            except (OSError, ValueError) as error:
-                sys.stderr.write(f"the view does not follow this write ({error}); the state is written\n")
-            else:
-                if state.imported:
-                    state.changed()
-        args = dict(request.get("args") or {})
-        if op == "read":
-            result = None
-        elif op in ("append", "open_work"):
-            result = getattr(state, op)(_bg().Graph(data=request["graph"]), **args)
-        elif op == "start_attempt" and request.get("graph") is not None:
-            result = state.start_attempt(graph=_bg().Graph(data=request["graph"]), **args)
-        else:
-            result = getattr(state, op)(**args)
-        answer = {"result": result, "copy": base64.b64encode(state.copy()).decode("ascii")}
-        if keep_pace is not None:
-            answer["mac_keep_pace"] = keep_pace
-        return answer
-    except Exception as error:  # noqa: BLE001 - the error travels back as data, typed, and is raised there
-        return {"error": {"type": type(error).__name__, "message": str(error)}}

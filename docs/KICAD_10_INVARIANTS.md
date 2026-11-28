@@ -4,7 +4,7 @@ Real-world invariants learned from live KiCad 10, OS, and CLI failures. Probe re
 
 ## Rule for Triage
 
-Before editing code that crosses a KiCad file format, IPC (`kipy`), X11/macOS GUI, shell, or agent CLI boundary, inspect the real schema, config file, or command output once first. Unit tests with mocks prove logic against assumptions; they do not prove the boundary behaves that way.
+Before editing code that crosses a KiCad file format, IPC (`kipy`), X11 GUI, shell, or agent CLI boundary, inspect the real schema, config file, or command output once first. Unit tests with mocks prove logic against assumptions; they do not prove the boundary behaves that way.
 
 ## `.kicad_pcb` S-Expression Normalizations
 
@@ -27,11 +27,11 @@ Before editing code that crosses a KiCad file format, IPC (`kipy`), X11/macOS GU
 - **O(1) session queries:** Read footprints, enabled layers, and netclasses once per session via `KipyBoardCacheMixin` (`scripts/kicad_ipc.py`), using bulk `get_netclass_for_nets()` instead of per-pad RPC loops.
 - **Sockets:** Primary server binds `/tmp/kicad/api.sock`; secondary instances bind `/tmp/kicad/api-<pid>.sock`. Match `board.document.project.path` and `board.document.board_filename` before mutating.
 
-## Headless Linux (`Xvfb`) and macOS Boundaries
+## Headless Linux (`Xvfb`) Boundaries
 
 - **First-run `"KiCad Setup"` wizard:** KiCad 10 pops up a modal `"KiCad Setup"` dialog (leaving `/tmp/kicad/api.sock` returning `KiCad is not ready to reply`) unless `~/.config/kicad/10.0/` has `kicad_common.json` (`meta.version = 6`, `api.enable_server = true`, `graphics.canvas_type = 2`, `do_not_show_again`), `kicad.json` (`system.first_run_shown = true`), `pcbnew.json` (`system.first_run_shown = true`), sibling app configs, and global library tables (`docker/entrypoint.sh`).
 - **X11 window manager & visibility:** Run `openbox` inside `Xvfb`, pass `LIBGL_ALWAYS_SOFTWARE=1` and `NO_AT_BRIDGE=1`, and pass `--onlyvisible` to `xdotool search` (`scripts/kicad_reload_board.py`) so hidden GTK `pcbnew` helper windows do not trip `not_idle()`.
-- **Locks & paths:** Linux locks `.kicad_pcb` via `os.chmod` write bits (`0o200`), macOS uses `chflags uchg`. Always `resolve()` temp/project roots on macOS (`/var` -> `/private/var`), except keep Python virtualenv binaries (`sys.executable` / `.venv/bin/python`) unresolved via `os.path.abspath()` so `pyvenv.cfg` stays visible.
+- **Locks & paths:** Linux locks `.kicad_pcb` via `os.chmod` write bits (`0o200`). Keep Python virtualenv binaries (`sys.executable` / `.venv/bin/python`) unresolved via `os.path.abspath()` so `pyvenv.cfg` stays visible.
 
 ## Fabrication and Agent CLI Boundaries
 

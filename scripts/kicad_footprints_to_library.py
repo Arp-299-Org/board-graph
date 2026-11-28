@@ -8,7 +8,7 @@ footprint no board part uses is deleted. Offline: reads a saved board, writes on
 The board and the library's name come from the board's description (scripts/board_description.py); the
 library is the folder of that name beside the board.
 
-  kicad_run.ps1 -Mode Offline -Project <board folder> -Script scripts/kicad_footprints_to_library.py -ScriptArgs --apply
+  python3 scripts/kicad_runner.py offline --project <board folder> --script scripts/kicad_footprints_to_library.py -- --apply
 """
 from __future__ import annotations
 

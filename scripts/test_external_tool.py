@@ -103,21 +103,15 @@ class ToolPathsTests(unittest.TestCase):
             self.assertEqual(tool_paths.tool_fingerprint(proj, environ={tool_paths.ENV: str(proj)}), expected)
 
 
-class SiteSettingsToolCheckoutTests(unittest.TestCase):
-    def test_optional_tool_checkout_validates_and_loads(self):
-        data = copy.deepcopy(test_site_settings.OTHER)
-        self.assertIsNone(site_settings.Settings(site_settings.validate(data), "site.json").tool_checkout)
-        data["kicad_machine"]["tool_checkout"] = "~/board-graph"
-        loaded = site_settings.Settings(site_settings.validate(data), "site.json")
-        self.assertEqual(loaded.tool_checkout, "~/board-graph")
-        bad = copy.deepcopy(data)
-        bad["kicad_machine"]["tool_checkout"] = ""
-        with self.assertRaisesRegex(site_settings.SiteError, r"kicad_machine\.tool_checkout must be text"):
+class SiteSettingsLinuxOnlyTests(unittest.TestCase):
+    def test_legacy_kicad_machine_rejected(self):
+        bad = {"kicad_machine": {"ssh_host": "kicad@other", "checkout": "~/other"}, "state_database": "db.sqlite3"}
+        with self.assertRaisesRegex(site_settings.SiteError, "no longer supported"):
             site_settings.validate(bad)
 
 
 class UnvendorTests(unittest.TestCase):
-    def _make_vendored_project(self, root: pathlib.Path, *, one_machine=False):
+    def _make_vendored_project(self, root: pathlib.Path):
         (root / "scripts").mkdir(parents=True)
         (root / "tools" / "kicad").mkdir(parents=True)
         (root / "tools" / "board_graph_view").mkdir(parents=True)
@@ -129,7 +123,7 @@ class UnvendorTests(unittest.TestCase):
         (root / "scripts" / "board_graph_project_actions.py").write_bytes(b"ACTIONS = {}\n")
         (root / "tools" / "board_graph.json").write_text('{"nodes": []}\n', encoding="utf-8")
         (root / "AGENTS.md").write_text("# agents\n", encoding="utf-8")
-        site = {"one_machine": True, "state_database": "db.sqlite3"} if one_machine else copy.deepcopy(test_site_settings.OTHER)
+        site = {"one_machine": True, "state_database": "db.sqlite3"}
         (root / "tools" / "board_graph_site.json").write_text(json.dumps(site), encoding="utf-8")
         files = {
             "scripts/a.py": board_graph_tool.digest(b"print('a')\n"),
@@ -152,11 +146,9 @@ class UnvendorTests(unittest.TestCase):
             self._make_vendored_project(root)
 
             # Dry run keeps everything.
-            self.assertEqual(board_graph_tool.unvendor(root, mac_tool_checkout="~/board-graph", dry_run=True), 0)
+            self.assertEqual(board_graph_tool.unvendor(root, dry_run=True), 0)
             self.assertTrue((root / "scripts" / "a.py").is_file())
             self.assertTrue((root / "tools" / "board_graph_tool.json").is_file())
-            site_before = json.loads((root / "tools" / "board_graph_site.json").read_text(encoding="utf-8"))
-            self.assertNotIn("tool_checkout", site_before["kicad_machine"])
 
             # Local edit refuses unvendor cleanly without deleting anything.
             (root / "scripts" / "a.py").write_bytes(b"print('edited')\n")
@@ -166,7 +158,7 @@ class UnvendorTests(unittest.TestCase):
 
             # Restore and run for real.
             (root / "scripts" / "a.py").write_bytes(b"print('a')\n")
-            self.assertEqual(board_graph_tool.unvendor(root, mac_tool_checkout="~/board-graph"), 0)
+            self.assertEqual(board_graph_tool.unvendor(root), 0)
             self.assertFalse((root / "scripts" / "a.py").exists())
             self.assertFalse((root / "tools" / "kicad" / "k.py").exists())
             self.assertFalse((root / "tools" / "kicad").exists())  # pruned empty dir
@@ -176,15 +168,6 @@ class UnvendorTests(unittest.TestCase):
             self.assertTrue((root / "scripts" / "board_graph_project_actions.py").is_file())
             self.assertTrue((root / "tools" / "board_graph.json").is_file())
             self.assertTrue((root / "AGENTS.md").is_file())
-            site_after = json.loads((root / "tools" / "board_graph_site.json").read_text(encoding="utf-8"))
-            self.assertEqual(site_after["kicad_machine"]["tool_checkout"], "~/board-graph")
-
-    def test_unvendor_refuses_mac_tool_checkout_on_one_machine(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            self._make_vendored_project(root, one_machine=True)
-            with self.assertRaisesRegex(board_graph_tool.ToolError, "one_machine is true"):
-                board_graph_tool.unvendor(root, mac_tool_checkout="~/board-graph")
 
 
 class CliExternalProjectTests(unittest.TestCase):
@@ -381,7 +364,7 @@ class CliExternalProjectTests(unittest.TestCase):
 
             site_res = self._run_cli(proj, "site-settings")
             self.assertEqual(site_res.returncode, 0, site_res.stderr)
-            self.assertIn("one_machine", site_res.stdout)
+            self.assertIn("state_database", site_res.stdout)
 
             desc_res = self._run_cli(proj, "--board", "demo", "board-description")
             self.assertEqual(desc_res.returncode, 0, desc_res.stderr)
@@ -403,94 +386,42 @@ class CliExternalProjectTests(unittest.TestCase):
             self.assertEqual(tc_help.returncode, 0, tc_help.stderr)
             self.assertIn("track-craft", (tc_help.stdout + tc_help.stderr).lower())
 
-    def test_kicad_run_rejects_comma_mangled_script_args_and_remote_windows_offline(self):
-        pwsh = shutil.which("pwsh")
-        if not pwsh or sys.platform != "win32":
-            self.skipTest("Windows pwsh only")
-        with tempfile.TemporaryDirectory() as tmp:
-            proj = pathlib.Path(tmp) / "proj"
-            self._build_external_project(proj)
-            (proj / "board" / "demo.kicad_pro").write_text("{}\n", encoding="utf-8")
-            (proj / "board" / "demo.kicad_pcb").write_text("(kicad_pcb (version 20241229))\n", encoding="utf-8")
-            (proj / "board" / "demo.kicad_sch").write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
-
-            mangled = self._run_cli(
-                proj, "kicad-run", "-Mode", "Offline", "-Project", "board",
-                "-Script", "tools/kicad/check_track_craft.py",
-                "-ScriptArgs", '"board/demo.kicad_pcb","--json=out.json"',
-            )
-            self.assertNotEqual(mangled.returncode, 0)
-            self.assertIn("comma-mangled", mangled.stderr + mangled.stdout)
-
-            (proj / "tools" / "board_graph_site.json").write_text(
-                json.dumps(test_site_settings.OTHER),
-                encoding="utf-8",
-            )
-            refused = self._run_cli(
-                proj, "kicad-run", "-Mode", "Offline", "-Project", "board",
-                "-Script", "tools/kicad/check_track_craft.py",
-                "--", "board/demo.kicad_pcb", "--output", "out.json",
-            )
-            self.assertNotEqual(refused.returncode, 0)
-            self.assertIn("Refusing local Windows Offline KiCad Python", refused.stderr + refused.stdout)
-
-
 class ExternalRoutingAndServeTests(unittest.TestCase):
-    def test_external_routing_wrapper_and_prepare_mac(self):
+    def test_external_routing_wrapper_and_prepare_host(self):
         import argparse
-        fake_site = site_settings.Settings(
-            site_settings.validate(dict(test_site_settings.OTHER, kicad_machine=dict(
-                test_site_settings.OTHER["kicad_machine"], tool_checkout="~/board-graph"
-            ))),
-            "site.json",
-        )
         args = argparse.Namespace(
-            mac_steps="~/other-steps", minutes=3, provider="codex", review_provider="gemini",
+            steps="~/other-steps", minutes=3, provider="codex", review_provider="gemini",
             model="gpt-6.1-terra", effort="low", review_model="gemini-4-neon-high", agent=None,
         )
         with (mock.patch.object(routing_run.tool_paths, "is_external", return_value=True),
-              mock.patch.object(routing_run.mac, "SITE", fake_site),
-              mock.patch.object(routing_run.mac, "CHECKOUT", fake_site.checkout),
-              mock.patch.object(routing_run.mac, "TOOL_CHECKOUT", "~/board-graph")):
+              mock.patch.object(routing_run, "TOOL_ROOT", pathlib.Path("/opt/board-graph"))):
             script = routing_run.wrapper(args, "abc123", "~/other-route", "board/tasks", "deadbeef", tool_commit="cafe1234")
             self.assertIn('export BOARD_GRAPH_PROJECT="$PWD"', script)
-            self.assertIn('tool_tree="$HOME/board-graph"', script)
-            self.assertIn('git -C "$tool_tree" rev-parse HEAD', script)
-            self.assertIn('default_ipc_py="$HOME/board-graph/.venv-kicad-ipc/bin/python"', script)
-            self.assertIn('ipc_python="${KICAD_IPC_PYTHON:-$default_ipc_py}"', script)
-            self.assertIn('"$ipc_python" "$HOME/board-graph/scripts/editor_step.py"', script)
+            self.assertIn('tool_tree=', script)
+            self.assertIn('rev-parse HEAD', script)
+            self.assertIn('.venv-kicad-ipc/bin/python', script)
+            self.assertIn('editor_step.py', script)
 
-            # prepare_mac syncs Mac tool checkout to exact desktop commit and builds venv in tool_tree.
-            with (mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.20.0", "files": {}}),
+            with (mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.43.0", "files": {}}),
                   mock.patch.object(routing_run.board_graph_tool, "differences", return_value=[]),
+                  mock.patch.object(routing_run.tool_paths, "is_git_checkout", return_value=True),
                   mock.patch.object(routing_run.tool_paths, "tool_dirty", return_value=[]),
                   mock.patch.object(routing_run.tool_paths, "tool_commit", return_value="1" * 40),
-                  mock.patch.object(routing_run, "git_in", return_value="2" * 40),
-                  mock.patch.object(routing_run, "mac_bash") as sent):
-                meta = routing_run.prepare_mac("feat/route", "3" * 40, "~/other-route")
+                  mock.patch.object(routing_run, "git_in", side_effect=["3" * 40, ""]),
+                  mock.patch.object(routing_run.kicad_runner, "ensure_ipc_venv", return_value="/tmp/py")):
+                meta = routing_run.prepare_host("3" * 40, "~/other-route")
             self.assertEqual(meta["tool_commit"], "1" * 40)
             self.assertTrue(meta["external_tool"])
-            mac_script = sent.call_args.args[0]
-            self.assertIn('tool_tree="$HOME/board-graph"', mac_script)
-            self.assertIn('git -C "$tool_tree" checkout -q --detach ' + ("1" * 40), mac_script)
-            self.assertIn('$tool_tree/.venv-kicad-ipc/bin/python', mac_script)
 
-            # Dirty desktop tool checkout refuses prepare_mac before touching Mac.
-            with (mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.20.0", "files": {}}),
+            # Dirty tool checkout refuses prepare_host before running routing.
+            with (mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.43.0", "files": {}}),
                   mock.patch.object(routing_run.board_graph_tool, "differences", return_value=[]),
+                  mock.patch.object(routing_run.tool_paths, "is_git_checkout", return_value=True),
                   mock.patch.object(routing_run.tool_paths, "tool_dirty", return_value=[" M scripts/pad_exits.py"])):
                 with self.assertRaisesRegex(routing_run.Refused, "uncommitted changes"):
-                    routing_run.prepare_mac("feat/route", "3" * 40, "~/other-route")
+                    routing_run.prepare_host("3" * 40, "~/other-route")
 
-    def test_serve_plist_and_fallback_index_in_external_mode(self):
-        data = copy.deepcopy(test_site_settings.OTHER)
-        data["kicad_machine"]["tool_checkout"] = "~/board-graph"
-        settings = site_settings.Settings(site_settings.validate(data), "site.json")
-        plist = plistlib.loads(board_graph_serve.written_plist("/Users/kicad/other-project", settings))
-        self.assertEqual(plist["ProgramArguments"], ["/usr/bin/python3", "/Users/kicad/board-graph/scripts/board_graph_serve.py"])
-        self.assertEqual(plist["WorkingDirectory"], "/Users/kicad/other-project")
-        self.assertEqual(plist["EnvironmentVariables"], {"BOARD_GRAPH_PROJECT": "/Users/kicad/other-project"})
-
+    def test_serve_fallback_index_in_external_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
             proj = pathlib.Path(tmp)
             view_dir = proj / "tools" / "board_graph_view"
@@ -521,34 +452,34 @@ class ExternalRoutingAndServeTests(unittest.TestCase):
         self.assertIn(tool_paths.ENV, routing_codex.OPERATOR_ENV)
         self.assertIn(tool_paths.ENV, routing_gemini.OPERATOR_ENV)
         self.assertIn("--adopt-from", board_graph_cli.VALUE_FLAGS)
-        self.assertIn("--mac-tree", board_graph_cli.VALUE_FLAGS)
+        self.assertIn("--project", board_graph_cli.VALUE_FLAGS)
         selected, kept = board_graph_cli._extract_flag(
-            ["route", "board/tasks", "--adopt-from", "e4168357", "--board", "strip", "--mac-tree", "~/t"],
+            ["route", "board/tasks", "--adopt-from", "e4168357", "--board", "strip"],
             "--board",
         )
-        self.assertEqual((selected, kept), ("strip", ["route", "board/tasks", "--adopt-from", "e4168357", "--mac-tree", "~/t"]))
-        ext = "/Users/kicad/board-graph/scripts"
+        self.assertEqual((selected, kept), ("strip", ["route", "board/tasks", "--adopt-from", "e4168357"]))
+        ext = "/opt/board-graph/scripts"
         lines = [
             json.dumps({
                 "message": {
                     "content": [
                         {"type": "tool_use", "id": "1", "name": "Bash",
-                         "input": {"command": f".venv-kicad-ipc/bin/python {ext}/kicad_route.py R1.1 R2.1"}},
-                        {"type": "tool_result", "tool_use_id": "1", "content": '{"status":"closed"}'},
+                         "input": {"command": f".venv-kicad-ipc/bin/python {ext}/kicad_lay.py --pid 1 route R1.1 R2.1"}},
+                        {"type": "tool_result", "tool_use_id": "1", "content": '{"status":"laid"}'},
                         {"type": "tool_use", "id": "2", "name": "Bash",
-                         "input": {"command": f".venv-kicad-ipc/bin/python {ext}/mac.py look"}},
+                         "input": {"command": f".venv-kicad-ipc/bin/python {ext}/linux_screen.py look"}},
                         {"type": "tool_result", "tool_use_id": "2", "content": "/tmp/look.png"},
                     ]
                 }
             })
         ]
         found = editor_step.calls(lines)
-        self.assertEqual((found["route"], found["route_closed"], found["look"], found["other"]), (1, 1, 1, 0))
+        self.assertEqual((found["lay"], found["lay_laid"], found["look"], found["other"]), (1, 1, 1, 0))
 
         codex_found = routing_codex.audit_commands([
-            (f"/Users/kicad/board-graph/.venv-kicad-ipc/bin/python {ext}/kicad_route.py R1.1 R2.1",
-             '{"status":"closed"}', 0, "completed"),
-            (f"/Users/kicad/board-graph/.venv-kicad-ipc/bin/python {ext}/mac.py look \"PCB Editor\"",
+            (f"/opt/board-graph/.venv-kicad-ipc/bin/python {ext}/kicad_lay.py --pid 1 route R1.1 R2.1",
+             '{"status":"laid"}', 0, "completed"),
+            (f"/opt/board-graph/.venv-kicad-ipc/bin/python {ext}/linux_screen.py look \"PCB Editor\"",
              "/tmp/look.png", 0, "completed"),
         ], board_stem="demo")
         self.assertTrue(codex_found["looked_after_edit"])
@@ -588,10 +519,7 @@ class ExternalRoutingAndServeTests(unittest.TestCase):
                 self.assertIsNone(approvals.source("file", "docs/PRODUCT_TRUTH.md"))
                 self.assertIsNone(approvals.source("file", "../docs/BOARD_EVIDENCE.md"))
 
-    def test_render_board_views_resolves_board_name_and_uses_external_tool_on_mac(self):
-        import io
-        import sys
-        import tarfile
+    def test_render_board_views_resolves_board_name(self):
         sys.path.insert(0, str(TOOL_ROOT / "tools" / "kicad"))
         import render_board_views
         with tempfile.TemporaryDirectory() as tmp:
@@ -607,31 +535,6 @@ class ExternalRoutingAndServeTests(unittest.TestCase):
                 self.assertEqual(render_board_views.resolve_board_arg("demo", root=proj), expected_pcb)
                 self.assertEqual(render_board_views.resolve_board_arg("board", root=proj), expected_pcb)
                 self.assertEqual(render_board_views.resolve_board_arg(str(expected_pcb), root=proj), expected_pcb)
-
-            tar_buf = io.BytesIO()
-            with tarfile.open(fileobj=tar_buf, mode="w") as archive:
-                png_bytes = b"\x89PNG\r\n\x1a\n"
-                info = tarfile.TarInfo("front_copper.png")
-                info.size = len(png_bytes)
-                archive.addfile(info, io.BytesIO(png_bytes))
-            ssh_calls = []
-
-            def fake_ssh(command, stdin_text=None, **kwargs):
-                ssh_calls.append((command, stdin_text))
-                stdout = tar_buf.getvalue() if command == "bash -s" else b""
-                return subprocess.CompletedProcess(["ssh"], 0, stdout=stdout, stderr=b"")
-
-            import mac as mac_mod
-            out_dir = pathlib.Path(tmp) / "out"
-            out_dir.mkdir()
-            with mock.patch.object(render_board_views, "ROOT", proj), \
-                    mock.patch.object(mac_mod, "CHECKOUT", "~/demo-board"), \
-                    mock.patch.object(mac_mod, "TOOL_CHECKOUT", "~/board-graph"), \
-                    mock.patch.object(mac_mod, "ssh", side_effect=fake_ssh):
-                render_board_views.render_on_mac(expected_pcb, out_dir)
-            self.assertTrue((out_dir / "front_copper.png").is_file())
-            bash_script = [stdin for cmd, stdin in ssh_calls if cmd == "bash -s"][0]
-            self.assertIn('BOARD_GRAPH_PROJECT="$PWD" python3 ~/board-graph/tools/kicad/render_board_views.py', bash_script)
 
 
 class PackagedWheelAndInitTests(unittest.TestCase):
@@ -683,13 +586,7 @@ class PackagedWheelAndInitTests(unittest.TestCase):
             self.assertEqual(tool_paths.tool_dirty(root), [])
 
     def test_routing_run_prepare_supports_packaged_wheel_desktop(self):
-        fake_site = site_settings.Settings(
-            site_settings.validate(dict(test_site_settings.OTHER, kicad_machine=dict(
-                test_site_settings.OTHER["kicad_machine"], tool_checkout="~/board-graph"
-            ))),
-            "site.json",
-        )
-        manifest_bytes = json.dumps({"name": "board-graph", "version": "0.32.0", "files": {}}).encode("utf-8")
+        manifest_bytes = json.dumps({"name": "board-graph", "version": "0.43.0", "files": {}}).encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = pathlib.Path(tmp)
             (fake_root / "tools").mkdir()
@@ -697,19 +594,13 @@ class PackagedWheelAndInitTests(unittest.TestCase):
             with (mock.patch.object(routing_run.tool_paths, "is_external", return_value=True),
                   mock.patch.object(routing_run.tool_paths, "is_git_checkout", return_value=False),
                   mock.patch.object(routing_run, "TOOL_ROOT", fake_root),
-                  mock.patch.object(routing_run.mac, "SITE", fake_site),
-                  mock.patch.object(routing_run.mac, "CHECKOUT", fake_site.checkout),
-                  mock.patch.object(routing_run.mac, "TOOL_CHECKOUT", "~/board-graph"),
-                  mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.32.0", "files": {}}),
+                  mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.43.0", "files": {}}),
                   mock.patch.object(routing_run.board_graph_tool, "differences", return_value=[]),
-                  mock.patch.object(routing_run, "mac_bash") as sent):
-                meta = routing_run.prepare_mac("feat/route", "3" * 40, "~/other-route")
-        self.assertTrue(meta["external_tool"])
-        self.assertIsNone(meta["tool_commit"])
-        self.assertEqual(meta["manifest_sha"], board_graph_tool.digest(manifest_bytes))
-        mac_script = sent.call_args.args[0]
-        self.assertIn("git -C \"$tool_tree\" fetch -q --tags origin", mac_script)
-        self.assertIn("v0.32.0", mac_script)
+                  mock.patch.object(routing_run, "git_in", side_effect=["3" * 40, ""]),
+                  mock.patch.object(routing_run.kicad_runner, "ensure_ipc_venv", return_value="/tmp/py")):
+                meta = routing_run.prepare_host("3" * 40, "~/other-route")
+        self.assertNotIn("tool_commit", meta)
+        self.assertEqual(meta["runner_commit"], "3" * 40)
 
     def test_board_graph_entry_resolves_editable_and_packaged_data(self):
         if str(TOOL_ROOT) not in sys.path:
@@ -739,19 +630,6 @@ class PackagedWheelAndInitTests(unittest.TestCase):
             self.assertEqual(tool_paths.tool_dirty(root), [])
             (root / "board" / "real_change.txt").write_text("dirty\n", encoding="utf-8")
             self.assertEqual(tool_paths.tool_dirty(root), ["?? board/"])
-
-    def test_external_tool_sync_checks_and_wrapper_share_dirty_excludes(self):
-        dirty_args = tool_paths.dirty_status_shell_args()
-        commit_script = routing_run._external_tool_sync_checks({"version": "0.32.1"}, "a" * 40, "b" * 40, None)
-        tag_script = routing_run._external_tool_sync_checks({"version": "0.32.1"}, None, "", "c" * 64)
-        for script in (commit_script, tag_script):
-            self.assertIn(f"status --porcelain {dirty_args}", script)
-        args = mock.Mock(minutes=6, provider="gemini", review_provider="gemini", model=None,
-                         effort=None, review_model=None, agent=None, batch_minutes=None)
-        with (mock.patch.object(routing_run.tool_paths, "is_external", return_value=True),
-              mock.patch.object(routing_run.mac, "TOOL_CHECKOUT", "~/board-graph")):
-            wrap = routing_run.wrapper(args, "att1", "~/tree", "tasks/b1", "1" * 40, tool_commit="a" * 40)
-        self.assertIn(f"status --porcelain {dirty_args}", wrap)
 
     def test_board_space_accepts_external_project_argument(self):
         with tempfile.TemporaryDirectory() as tmp:

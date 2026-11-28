@@ -14,7 +14,6 @@ from unittest import mock
 # Fixture machine settings, read at import: its worktree and disposable-copy prefixes.
 os.environ["BOARD_GRAPH_SITE"] = str(pathlib.Path(__file__).resolve().parent / "fixtures" / "board_graph_site.json")
 import tidy  # noqa: E402
-from tidy import mac_plan  # noqa: E402
 
 LISTING = """worktree /Users/builder/demo-board
 HEAD 1111111111111111111111111111111111111111
@@ -93,66 +92,6 @@ sd-bus
 board-flow-test\t20\t2026-10-29 flow board-20261029-162340: stopped: the stop time came
 """
 LATER = 1793900000 + 7200  # two hours after every reflog entry above
-
-
-class MacPlanTests(unittest.TestCase):
-    def test_merged_clean_worktrees_go_and_busy_ones_stay(self):
-        remove, branches, notes = mac_plan(LISTING, LATER)
-        # A disposable copy goes with its uncommitted changes once it has sat an hour; one open in KiCad stays.
-        self.assertEqual([("/Users/builder/demo-right-side", "route-right-side"),
-                          ("/Users/builder/demo-part-models", "part-models"),
-                          ("/private/tmp/demo-review-86c6", None)], remove)
-        # A merged branch with no worktree goes too; one whose worktree stays, stays.
-        self.assertEqual(["part-models", "route-right-side", "sd-bus"], branches)
-        self.assertEqual(["Mac: kept /Users/builder/demo-display (route-display): KiCad has board/~demo.kicad_pcb.lck open there",
-                          "Mac: left alone (no branch): /Users/builder/legacy",
-                          "Mac: kept /Users/builder/demo-fresh (fresh-start): nothing was committed there",
-                          "Mac: kept /private/tmp/demo-live-dade (a disposable copy): KiCad has board/~demo.kicad_pcb.lck open there",
-                          "Mac: not on main yet, only there: board-flow-test, 20 commit(s), last 2026-10-29 flow "
-                          "board-20261029-162340: stopped: the stop time came"], notes)
-
-    def test_unmerged_branch_is_new_work(self):
-        remove, branches, _ = mac_plan(LISTING.replace("route-right-side\nsd-bus\n", ""), LATER)
-        self.assertEqual([("/Users/builder/demo-part-models", "part-models"), ("/private/tmp/demo-review-86c6", None)], remove)
-        self.assertEqual(["part-models"], branches)
-
-    def test_a_worktree_used_within_the_hour_stays(self):
-        remove, branches, notes = mac_plan(LISTING, 1793900000 + 720)
-        self.assertEqual([], remove)
-        self.assertIn("Mac: kept /Users/builder/demo-right-side (route-right-side): it was used 12 min ago", notes)
-        self.assertIn("Mac: kept /private/tmp/demo-review-86c6 (a disposable copy): it was used 12 min ago", notes)
-        self.assertEqual(["sd-bus"], branches)
-
-    def test_a_worktree_nothing_was_committed_in_goes_after_a_day(self):
-        remove, branches, notes = mac_plan(LISTING, 1793900000 + 2 * 86400)
-        self.assertIn(("/Users/builder/demo-fresh", "fresh-start"), remove)
-        self.assertIn("fresh-start", branches)
-        self.assertNotIn("Mac: kept /Users/builder/demo-fresh (fresh-start): nothing was committed there", notes)
-
-    def test_a_worktree_on_no_branch_goes_once_its_commits_are_on_main(self):
-        # The listing's last part says of each worktree on no branch whether main has its commits (nothing after
-        # the tab) or what it holds that main lacks. One the listing does not name is left alone, as before.
-        said = LISTING + "::detached\n/Users/builder/legacy\t\n"
-        remove, branches, notes = mac_plan(said, LATER)
-        self.assertNotIn(("/Users/builder/legacy", tidy.NO_BRANCH), remove)
-        self.assertIn("Mac: kept /Users/builder/legacy (no branch): nothing was committed there", notes)
-        remove, branches, notes = mac_plan(said, 1793900000 + 2 * 86400)
-        self.assertIn(("/Users/builder/legacy", tidy.NO_BRANCH), remove)
-        self.assertNotIn(tidy.NO_BRANCH, branches)
-        held = said.replace("::reflog\n", "/Users/builder/legacy\tit has uncommitted work (pictures/a.png)\n::reflog\n")
-        remove, _, notes = mac_plan(held, 1793900000 + 2 * 86400)
-        self.assertNotIn(("/Users/builder/legacy", tidy.NO_BRANCH), remove)
-        self.assertIn("Mac: kept /Users/builder/legacy (no branch): it has uncommitted work (pictures/a.png)", notes)
-        ahead = LISTING + "::detached\n/Users/builder/legacy\t6 commit(s), last 2026-11-10 Placement probe\n"
-        remove, _, notes = mac_plan(ahead, 1793900000 + 2 * 86400)
-        self.assertNotIn(("/Users/builder/legacy", tidy.NO_BRANCH), remove)
-        self.assertIn("Mac: not on main yet, on no branch: /Users/builder/legacy, 6 commit(s), last 2026-11-10 "
-                      "Placement probe", notes)
-
-    def test_the_listing_asks_the_mac_by_the_rule_used_here(self):
-        for asked in ("git cherry origin/main", "git merge-tree --write-tree", "hash-object", "echo ::detached",
-                      "cd " + tidy.mac.CHECKOUT):
-            self.assertIn(asked, tidy.MAC_LISTING)
 
 
 class StaysTests(unittest.TestCase):
@@ -286,12 +225,10 @@ class LandedTests(unittest.TestCase):
         self.assertEqual(tidy.work_in(side), "docs/first.md", "deleted here, and main still has it")
 
     def tidy(self, apply, later=0.0):
-        """tidy() in the clone with no Mac, `later` seconds from now; what it printed."""
+        """tidy() in the clone, `later` seconds from now; what it printed."""
         said = io.StringIO()
         moment = time.time() + later
-        with mock.patch.object(tidy.mac, "sync", lambda *args, **kwargs: None), \
-                mock.patch.object(tidy, "tidy_mac", lambda *args, **kwargs: None), \
-                mock.patch.object(tidy.time, "time", lambda: moment), contextlib.redirect_stdout(said):
+        with mock.patch.object(tidy.time, "time", lambda: moment), contextlib.redirect_stdout(said):
             code, skipped = tidy.tidy(apply, root=self.work.clone)
         self.assertEqual((code, skipped), (0, None))
         return said.getvalue()
@@ -343,76 +280,17 @@ class LandedTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    """run(): tidy for another script, its words captured and a skipped Mac named."""
+    """run(): tidy for another script, its output captured."""
 
-    def test_run_returns_what_tidy_said_and_why_the_mac_was_skipped(self):
+    def test_run_returns_what_tidy_said(self):
         def fake(apply, keep=()):
             print("main is up to date (C:/demo)")
-            print("Mac: skipped (ssh failed: no route to host)")
-            return 0, "ssh failed: no route to host"
+            return 0, None
 
         with mock.patch.object(tidy, "tidy", fake):
             result = tidy.run(keep=("C:/demo/worktree",))
-        self.assertEqual(result, {"code": 0, "mac": "ssh failed: no route to host",
-                                  "said": "main is up to date (C:/demo)\nMac: skipped (ssh failed: no route to host)\n"})
-
-    def test_mac_status_reads_the_listing_and_the_main_line(self):
-        with mock.patch.object(tidy.mac, "bash", lambda script, timeout=120: LISTING + "::main\nmain 3 0 abc1234\n"):
-            status = tidy.mac_status()
-        self.assertEqual((status["branch"], status["behind"], status["ahead"], status["head"]), ("main", 3, 0, "abc1234"))
-        # Read now, more than a day after the listing's reflog entries: the worktree nothing was committed in goes too.
-        self.assertEqual(status["tidy_pending"], [{"path": "/Users/builder/demo-right-side", "branch": "route-right-side"},
-                                                  {"path": "/Users/builder/demo-part-models", "branch": "part-models"},
-                                                  {"path": "/Users/builder/demo-fresh", "branch": "fresh-start"},
-                                                  {"path": "/private/tmp/demo-review-86c6", "branch": None}])
-        self.assertEqual(len(status["notes"]), 4)
-        self.assertIsNone(status["keep_pace"], "no status.json on the Mac: the job has not run")
-        self.assertIsNone(status["page"], "the Mac's main predates the page's server, or it said nothing")
-
-    def test_mac_status_brings_the_keep_pace_jobs_last_status_and_the_pages(self):
-        kept = '{"at": "2026-11-06T02:00:00Z", "by": "launchd", "result": "level"}\n'
-        page = '{"address": "http://kicad-host:8000", "job": "installed", "launchd": {"state": "running", "pid": 7}, "answers": "yes"}\n'
-        with mock.patch.object(tidy.mac, "bash", lambda script, timeout=120:
-                               LISTING + "::main\nmain 0 0 abc1234\n::keep_pace\n" + kept + "::page\n" + page):
-            status = tidy.mac_status()
-        self.assertEqual((status["head"], status["keep_pace"]["result"], status["keep_pace"]["by"]),
-                         ("abc1234", "level", "launchd"))
-        self.assertEqual((status["page"]["address"], status["page"]["answers"], status["page"]["launchd"]["pid"]),
-                         ("http://kicad-host:8000", "yes", 7))
-        self.assertTrue(tidy.json_status("{half", "its status.json")["error"].startswith("its status.json did not read ("))
-        self.assertEqual(tidy.json_status("[]", "its status line"), {"error": "its status line is not an object"})
-        self.assertIn("cat logs/mac-keep-pace/status.json", tidy.MAC_STATUS)
-        self.assertIn("python3 scripts/board_graph_serve.py --status", tidy.MAC_STATUS)
-
-    def test_mac_step_runs_plan_and_backwards_compat_with_mac_plan(self):
-        now = 1_800_000_000
-        old_ts = now - 8 * 86400
-        fresh_ts = now - 2 * 86400
-        steps_dir = "/Users/builder/demo-steps"
-        listing = (
-            LISTING
-            + "::step_runs\n"
-            + f"dir\t{steps_dir}\n"
-            + f"{steps_dir}/run-olddone\t{old_ts}\t1\t0\n"
-            + f"{steps_dir}/run-oldactive\t{old_ts}\t1\t1\n"
-            + f"{steps_dir}/run-oldunfinished\t{old_ts}\t0\t0\n"
-            + f"{steps_dir}/run-fresh\t{fresh_ts}\t1\t0\n"
-            + f"{steps_dir}/run-escape/nested\t{old_ts}\t1\t0\n"
-            + f"/tmp/other/run-outside\t{old_ts}\t1\t0\n"
-        )
-        # mac_plan ignores ::step_runs and keeps its exact 3-tuple return value.
-        remove_wt, branches, wt_notes = mac_plan(listing, 1793900000 + 2 * 86400)
-        self.assertTrue(remove_wt and isinstance(branches, list) and isinstance(wt_notes, list))
-        self.assertNotIn("run-olddone", " ".join(wt_notes))
-
-        old_runs, run_notes = tidy.mac_step_runs_plan(listing, now=now)
-        self.assertEqual(old_runs, [(f"{steps_dir}/run-olddone", 8)])
-        self.assertEqual(run_notes, [f"Mac: kept unfinished routing run folder {steps_dir}/run-oldunfinished (no exit file)"])
-
-        # Safety check: a tampered dir header outside configured SITE.steps refuses deletions.
-        tampered = listing.replace(f"dir\t{steps_dir}", "dir\t/tmp/evil").replace(steps_dir + "/run-", "/tmp/evil/run-")
-        self.assertEqual(tidy.mac_step_runs_plan(tampered, now=now), ([], []))
-        self.assertIn("echo ::step_runs", tidy.MAC_LISTING)
+        self.assertEqual(result, {"code": 0, "mac": None,
+                                  "said": "main is up to date (C:/demo)\n"})
 
 
 if __name__ == "__main__":

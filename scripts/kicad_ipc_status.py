@@ -14,24 +14,13 @@ import sys
 
 
 def process_count(name: str) -> int:
-    if sys.platform != "win32":
-        result = subprocess.run(["pgrep", "-x", name.removesuffix(".exe")],
-                                capture_output=True, text=True, check=False)
-        return len(result.stdout.split())
-    # No window: this script itself runs without a console, so a console child would open one on the owner's screen.
-    result = subprocess.run(
-        ["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"],
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
-    return sum(1 for line in result.stdout.splitlines() if name.lower() in line.lower())
+    result = subprocess.run(["pgrep", "-x", name.removesuffix(".exe")], capture_output=True, text=True, check=False)
+    return len(result.stdout.split())
 
 
 def main() -> int:
-    pcbnew_instances = process_count("pcbnew.exe")
-    kicad_instances = process_count("kicad.exe")
+    pcbnew_instances = process_count("pcbnew")
+    kicad_instances = process_count("kicad")
     print(f"pcbnew_processes={pcbnew_instances} kicad_processes={kicad_instances}")
     if pcbnew_instances + kicad_instances == 0:
         print("status=no_kicad_running")
@@ -43,7 +32,7 @@ def main() -> int:
         from kipy import KiCad
     except ImportError:
         print("status=live_environment_invalid")
-        print("recovery=.\\scripts\\setup_kicad_ipc.ps1 -Confirm")
+        print("recovery=python3 -m venv .venv-kicad-ipc && .venv-kicad-ipc/bin/pip install -r scripts/kicad-ipc-requirements.txt")
         return 1
 
     try:

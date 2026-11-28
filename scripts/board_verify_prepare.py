@@ -17,7 +17,6 @@ import board_description  # noqa: E402
 import board_graph_actions  # noqa: E402
 import kicad_report_freshness  # noqa: E402
 import tool_paths  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 if __name__ == "__main__":
     tool_paths.take_argument()
@@ -104,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         cmd = [sys.executable, "-B", str(TOOL_ROOT / "scripts" / "validate_board.py"), "--out", str(checks_dir)]
         if args.board_description:
             cmd += ["--board-description", str(args.board_description)]
-        done = subprocess.run(cmd, cwd=str(ROOT), check=False, **NO_WINDOW)
+        done = subprocess.run(cmd, cwd=str(ROOT), check=False)
         validate_rc = done.returncode
 
     try:

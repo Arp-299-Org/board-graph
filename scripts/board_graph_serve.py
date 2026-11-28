@@ -1,29 +1,10 @@
 #!/usr/bin/env python3
-"""Serve the board graph page from the Mac: tools/board_graph_view/ in the Mac's main checkout, whose view.json
-every write to the graph's database rewrites, at ADDRESS (the site settings' graph_page.address), plus read-only
-project files and folders under /files/<path> so clicking a card opens its schematic, datasheets, renders or docs.
+"""Serve the board graph page locally from tools/board_graph_view/ at ADDRESS (site settings' graph_page.address),
+plus read-only project files under /files/<path> and live SSE updates on /events.
 
-  python3 scripts/board_graph_serve.py            serve until stopped (launchd runs this and keeps it running)
-  python3 scripts/board_graph_serve.py --install  install or update the launchd job (it starts now): the project's
-                                                  own tools/mac/<launchd_label>.plist when it keeps one, else the
-                                                  job this script writes from the site settings (written_plist)
-  python3 scripts/board_graph_serve.py --status   one JSON line: the address, launchd's copy of the plist, the
-                                                  job's state and pid, and whether the page answers
+  python3 scripts/board_graph_serve.py            serve until stopped
+  python3 scripts/board_graph_serve.py --status   one JSON line: the address and whether the page answers
   python3 scripts/board_graph_serve.py --notify   tell the server the folder changed: exit 0, or 1 and why not
-
-It answers on the address's host name, the name the PC reaches the Mac by and the Mac's own name on the tailnet,
-so the page is reachable from the owner's devices over Tailscale and from nothing else; when that name does not
-resolve yet
-(Tailscale not up after a reboot) it exits and launchd starts it again. A request is answered from the folder and
-never logged. Every answer says Cache-Control: no-cache.
-
-The page never asks whether something changed: it is told. An open page holds GET /events, a stream that says
-`data: {"view": <view.json's modification time>, "page": <index.html's>}` once when it opens and again each time
-the Mac itself says POST /changed (notify() below, which every writer of the folder calls: the snapshot after it
-writes view.json, the sync run after it fast-forwards main). The page reloads itself when the page stamp differs
-from the one it was served with, and reads view.json again otherwise. A connection from any other machine is
-refused with 403. `where --full` reads --status over SSH (scripts/tidy.py's Mac status) and says whether the page
-is served and how many pages are listening.
 """
 from __future__ import annotations
 
@@ -37,7 +18,6 @@ import json
 import mimetypes
 import os
 import pathlib
-import plistlib
 import queue
 import re
 import shutil
@@ -55,15 +35,13 @@ import tool_paths
 if __name__ == "__main__":
     tool_paths.take_argument()
 
-import launchd_job  # noqa: E402
-import mac  # noqa: E402
+import site_settings  # noqa: E402
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
 ROOT = tool_paths.project_root()
 FOLDER = ROOT / "tools" / "board_graph_view"
-LABEL = mac.SITE.launchd_label  # the page's address and launchd job come from the site settings
-PLIST = ROOT / "tools" / "mac" / f"{LABEL}.plist"  # a project's own plist, when it keeps one; job() says which is used
-ADDRESS = mac.SITE.page_address
+SITE = site_settings.load(ROOT)
+ADDRESS = SITE.page_address
 HOST = urllib.parse.urlsplit(ADDRESS).hostname  # the name it answers on
 PORT = urllib.parse.urlsplit(ADDRESS).port or 80
 KEEPALIVE = 15  # seconds between comment lines on a quiet /events stream, so a dropped link is noticed
@@ -676,7 +654,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.path.split("?", 1)[0] != "/changed":
             self.send_error(404)
         elif not local(self.client_address[0], self.server.server_address[0]):
-            self.send_error(403, "only the Mac itself says the files changed")
+            self.send_error(403, "only localhost may say the files changed")
         else:
             self.listeners.wake()
             self.send_response(204)
@@ -776,7 +754,7 @@ def _capture_linux_pcbnew() -> pathlib.Path | None:
 
 def latest_live_pcb(repo_root: pathlib.Path) -> tuple[pathlib.Path | None, str, str]:
     """Return (png_path, kind, label) from recent routing steps, live Linux pcbnew X11, or board/reports."""
-    steps_dir = pathlib.Path(mac.SITE.steps).expanduser()
+    steps_dir = pathlib.Path(SITE.steps).expanduser()
     if steps_dir.is_dir():
         cutoff = time.time() - 900.0
         best_step: tuple[int, pathlib.Path] | None = None
@@ -814,12 +792,17 @@ def server(bind: str = HOST, port: int = PORT, folder: pathlib.Path = FOLDER,
     return serving
 
 
+def _urlopen_local(target, timeout: float):
+    """Open a loopback page-server URL directly without consulting HTTP_PROXY env vars."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(target, timeout=timeout)
+
+
 def notify(address: str = ADDRESS, timeout: float = 3) -> str | None:
     """Tell the server at `address` the folder changed, so every open page is told: None, or why it was not told.
-    Only a call from the Mac itself is accepted (the server checks the address it comes from)."""
+    Only a call from localhost is accepted (the server checks the address it comes from)."""
     request = urllib.request.Request(f"{address}/changed", data=b"", method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout):
+        with _urlopen_local(request, timeout=timeout):
             return None
     except urllib.error.HTTPError as error:
         return f"HTTP {error.code}"
@@ -830,7 +813,7 @@ def notify(address: str = ADDRESS, timeout: float = 3) -> str | None:
 def answers(address: str = ADDRESS, timeout: float = 3) -> str:
     """Whether the page answers at `address`: "yes" (its view.json came back as JSON), or why not."""
     try:
-        with urllib.request.urlopen(f"{address}/view.json", timeout=timeout) as reply:
+        with _urlopen_local(f"{address}/view.json", timeout=timeout) as reply:
             json.loads(reply.read())
         return "yes"
     except urllib.error.HTTPError as error:
@@ -842,68 +825,19 @@ def answers(address: str = ADDRESS, timeout: float = 3) -> str:
 def listening(address: str = ADDRESS, timeout: float = 3) -> int | None:
     """How many pages hold the server's /events stream, or None when the server does not say."""
     try:
-        with urllib.request.urlopen(f"{address}/listening", timeout=timeout) as reply:
+        with _urlopen_local(f"{address}/listening", timeout=timeout) as reply:
             return int(json.loads(reply.read())["listening"])
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def _resolve_tool_checkout(raw_tool: str, checkout: pathlib.PurePosixPath) -> pathlib.PurePosixPath:
-    if raw_tool.startswith("~/"):
-        parts = checkout.parts
-        if len(parts) >= 3 and parts[0] == "/" and parts[1] in ("Users", "home"):
-            return pathlib.PurePosixPath("/", parts[1], parts[2], raw_tool[2:])
-        return pathlib.PurePosixPath(pathlib.Path(raw_tool).expanduser().as_posix())
-    return pathlib.PurePosixPath(raw_tool)
-
-
-def written_plist(checkout: str, settings=mac.SITE) -> bytes:
-    """The page's launchd job as this script writes it from the site settings, for the main checkout at `checkout`
-    (a path on the Mac): the settings' label; their Python (macOS's own unless graph_page.python names another)
-    running this script there, started at login and kept running with no window, ten seconds apart while the
-    name it answers on does not resolve; its errors in page.err beside the state database. Always the same bytes
-    for the same settings, so installed() can compare them with launchd's copy."""
-    checkout = pathlib.PurePosixPath(checkout)
-    raw_tool = getattr(settings, "tool_checkout", None)
-    if raw_tool:
-        tool_path = _resolve_tool_checkout(raw_tool, checkout)
-        entry = str(tool_path / "scripts" / "board_graph_serve.py")
-    else:
-        entry = str(checkout / "scripts" / "board_graph_serve.py")
-    data = {
-        "Label": settings.launchd_label,
-        "ProgramArguments": [settings.page_python, entry],
-        "WorkingDirectory": str(checkout),
-        "KeepAlive": True,
-        "RunAtLoad": True,
-        "ThrottleInterval": 10,
-        "ProcessType": "Background",
-        "StandardOutPath": "/dev/null",
-        "StandardErrorPath": str(checkout / pathlib.PurePosixPath(settings.state_database).parent / "page.err"),
-    }
-    if raw_tool:
-        data["EnvironmentVariables"] = {tool_paths.ENV: str(checkout)}
-    return plistlib.dumps(data, sort_keys=False)
-
-
-def job(plist: pathlib.Path = PLIST) -> tuple[str, bytes]:
-    """The launchd job's file name and bytes: the project's own plist when it keeps one in tools/mac/, else the
-    one written from the site settings for the Mac's main checkout."""
-    if plist.is_file():
-        return plist.name, plist.read_bytes()
-    return plist.name, written_plist(pathlib.Path(mac.CHECKOUT).expanduser().as_posix())
-
-
 def status() -> dict:
-    """What --status prints: the address, launchd's copy of the plist (installed, differs, not installed), the
-    job as launchd sees it (None when not loaded), whether the page answers, and how many pages are listening."""
-    return {"address": ADDRESS, "job": launchd_job.installed(*job()), "launchd": launchd_job.running(LABEL),
-            "answers": answers(), "listening": listening()}
+    """What --status prints: the address, whether the page answers, and how many pages are listening."""
+    return {"address": ADDRESS, "answers": answers(), "listening": listening()}
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    parser.add_argument("--install", action="store_true", help="install or update the launchd job; it starts now")
     parser.add_argument("--status", action="store_true", help="one JSON line: whether the page is served")
     parser.add_argument("--notify", action="store_true", help="tell the page server the folder changed (notify()); "
                                                               "exit 1 and say why when it was not told")
@@ -918,21 +852,10 @@ def main(argv=None) -> int:
         if why:
             print(why)
         return 1 if why else 0
-    if not mac.LOCAL:
-        print(f"refused: the page is served from the Mac at {ADDRESS}; this is not the Mac")
-        return 2
-    if args.install and not LABEL:
-        print("refused: the site settings name no graph_page.launchd_label for the page's job; run this script "
-              "without --install to serve the page while it runs")
-        return 2
-    if args.install:
-        code, said = launchd_job.install(*job())
-        print(said + (f"; the page is at {ADDRESS}" if code == 0 else ""))
-        return code
     try:
         serving = server(args.bind, args.port)
     except OSError as error:
-        print(f"could not bind {args.bind}:{args.port} ({error}); launchd starts this again", file=sys.stderr)
+        print(f"could not bind {args.bind}:{args.port} ({error})", file=sys.stderr)
         return 1
     try:
         serving.serve_forever()

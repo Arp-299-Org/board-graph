@@ -19,7 +19,6 @@ import board_description  # noqa: E402
 import board_sync_models  # noqa: E402
 import kicad_sexp  # noqa: E402
 import tool_paths  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 if __name__ == "__main__":
     tool_paths.take_argument()
@@ -302,7 +301,7 @@ def sync_pcb(
     with tempfile.TemporaryDirectory() as tmp:
         net_file = pathlib.Path(tmp) / "netlist.net"
         cli_cmd = [sys.executable, "-B", str(invoke_cli), "sch", "export", "netlist", "--format", "kicadsexpr", "--output", str(net_file), str(sch)]
-        cli_done = subprocess.run(cli_cmd, cwd=str(root), capture_output=True, text=True, check=False, **NO_WINDOW)
+        cli_done = subprocess.run(cli_cmd, cwd=str(root), capture_output=True, text=True, check=False)
         if cli_done.returncode != 0 or not net_file.is_file():
             raise RuntimeError(cli_done.stderr.strip() or cli_done.stdout.strip() or "netlist export failed")
         parsed = parse_netlist(net_file.read_text(encoding="utf-8"), sch.read_text(encoding="utf-8"))
@@ -318,7 +317,7 @@ def sync_pcb(
         }
         spec_file = pathlib.Path(tmp) / "sync_spec.json"
         spec_file.write_text(json.dumps(spec), encoding="utf-8")
-        done = subprocess.run([str(kicad_py), "-B", "-c", PCB_SYNC_WORKER, str(spec_file)], capture_output=True, text=True, check=False, **NO_WINDOW)
+        done = subprocess.run([str(kicad_py), "-B", "-c", PCB_SYNC_WORKER, str(spec_file)], capture_output=True, text=True, check=False)
         if done.returncode != 0:
             raise RuntimeError(done.stderr.strip() or done.stdout.strip() or f"pcbnew sync failed (exit {done.returncode})")
         summary = json.loads(done.stdout.strip().splitlines()[-1])

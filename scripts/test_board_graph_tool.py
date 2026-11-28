@@ -15,7 +15,6 @@ import unittest
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import board_graph_tool as tool  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 ROOT = HERE.parent
 
@@ -23,15 +22,14 @@ ROOT = HERE.parent
 def run(root, *args):
     """board_graph_tool's main in `root`, with its exit code and what it printed."""
     done = subprocess.run([sys.executable, str(HERE / "board_graph_tool.py"), "--root", str(root), *args],
-                          capture_output=True, text=True, check=False, **NO_WINDOW)
+                          capture_output=True, text=True, check=False)
     return done.returncode, done.stdout + done.stderr
 
 
 def git(folder, *args):
     environ = dict(os.environ, GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.invalid",
                    GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.invalid")
-    done = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, check=True, env=environ,
-                          **NO_WINDOW)
+    done = subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True, check=True, env=environ)
     return done.stdout.strip()
 
 

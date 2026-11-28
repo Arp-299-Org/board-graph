@@ -56,20 +56,17 @@ Placement reuse now includes the board outline, the mating pads, model
 references and physical footprint drawings. A prior approval using the
 older fingerprint can require one fresh look.
 
-## Routing modes and planning selection
+## Routing mode
 
-Each routing task may declare `Mode: ipc`, `Mode: hybrid`
-(default when omitted), or `Mode: interactive` alongside its `Connection:` and
-`Pad exits: centered` lines:
+Each routing task uses `Mode: ipc` (default when omitted) alongside its
+`Connection:` and `Pad exits: centered` lines:
 
 | Mode | Authorized copper tools | When to choose in batch planning |
 |---|---|---|
-| `ipc` | `kicad_lay.py` (`route`, `batch --json` / `--stdin`, `pads`) + `kicad_edit.py` | Open channels, parallel buses, connector joiners, power trunks and straight fanouts with clear 45-degree geometry and nothing to shove. |
-| `hybrid` | `kicad_lay.py` + `kicad_route.py` + `kicad_edit.py` | Default. Mostly clean runs with 1 to 3 pinch points or existing-copper crossings needing Push-and-Shove (`--mode shove`). |
-| `interactive` | `kicad_route.py` + `kicad_edit.py` + GUI gestures | Dense IC escapes, congested areas requiring live shoving/walk-around, or surgical rework inside existing routes. |
+| `ipc` | `kicad_lay.py` (`route`, `batch --json` / `--stdin`, `pads`) + `kicad_edit.py` | All routing chunks: open channels, parallel buses, connector joiners, power trunks, fanouts, and via/track adjustments. |
 
 Ad-hoc scripts and temporary wrappers (`wrapper_calls`), `write_file` scratch files, raw `create_items`,
-and direct `.kicad_pcb` copper edits are forbidden in every mode. If `Mode:` is
+and direct `.kicad_pcb` copper edits are forbidden. If `Mode:` is
 declared on the committed task, preflight checks it, the step runner rejects
 forbidden tool use (`mode_violation`), and adoption requires `routing_mode` in
 the receipt to match. Configure optional `routing_agent.plan` in `board.json` to

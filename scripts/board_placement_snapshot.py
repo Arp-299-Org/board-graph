@@ -18,7 +18,6 @@ if str(HERE) not in sys.path:
 import board_description  # noqa: E402
 import kicad_sexp  # noqa: E402
 import tool_paths  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 if __name__ == "__main__":
     tool_paths.take_argument()
@@ -73,7 +72,7 @@ def normalize_pcb(board_path: pathlib.Path) -> bool:
     if not isinstance(kicad_py, pathlib.Path) or not kicad_py.is_file():
         return False
     code = "import sys, pcbnew; p = sys.argv[1]; b = pcbnew.LoadBoard(p); pcbnew.SaveBoard(p, b)"
-    done = subprocess.run([str(kicad_py), "-B", "-c", code, str(board_path)], capture_output=True, text=True, **NO_WINDOW)
+    done = subprocess.run([str(kicad_py), "-B", "-c", code, str(board_path)], capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(done.stderr.strip() or done.stdout.strip() or f"pcbnew normalize failed (exit {done.returncode})")
     return True
@@ -160,7 +159,7 @@ def silkscreen_drc_findings(board_path: pathlib.Path) -> list[str]:
             "pcb", "drc", "--format", "json", "--severity-all",
             "--output", str(out_json), str(board_path),
         ]
-        done = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, check=False, **NO_WINDOW)
+        done = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, check=False)
         if done.returncode != 0 or not out_json.is_file():
             return []
         try:

@@ -92,7 +92,7 @@ One process works on one board, chosen before a script reads a description:
 `run_board_checks.py` and `routing_run.py`, or `BOARD_GRAPH_BOARD` naming the
 description. With several boards and none named, `where` and `check` answer
 for every board and a command that writes is refused. A description the list
-does not name cannot reach the KiCad machine's database. The KiCad machine is
+does not name cannot reach the database. The local database is
 told the board with each write, except for the first, which every checkout
 reaches as a one-board repository does. A card cannot require another
 board's card: a question both boards depend on is an open issue in each
@@ -101,33 +101,21 @@ board's cards file.
 ## The site settings
 
 The graph's scripts hold no machine's names either. The machine setup of a
-project is one file, a project's `tools/board_graph_site.json`: the KiCad machine
-(its SSH host and the key this PC uses for it, its main checkout, the steps
-folder a routing run works in and the lock that holds its editor, the prefix
-of a branch's worktree there, its cache folder, and the prefix of its
-disposable KiCad copies, which tidy removes), the graph page's address and
-its launchd job, and where the state database lives under that checkout.
-Paths on the KiCad machine may start with `~/`, the home of the user SSH logs
-in as. `graph_page.python` is optional: the Python the page's job runs under
-there, `/usr/bin/python3` when left out.
-Two projects that share one KiCad machine name the same editor lock, because
-that machine has one screen and one editor; the checkout, the steps folder,
-the worktree prefix, the page's address and the launchd job are each
-project's own.
+project is one file, a project's `tools/board_graph_site.json`: `"one_machine": true`,
+the VM's `checkout`, the `steps` folder a routing run works in, `editor_lock`,
+`worktree_prefix`, `cache`, `disposable_copies`, `state_database` (under the
+checkout), and optional `graph_page.address`.
+Two boards or worktrees on the same VM share the same `editor_lock`, because
+that VM has one active Xvfb PCB Editor screen at a time.
 
 `scripts/site_settings.py` finds the file, checks it and gives its values:
 the environment variable `BOARD_GRAPH_SITE` first, else
-`tools/board_graph_site.json`; on the KiCad machine the file is the one in
-the checkout the script runs from. A missing key is refused by name.
-`python3 scripts/site_settings.py` prints the settings in use. The
-environment variables the scripts read use neutral `BOARD_GRAPH_*` and `KICAD_*`
-names (`BOARD_GRAPH_STATE`, `KICAD_PYTHON`, `KICAD_IPC_PYTHON`,
+`tools/board_graph_site.json` in the checkout the script runs from. A missing
+key is refused by name. `python3 scripts/site_settings.py` prints the settings
+in use. The environment variables the scripts read use neutral `BOARD_GRAPH_*`
+and `KICAD_*` names (`BOARD_GRAPH_STATE`, `KICAD_PYTHON`, `KICAD_IPC_PYTHON`,
 `BOARD_GRAPH_TEST_KICAD`, `BOARD_GRAPH_WINDOW`, and `BOARD_GRAPH_...` worker
 variables).
-
-A project with no KiCad machine sets `"one_machine": true` and
-`state_database` alone: the database is then a file in the repository's main
-checkout on this machine, and nothing is reached over SSH.
 
 ## The pack
 
@@ -162,8 +150,8 @@ through git without overwriting (`--skip <path> ...` skips renamed files;
 `manifest --add-starter` / `--remove-starter` edit the list; a path is never
 both a tool file and a starter file).
 
-`scripts/kicad_run.ps1` runs a KiCad script only when listed with the asked
-mode in `scripts/kicad-script-modes.json` (tool) or
+`scripts/kicad_runner.py` runs a KiCad script only when listed with the asked
+mode (`live` or `offline`) in `scripts/kicad-script-modes.json` (tool) or
 `scripts/kicad-script-modes.project.json` (optional, project); scripts in
 neither or both are refused. Optional `scripts/board_graph_project_actions.py`
 maps project action names in `ACTIONS` to functions returning `pass` or
@@ -174,16 +162,12 @@ file; `board_graph_view.py snapshot` writes project state to
 
 ### External shared tool mode
 
-Instead of vendoring tool files, desktop and the KiCad machine may each keep
-one shared board-graph checkout installed with
-`pip install --no-build-isolation -e .`. Running `board-graph ...` from a
-project (or passing `--project DIR` / `BOARD_GRAPH_PROJECT`) resolves tool
-assets from that checkout and project state from the project repo. Setting
-`kicad_machine.tool_checkout` in `tools/board_graph_site.json` lets `mac.py`,
-`board_graph_serve.py`, and `routing_run.py` use the Mac's shared clone and
-sync it to desktop's exact commit SHA before routing. Vendored projects keep
-working unchanged; `board_graph_tool.py unvendor` (optionally with
-`--mac-tool-checkout ~/board-graph`) deletes unmodified tool files and
+Instead of vendoring tool files, keep one shared `board-graph` checkout
+installed with `pip install --no-build-isolation -e .`. Running
+`board-graph ...` from a project (or passing `--project DIR` /
+`BOARD_GRAPH_PROJECT`) resolves tool assets from that checkout and project
+state from the project repo. Vendored projects keep working unchanged;
+`board_graph_tool.py unvendor` deletes unmodified tool files and
 `tools/board_graph_tool.json` while keeping `tools/board_graph_view/.gitignore`,
 starter files, records, and project scripts. In CI, check out the tool
 repository beside the project and run `validate_board.py` with
@@ -192,27 +176,17 @@ repository beside the project and run `validate_board.py` with
 ## Position is state
 
 Each track's position is the target of its last transition, in one SQLite
-database on the KiCad machine (the agents' machine: always on, and the one
-with KiCad), at the site settings' `state_database` under its main checkout,
-keeping one live state across desktop and KiCad-host checkouts, worktrees included,
-each write one transaction under its lock with the check that decides it.
-When the KiCad machine does not answer, a command refuses in one line and
-writes
-nothing anywhere; `--state` names another database only for a test or a
-scratch run. Every transition is also one JSON record in
-`tools/board_graph_records/`, committed and pushed by the command that made
-it, so a card's move is on main, or on its pull request, the moment it is
-made; the database imports the records the KiCad machine's main checkout holds,
-so the position in git and the live position agree. CI's board checks are
-in the database too: the validate workflow's last step, on the KiCad
-machine, keeps
-each run's result there (the commit, each check, the open count), and
-`where`, the page and the Board checks card read it from there, never from
-GitHub. The validate workflow is the project's own. A project without one
-runs `python3 scripts/run_board_checks.py` on the KiCad machine, in a checkout
-of the commit: it refuses a checkout that holds a change or an untracked file,
-runs the same checks with their reports outside the checkout, and keeps the
-result the same way, as a run named `local-<time>`. A card's reports live at `<reports>/<card>/` (the board
+database on the VM at the site settings' `state_database` under its main
+checkout, keeping one live state across checkouts and worktrees, each write one
+transaction under its lock with the check that decides it.
+`--state` names another database only for a test or a scratch run. Every
+transition is also one JSON record in `tools/board_graph_records/`, committed
+and pushed by the command that made it, so a card's move is on main, or on its
+pull request, the moment it is made; the database imports the records the main
+checkout holds, so the position in git and the live position agree. CI's board
+checks are in the database too: `scripts/run_board_checks.py` keeps each run's
+result there (the commit, each check, the open count), and `where`, the page
+and the Board checks card read it from there, never from GitHub. A card's reports live at `<reports>/<card>/` (the board
 description's `reports` folder), the newest only: a
 new report replaces the last at the same path, and git history keeps every
 earlier one, so the tree holds nothing stale and a record's hash still names
@@ -227,17 +201,16 @@ between two cards until something is on the next one, then on
 it with who and since when, or waiting on the owner, the lead or a skill
 when the last record asked them for something; then the card's task,
 outcomes and script, the last transitions, and the workspace: main here and
-the checkout it runs in against GitHub's main, the KiCad machine's checkout
-and its
-keep-pace run, the worktrees whose work is all on main that tidy has left,
+the checkout it runs in against GitHub's main,
+the worktrees whose work is all on main that tidy has left,
 the branches and worktrees holding work main lacks, the pull requests a
 position waits on, where each open one's branch stands, and the last upkeep. A quick `where` reads this checkout,
-the branches and worktrees here and the database; `where --full` fetches and
-asks the KiCad machine and GitHub, and keeps that read for the quick ones
+the branches and worktrees here and the database; `where --full` fetches from
+GitHub and keeps that read for the quick ones
 after it. Work is on main when its branch's tip is in main's history or every
 commit past main is there as an equal patch, which is how a helper's commits
 arrive when a lead cherry-picks them; `scripts/tidy.py` holds the rule and
-clears such branches and worktrees here, on GitHub and on the KiCad machine.
+clears merged branches and worktrees here and on GitHub.
 
 `python scripts/board_graph.py record <node> <outcome> --attempt <id> --by <who>
 --note "<why>" --evidence <paths>` writes one outcome at the card where its track
@@ -323,11 +296,11 @@ guard do not supervise those processes.
 
 For Routing, commit and push one task file per connection or multi-wire chunk. Set
 `routing_agent.tasks`, `provider`, optional `review_provider`, `model`, `review_model`, `effort` and `plan`
-in the board description. From its Windows checkout, use the started brief's
-Tool command. Top lines name endpoints and nets (`Connection: J1.1 J1.2 /NET`),
-optional `Mode: ipc|hybrid|interactive` (default `hybrid`:
-`kicad_lay.py` IPC, `kicad_route.py` Push-and-Shove), or `Repair:`. Ad-hoc wrapper scripts remain forbidden in all modes.
-The locked Mac editor runs at the same commit. KiCad checks the saved pair
+in the board description. Use the started brief's Tool command. Top lines name
+endpoints and nets (`Connection: J1.1 J1.2 /NET`),
+`Mode: ipc` (via `scripts/kicad_lay.py` IPC + `scripts/kicad_edit.py`), or
+`Repair:`. Ad-hoc wrapper scripts remain forbidden.
+The locked Linux Xvfb editor runs at the same commit. KiCad checks the saved pair
 before and after. The run commits accepted tracks, arcs and vias with its
 manifest and step evidence in `run-<attempt>.jsonl`. All steps kept records
 `more_work`. A stopped batch records `needs_lead`. Passing needs a board
@@ -405,19 +378,16 @@ positions is the history of step updates (with machine runs available in the
 panel). The view only reads: it records nothing and changes neither the graph
 nor a position.
 
-The KiCad machine serves the page at the site settings' address
-(`scripts/board_graph_serve.py`, kept running by their launchd job, which
-`--install` writes from the site settings unless the project keeps its own
-`tools/mac/<launchd_label>.plist`). Nothing polls: every write to the
-database rewrites the page's data on the KiCad machine, a push to main tells
-that machine, it tells the page server, and the open page is told of every change.
-Hide private draws the page from a copy of the snapshot with the private
-details taken out, so a screenshot or Save PNG holds none of them and
-nothing is covered. The machine and account names it takes
-out come with the snapshot (`private_names`: the site settings' SSH user and
-host, and the names the machines that wrote it give), so the page names no
-machine. A change plays as a light along the edge
-the position moved by, under reduced motion too. `py -3 scripts/board_graph_view.py snapshot` makes the full
+The VM serves the page locally (`scripts/board_graph_serve.py`) at the site settings'
+address (and multi-VM runs aggregate via `board-graph hub` / `board_graph_hub.py`).
+Nothing polls: every write to the database rewrites the page's data,
+tells the page server, and any open browser / SSE watcher (`watch_benchmark_events.py`)
+is pushed every change.
+Hide private draws the page from a copy of the snapshot with private
+paths taken out, so a screenshot or Save PNG holds none of them and
+nothing is covered (`private_names`).
+A change plays as a light along the edge
+the position moved by, under reduced motion too. `python3 scripts/board_graph_view.py snapshot` makes the full
 snapshot, which also writes `snapshot.js` beside the page, the copy shown when
 the page is opened as a file; without it, that page says there is no
 snapshot to show. The page takes its title from the snapshot, the project

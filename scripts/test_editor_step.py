@@ -73,22 +73,22 @@ def answered(call_id, text):
     return json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": call_id, "content": text}]}})
 
 
-ROUTE = ".venv-kicad-ipc/bin/python scripts/kicad_route.py R17.2 LED2.1 --net /LED2_K --layer F.Cu"
+ROUTE = ".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route R17.2 LED2.1 --net /LED2_K --layer F.Cu"
 EDIT = ".venv-kicad-ipc/bin/python scripts/kicad_edit.py"
 TRANSCRIPT = [
     '{"type":"system","subtype":"init"}',
-    used_bash("a", ROUTE), answered("a", 'Exit code 1\n{"ok": false, "closed": false, "status": "pad_entry"}'),
-    used_bash("b", ROUTE), answered("b", 'Exit code 1\n{"ok": false, "closed": false, "status": "pad_entry"}'),
-    used_bash("c", ROUTE + " --through 111.2,113.45"), answered("c", 'Exit code 1\n{"status": "route_quality"}'),
-    used_bash("d", ".venv-kicad-ipc/bin/python scripts/kicad_route.py --help"), answered("d", "usage: kicad_route.py [-h] ..."),
+    used_bash("a", ROUTE), answered("a", 'Exit code 1\n{"ok": false, "status": "pad_entry"}'),
+    used_bash("b", ROUTE), answered("b", 'Exit code 1\n{"ok": false, "status": "pad_entry"}'),
+    used_bash("c", ROUTE + " --via 111.2,113.45"), answered("c", 'Exit code 1\n{"status": "route_quality"}'),
+    used_bash("d", ".venv-kicad-ipc/bin/python scripts/kicad_lay.py --help"), answered("d", "usage: kicad_lay.py [-h] ..."),
     used_bash("e", f"{EDIT} list --net /LED2_K"), answered("e", '{"ok": true, "verb": "list", "status": "done"}'),
     used_bash("f", f"{EDIT} delete 593be3cf"), answered("f", '{"ok": true, "verb": "delete", "status": "done"}'),
-    used_bash("g", ROUTE + " --through 111.9,112.5"), answered("g", '{"ok": true, "closed": true, "status": "closed"}'),
-    used_bash("h", ".venv-kicad-ipc/bin/python scripts/mac.py look"), answered("h", "/tmp/look.png"),
+    used_bash("g", ROUTE), answered("g", '{"ok": true, "status": "laid"}'),
+    used_bash("h", ".venv-kicad-ipc/bin/python scripts/linux_screen.py look"), answered("h", "/tmp/look.png"),
     used_bash("i", "date"), answered("i", "Tue Nov 10 18:00:52 MST 2026"),
     used_bash("j", "date"), answered("j", "Tue Nov 10 18:01:52 MST 2026"),
     json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "k", "name": "Read", "input": {"file_path": "/tmp/x.png"}}]}}),
-    used_bash("l", ROUTE + " --mode shove"),
+    used_bash("l", ".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 pads R17.2 LED2.1"),
     '{"type":"result","subtype":"success"}',
 ]
 
@@ -98,19 +98,19 @@ class Calls(unittest.TestCase):
         self.found = editor_step.calls(TRANSCRIPT)
 
     def test_route_calls_by_status(self):
-        self.assertEqual(self.found["route_by_status"], {"closed": 1, "no_result": 1, "pad_entry": 2, "route_quality": 1, "usage": 1})
-        self.assertEqual((self.found["route"], self.found["route_closed"], self.found["route_refused"]), (6, 1, 3))
+        self.assertEqual(self.found["lay_by_status"], {"laid": 1, "no_result": 1, "pad_entry": 2, "route_quality": 1, "usage": 1})
+        self.assertEqual((self.found["lay"], self.found["lay_laid"], self.found["lay_refused"]), (6, 1, 3))
 
     def test_edit_calls_by_verb_looks_and_others(self):
         self.assertEqual(self.found["edit_by_verb"], {"delete": 1, "list": 1})
         self.assertEqual((self.found["edit"], self.found["look"], self.found["other"]), (2, 1, 2))
 
     def test_repeats_are_word_for_word(self):
-        self.assertEqual(self.found["repeats"], {ROUTE: 2, "date": 2})
+        self.assertEqual(self.found["repeats"], {ROUTE: 3, "date": 2})
 
     def test_an_empty_transcript_counts_nothing(self):
         found = editor_step.calls([])
-        self.assertEqual((found["route"], found["edit"], found["look"], found["other"], found["repeats"]), (0, 0, 0, 0, {}))
+        self.assertEqual((found["lay"], found["edit"], found["look"], found["other"], found["repeats"]), (0, 0, 0, 0, {}))
 
 
 class TokensTotal(unittest.TestCase):
@@ -124,7 +124,7 @@ class TokensTotal(unittest.TestCase):
     def test_the_run_adds_up_its_steps(self):
         step = {"tokens_total": dict.fromkeys(editor_step.TOKEN_KINDS, 1), "calls": editor_step.calls(TRANSCRIPT)}
         found = editor_step.run_totals([step, step])
-        self.assertEqual((found["route_calls"], found["route_closed"], found["route_refused"]), (12, 2, 6))
+        self.assertEqual((found["lay_calls"], found["lay_laid"], found["lay_refused"]), (12, 2, 6))
         self.assertEqual(found["tokens_total"], dict.fromkeys(editor_step.TOKEN_KINDS, 2))
 
     def test_a_stand_in_says_so(self):
@@ -232,7 +232,7 @@ class CodexStep(unittest.TestCase):
         self.path.write_text("(kicad_pcb)")
         self.args = SimpleNamespace(provider="codex", model=None, review_model=None, effort=None,
                                     agent=None, keep_going=False, once=True, minutes=4)
-        self.operations = {"route": 1, "route_closed": 1, "look": 1, "mac": 0, "looked_after_edit": True}
+        self.operations = {"lay": 1, "lay_laid": 1, "ipc_copper_calls": 1, "look": 1, "mac": 0, "looked_after_edit": True}
         self.events = []
         self.answer = "NOTHING."
         self.operator_ok = True
@@ -413,17 +413,17 @@ class CodexStep(unittest.TestCase):
         self.assertIn("ROUTING_HANDOFF_AT", operator.args[5])
 
     def test_successful_child_without_editor_evidence_is_rejected(self):
-        self.operations = {"route": 0, "edit": 0, "look": 3, "mac": 0}
+        self.operations = {"lay": 0, "lay_laid": 0, "ipc_copper_calls": 0, "look": 3, "mac": 0}
         result = self.run_step()
         self.assertFalse(result["passed"])
         self.assertEqual(result["why"], "missing_editor_evidence")
         self.assertEqual(len(self.events), 1)
 
-    def test_operator_prompt_names_kicad_route_edit_and_idle_tools(self):
+    def test_operator_prompt_names_kicad_lay_edit_and_idle_tools(self):
         result = self.run_step()
         self.assertTrue(result["passed"])
         prompt = self.events[0][4]
-        for tool in ("scripts/kicad_route.py", "--width", "scripts/kicad_edit.py", "scripts/kicad_ipc_status.py", "view_image"):
+        for tool in ("scripts/kicad_lay.py", "scripts/kicad_edit.py", "scripts/linux_screen.py", "view_image"):
             self.assertIn(tool, prompt)
 
     def test_operator_without_visual_look_after_edit_is_sent_back_and_recovers(self):
@@ -431,23 +431,23 @@ class CodexStep(unittest.TestCase):
         self.decide.side_effect = lambda *args: (
             {"passed": True, "why": "editor_work", "before": START, "after": check(18, 19, 45)}, [])
         calls_by_round = [
-            {"route": 1, "route_closed": 1, "look": 0, "mac": 0, "looked_after_edit": False},
-            {"route": 1, "route_closed": 1, "look": 1, "mac": 0, "looked_after_edit": True},
+            {"lay": 1, "lay_laid": 1, "look": 0, "mac": 0, "looked_after_edit": False},
+            {"lay": 1, "lay_laid": 1, "look": 1, "mac": 0, "looked_after_edit": True},
         ]
-        self.codex.calls = lambda log, **kw: {**editor_step.calls([]), **(calls_by_round.pop(0) if calls_by_round else {"route": 1, "look": 1, "looked_after_edit": True})}
+        self.codex.calls = lambda log, **kw: {**editor_step.calls([]), **(calls_by_round.pop(0) if calls_by_round else {"lay": 1, "look": 1, "looked_after_edit": True})}
         result = self.run_step()
         self.assertTrue(result["passed"])
         self.assertEqual(result["rounds"], 2)
         self.assertEqual(result["reviews"], 1)
         self.assertFalse(result["stalled"])
-        self.assertIn("mac.py look", self.events[1][4])
+        self.assertIn("linux_screen.py look", self.events[1][4])
         self.assertIn("view_image", self.events[1][4])
 
     def test_operator_that_never_looks_is_rejected_without_review(self):
         self.args.once = False
         self.decide.side_effect = lambda *args: (
             {"passed": True, "why": "editor_work", "before": START, "after": check(18, 19, 45)}, [])
-        self.operations = {"route": 1, "route_closed": 1, "look": 0, "mac": 0, "looked_after_edit": False}
+        self.operations = {"lay": 1, "lay_laid": 1, "look": 0, "mac": 0, "looked_after_edit": False}
         result = self.run_step()
         self.assertFalse(result["passed"])
         self.assertEqual(result["why"], "missing_visual_look")
@@ -921,20 +921,24 @@ class PadExitGeometry(unittest.TestCase):
         self.assertIn("03-dup.txt: Duplicate Connection:", joined)
         self.assertIn("04-stray.txt: Place all Connection:", joined)
 
-        # Mode header parsing & preflight validation (in either header order).
-        self.assertEqual(routing_evidence.effective_task_mode("Repair: fix"), "hybrid")
+        # Mode header parsing & preflight validation (Mode: ipc only).
+        self.assertEqual(routing_evidence.effective_task_mode("Repair: fix"), "ipc")
         self.assertEqual(routing_evidence.parse_task_mode("Connection: J1.1 J2.1 /S1\nMode: ipc\n"), "ipc")
         self.assertEqual(routing_evidence.parse_task_connections("Mode: ipc\nConnection: J1.1 J2.1 /S1\nPad exits: centered\n"),
                          [["J1.1", "J2.1", "/S1"]])
         bad_mode_problems = pad_exits.preflight_tasks(pcb, [
             ("05-ok-mode.txt", "Mode: ipc\nConnection: J1.1 J2.1 /S1\nPad exits: centered\n"),
             ("05b-legacy-autoroute.txt", "Mode: autoroute\nConnection: J1.1 J2.1 /S1\n"),
+            ("05c-legacy-interactive.txt", "Mode: interactive\nConnection: J1.1 J2.1 /S1\n"),
+            ("05d-legacy-hybrid.txt", "Mode: hybrid\nConnection: J1.1 J2.1 /S1\n"),
             ("06-bad-mode.txt", "Mode: magic\nConnection: J1.1 J2.1 /S1\n"),
-            ("07-dup-mode.txt", "Mode: ipc\nMode: hybrid\nConnection: J1.1 J2.1 /S1\n"),
+            ("07-dup-mode.txt", "Mode: ipc\nMode: ipc\nConnection: J1.1 J2.1 /S1\n"),
         ])
         mode_joined = "\n".join(bad_mode_problems)
         self.assertNotIn("05-ok-mode.txt", mode_joined)
         self.assertIn("05b-legacy-autoroute.txt: Unsupported routing mode", mode_joined)
+        self.assertIn("05c-legacy-interactive.txt: Unsupported routing mode", mode_joined)
+        self.assertIn("05d-legacy-hybrid.txt: Unsupported routing mode", mode_joined)
         self.assertIn("06-bad-mode.txt: Unsupported routing mode", mode_joined)
         self.assertIn("07-dup-mode.txt: Use Mode:", mode_joined)
 
@@ -997,7 +1001,7 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
                 preflight=mock.Mock(return_value=binary),
                 run=invoke,
                 tokens=usage,
-                calls=lambda log, **kw: {**editor_step.calls([]), "route": 1, "route_closed": 1, "look": 1, "looked_after_edit": True},
+                calls=lambda log, **kw: {**editor_step.calls([]), "lay": 1, "lay_laid": 1, "ipc_copper_calls": 1, "look": 1, "looked_after_edit": True},
             )
 
         self.codex = make_mod("codex", "/opt/codex")
@@ -1081,12 +1085,12 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
                 editor_step.configure_provider(args)
                 self.assertEqual((args.model, args.review_model), expected)
 
-    def test_routing_mode_enforcement_across_ipc_hybrid_and_interactive(self):
+    def test_routing_mode_enforcement_ipc_only(self):
         args = SimpleNamespace(provider="codex", review_provider="gemini", model=None, review_model=None,
                                effort=None, agent=None, keep_going=False, once=True, minutes=4)
         editor_step.configure_provider(args)
 
-        # Mode: ipc accepts kicad_lay.py + look, rejects kicad_route.py (mode_violation).
+        # Mode: ipc accepts kicad_lay.py + look, rejects removed GUI controls and wrappers.
         self.codex.calls = lambda log, **kw: {
             **editor_step.calls([]), "lay": 2, "lay_laid": 1, "ipc_copper_calls": 1, "gui_copper_calls": 0,
             "look": 1, "looked_after_edit": True,
@@ -1097,34 +1101,11 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
         self.assertEqual(res_ipc["routing_mode"], "ipc")
         self.assertIn("scripts/kicad_lay.py", self.events[0][5])
 
-        self.codex.calls = lambda log, **kw: {
-            **editor_step.calls([]), "route": 1, "route_closed": 1, "gui_copper_calls": 1, "ipc_copper_calls": 0,
-            "look": 1, "looked_after_edit": True,
-        }
-        bad_ipc = editor_step.step(args, "Mode: ipc\nRepair: route bus", self.path, SimpleNamespace(pid=975),
-                                   "sock", START, [], self.folder, self.folder)[0]
-        self.assertFalse(bad_ipc["passed"])
-        self.assertEqual((bad_ipc["why"], bad_ipc["routing_mode"]), ("mode_violation", "ipc"))
-
-        # Mode: interactive accepts kicad_route.py, rejects kicad_lay.py.
-        self.codex.calls = lambda log, **kw: {
-            **editor_step.calls([]), "lay": 1, "lay_laid": 1, "ipc_copper_calls": 1, "gui_copper_calls": 0,
-            "look": 1, "looked_after_edit": True,
-        }
-        bad_inter = editor_step.step(args, "Mode: interactive\nRepair: shove bus", self.path, SimpleNamespace(pid=975),
-                                     "sock", START, [], self.folder, self.folder)[0]
-        self.assertFalse(bad_inter["passed"])
-        self.assertEqual((bad_inter["why"], bad_inter["routing_mode"]), ("mode_violation", "interactive"))
-
-        # Omitted Mode: defaults to hybrid and allows both kicad_lay.py and kicad_route.py, while blocking wrappers.
-        self.codex.calls = lambda log, **kw: {
-            **editor_step.calls([]), "lay": 1, "lay_laid": 1, "route": 1, "route_closed": 1,
-            "ipc_copper_calls": 1, "gui_copper_calls": 1, "look": 1, "looked_after_edit": True,
-        }
-        res_hybrid = editor_step.step(args, "Repair: mixed bus", self.path, SimpleNamespace(pid=975),
-                                      "sock", START, [], self.folder, self.folder)[0]
-        self.assertTrue(res_hybrid["passed"])
-        self.assertEqual(res_hybrid["routing_mode"], "hybrid")
+        # Omitted Mode: defaults to ipc.
+        res_default = editor_step.step(args, "Repair: mixed bus", self.path, SimpleNamespace(pid=975),
+                                       "sock", START, [], self.folder, self.folder)[0]
+        self.assertTrue(res_default["passed"])
+        self.assertEqual(res_default["routing_mode"], "ipc")
 
         self.codex.calls = lambda log, **kw: {
             **editor_step.calls([]), "lay": 1, "lay_laid": 1, "ipc_copper_calls": 1,
@@ -1135,16 +1116,15 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
         self.assertFalse(bad_wrap["passed"])
         self.assertEqual(bad_wrap["why"], "unauthorized_wrapper")
 
-    def test_mode_guidance_ipc_hybrid_and_board_context_with_plan(self):
-        for mode in ("ipc", "hybrid"):
-            g = editor_step.mode_guidance(mode, "python", "scripts", 975)
-            self.assertIn("--json", g)
-            self.assertIn("--stdin", g)
-            self.assertIn("write_file", g)
-            self.assertNotIn("batch --file", g)
-            self.assertIn("0.15 mm", g)
-            self.assertIn("0.02 mm", g)
-            self.assertIn('"steps"', g)
+    def test_mode_guidance_ipc_and_board_context_with_plan(self):
+        g = editor_step.mode_guidance("ipc", "python", "scripts", 975)
+        self.assertIn("--json", g)
+        self.assertIn("--stdin", g)
+        self.assertIn("write_file", g)
+        self.assertNotIn("batch --file", g)
+        self.assertIn("0.15 mm", g)
+        self.assertIn("0.02 mm", g)
+        self.assertIn('"steps"', g)
 
         # Prompt tells Codex & Gemini not to probe kicad_ipc_status.py at startup, writes board-context.txt,
         # inlines routing_agent.plan for operator & reviewer, and includes plan in Gemini review read_paths.
@@ -1578,8 +1558,7 @@ class PourEditorStepTests(unittest.TestCase):
 
             ipc_prompt = seen_prompts[0]
             self.assertNotIn("GUI dialogs when needed", ipc_prompt)
-            self.assertIn('mac.py menu "PCB Editor" "View" "Zoom to Fit"', ipc_prompt)
-            self.assertIn("NEVER use `kicad_hover_key.py`, `type`, `mouse`", ipc_prompt)
+            self.assertIn('linux_screen.py look', ipc_prompt)
             self.assertIn('"to_via"', ipc_prompt)
 
     def test_step_timing_and_run_totals_aggregate_timing_and_repeated_refusals(self):
@@ -2327,9 +2306,6 @@ class ReviewAnswerFormat(unittest.TestCase):
         ipc = editor_step_prompts.mode_guidance("ipc", "python", "/opt/bg/scripts", 123)
         self.assertIn("adjust your `\"steps\"` waypoints", ipc)
         self.assertIn("only stop for `needs_lead`", ipc)
-        inter = editor_step_prompts.mode_guidance("interactive", "python", "/opt/bg/scripts", 123)
-        self.assertIn("adjust your waypoints, layer, or mode and retry", inter)
-        self.assertIn("only stop for `needs_lead`", inter)
 
 
 if __name__ == "__main__":

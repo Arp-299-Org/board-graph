@@ -58,11 +58,11 @@ if __name__ == "__main__":
 import graph_pack  # noqa: E402
 import board_autonomy  # noqa: E402
 import board_heal  # noqa: E402
-import mac  # noqa: E402
+import site_settings  # noqa: E402
 from board_graph import (ACTIONS, AGENT, CHOSEN, DONE, DROPPED, GRAPH, ONE, PACK, RECORDS, REPORTS, LATER, ROOT, VIEW_IN, Graph, carried_workspace,  # noqa: E402
                          checks,
                          kept_report, naming_record, now, open_pull_requests, open_state, origin_settle_command, parse_time, place,
-                         unreached, where, work, workspace)
+                         where, work, workspace)
 
 # The copy kept in git: a script that sets one global, so the page loads it from disk where it cannot fetch.
 SNAPSHOT_FILE = "snapshot.js"
@@ -349,16 +349,10 @@ def _name_and_short(name):
 
 
 def private_names(section, root=ROOT, user=None, host=None):
-    """The machine and account names the page's Hide private takes out, so the page itself names no machine: the
-    site settings' SSH user and host, this machine's user and host name, and from the workspace `section`, the
-    machine that read it and the users whose home folders its checkouts are in. Sorted, each once."""
-    import site_settings
-    try:
-        ssh = site_settings.load(root).ssh_host
-    except site_settings.SiteError:
-        ssh = ""
-    login, _, machine = ssh.rpartition("@")
-    names = [login] + _name_and_short(machine)
+    """The machine and account names the page's Hide private takes out, so the page itself names no machine: this
+    machine's user and host name, and from the workspace `section`, the machine that read it and the users whose
+    home folders its checkouts are in. Sorted, each once."""
+    names = []
     if user is None:
         try:
             user = getpass.getuser()
@@ -775,7 +769,7 @@ def build(graph, state, section, root=ROOT):
         **graph_notes(root),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "project": project_name(root),
-        "one_machine": mac.ONE_MACHINE,  # no KiCad machine is named: the page reports no second machine
+        "one_machine": True,
         "board": CHOSEN.name,
         "boards": listed_boards(root),
         "source": {
@@ -837,21 +831,16 @@ def write_view(view, out, tell=None):
 
 
 def told(out, tell=None):
-    """Tell the page server that folder `out` changed, so every open page reads it again: None, or why the server
-    was not told (also one line on stderr). With no `tell`, the Mac's own server is told, and only when `out` is
-    the folder it serves (the main checkout's): a view written anywhere else, a test's temporary folder or
-    another machine's checkout, is read by no page, and nothing is said."""
+    """Tell the local page server that folder `out` changed, so every open page reads it again."""
     if tell is None:
-        if not mac.LOCAL:
-            return None
-        served = pathlib.Path(mac.CHECKOUT).expanduser() / VIEW_IN  # the Mac's main checkout's page folder
+        served = pathlib.Path(site_settings.main_checkout(ROOT)) / VIEW_IN
         if pathlib.Path(out).resolve() != served.resolve():
             return None
         import board_graph_serve
         tell = board_graph_serve.notify
     why = tell()
-    if why and mac.ONE_MACHINE and why.startswith("no ("):
-        return why  # on a project's one machine the page is served only while someone has it open
+    if why and why.startswith("no ("):
+        return why  # the page server is optional during CLI/test runs
     if why:
         sys.stderr.write(f"the page was not told that {out} changed ({why})\n")
     return why
@@ -906,11 +895,10 @@ def every_board(argv, names):
     """`snapshot` in a repository with several boards and none named: the same command once per board, each in a
     process of its own, its output after a line naming the board. The exit code is the worst one."""
     import subprocess
-    from no_window import KWARGS as NO_WINDOW_KWARGS
     worst = 0
     for name in names:
         done = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), boards.ARGUMENT, name, *argv],
-                              capture_output=True, **NO_WINDOW_KWARGS)
+                              capture_output=True)
         worst = max(worst, done.returncode)
         sys.stderr.write(done.stderr.decode("utf-8", "replace").replace("\r\n", "\n"))
         sys.stdout.write(f"{ONE.capitalize()} {name}:\n" + done.stdout.decode("utf-8", "replace").replace("\r\n", "\n"))
@@ -956,9 +944,6 @@ def main(argv=None):
     except ValueError as error:
         print(error, file=sys.stderr)
         return 1
-    except mac.MacError as error:
-        print(unreached(place(args.state, args.records, args.out), error, "snapshot"), file=sys.stderr)
-        return 1
     where_now = [f"{t['label']}: {t['position']}" for t in view["where"]["tracks"] if t["ordered"]]
     print(f"wrote {data} at {view['generated_at']}")
     print("quick: snapshot.js stays as it is" if args.quick else f"wrote {page}")
@@ -970,12 +955,9 @@ def main(argv=None):
               if carried["carried_from"] else "workspace: not read yet (no view.json to carry it from)")
     if section.get("error"):
         print(f"workspace: not read ({section['error']})")
-    elif "mac" in section:
-        mac_view = section["mac"]
-        mac_word = ("this machine" if mac_view.get("this_machine") else "not reached" if not mac_view["reached"]
-                    else f"reached, but {mac_view['error']}" if mac_view.get("error") else "reached")
+    elif section.get("here"):
         fetched = f"fetch failed ({section['fetch_error']})" if section.get("fetch_error") else "fetched"
-        print(f"workspace: GitHub {fetched}; Mac {mac_word}")
+        print(f"workspace: GitHub {fetched}")
     prs = section.get("pull_requests")
     if prs:
         print(f"open pull requests: GitHub did not say ({prs['error']})" if prs["error"] else

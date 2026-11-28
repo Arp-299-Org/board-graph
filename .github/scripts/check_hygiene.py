@@ -16,16 +16,15 @@ MAX_FUNC_LINES = 120
 
 GRANDFATHERED_FILES = {
     "scripts/board_graph_actions.py": 1489,
-    "scripts/board_graph_workspace.py": 1906,
-    "scripts/editor_step.py": 1074,
+    "scripts/board_graph_workspace.py": 1703,
+    "scripts/editor_step.py": 1068,
     "scripts/kicad_lay.py": 1445,
-    "scripts/kicad_route.py": 1995,
 }
 
 GRANDFATHERED_FUNCTIONS = {
     "scripts/board_context.py:extract_board_context": 269,
     "scripts/board_context.py:render_board_context": 250,
-    "scripts/board_graph_codex.py:supervise": 183,
+    "scripts/board_graph_codex.py:supervise": 130,
     "scripts/board_graph_view.py:artifacts": 153,
     "scripts/kicad_finalize_jlc_outputs.py:main": 146,
     "scripts/kicad_lay.py:_check_planned_obstacles": 164,
@@ -34,8 +33,6 @@ GRANDFATHERED_FUNCTIONS = {
     "scripts/kicad_lay_plan.py:_plan_route_geometry": 126,
     "scripts/kicad_lay_plan.py:plan_pour": 140,
     "scripts/kicad_package_production.py:main": 401,
-    "scripts/kicad_route.py:run": 187,
-    "scripts/routing_codex.py:audit_commands": 131,
     "scripts/routing_evidence.py:adoption_problem": 124,
     "scripts/routing_gemini.py:run": 158,
     "tools/kicad/check_track_craft.py:analyse": 316,
@@ -156,20 +153,17 @@ def _check_file(
 
 def _check_shell_and_workflows() -> list[str]:
     violations: list[str] = []
-    for rel in ("scripts/mac_screen.sh", "docker/entrypoint.sh"):
-        target = REPO_ROOT / rel
-        if not target.is_file():
-            continue
+    target = REPO_ROOT / "docker/entrypoint.sh"
+    if target.is_file():
         raw = target.read_bytes()
         if b"\r\n" in raw:
-            violations.append(f"{rel}:1: CRLF line endings forbidden in POSIX shell script")
+            violations.append("docker/entrypoint.sh:1: CRLF line endings forbidden in POSIX shell script")
         text = raw.decode("utf-8")
-        pattern = INLINE_PY_RE if rel == "scripts/mac_screen.sh" else HEREDOC_PY_RE
-        for idx, snippet in enumerate(pattern.findall(text), 1):
+        for idx, snippet in enumerate(HEREDOC_PY_RE.findall(text), 1):
             try:
-                compile(snippet, f"{rel}#{idx}", "exec")
+                compile(snippet, f"docker/entrypoint.sh#{idx}", "exec")
             except SyntaxError as exc:
-                violations.append(f"{rel}: inline Python #{idx} SyntaxError: {exc.msg}")
+                violations.append(f"docker/entrypoint.sh: inline Python #{idx} SyntaxError: {exc.msg}")
     for wf in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
         rel = wf.relative_to(REPO_ROOT).as_posix()
         for idx, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):

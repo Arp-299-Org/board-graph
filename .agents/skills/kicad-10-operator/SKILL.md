@@ -1,6 +1,6 @@
 ---
 name: kicad-10-operator
-description: "Use to inspect or operate KiCad 10 schematic and PCB editors, including placement, routing, vias, zones, ERC, DRC, and GUI-only or explicitly permitted hybrid workflows. Adapt the instructions and checks to the actual project. Does not decide circuit or product requirements."
+description: "Use to inspect or operate KiCad 10 schematic and PCB editors, including placement, routing, vias, zones, ERC, DRC, and Mode: ipc workflows on Linux Xvfb VMs. Adapt the instructions and checks to the actual project. Does not decide circuit or product requirements."
 ---
 
 # KiCad 10 operator
@@ -26,21 +26,13 @@ Read the stage recipe needed for the work:
 
 For this project's checkouts, reloads, checks and the board graph tool's
 KiCad scripts, also read [project tools](references/project-tools.md). For
-the Windows PC and the Mac that runs KiCad, read
+the Linux VM controls (`linux_screen.py` and `kicad_runner.py`), read
 [machine controls](references/machine-controls.md). Read
-[hybrid operation](references/hybrid-operation.md) only when that workflow is
-within the owner's chosen scope.
+[hybrid operation](references/hybrid-operation.md) when operating via IPC in
+Routing (`Mode: ipc`).
 
-`(M)` and `(W)` mark gestures practiced on the Mac and on Windows, and failed
-trials are marked; unmarked ones were not recorded as practiced on either.
-They are this workspace's fixtures, not a guarantee that another project
-behaves the same way. `Ctrl+F1` lists the editor's hotkeys (M). KiCad 10
-manuals: https://docs.kicad.org/10.0/en/pcbnew/pcbnew.html and
-https://docs.kicad.org/10.0/en/eeschema/eeschema.html.
-
-One agent at a time on a desktop: another session's command can take the
-front between two of yours. Before opening an editor on a file, check the
-open windows and its lock file (`~<file>.lck` beside it). Re-observe
+Inspect the open editor before acting. Before opening an editor on a file,
+check the open windows and its lock file (`~<file>.lck` beside it). Re-observe
 whenever the project, window, item, net, layer or tool is uncertain.
 
 After every batch, whatever the route, inspect the exact result in the real

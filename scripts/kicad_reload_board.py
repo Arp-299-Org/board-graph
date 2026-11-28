@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""Reload the open board from disk in the Mac's PCB Editor (File > Revert), after checking it has no unsaved edits.
+"""Reload the open board from disk in the Linux VM's PCB Editor (File > Revert), after checking it has no unsaved edits.
 
-The Mac's KiCad is the agents' own (AGENTS.md, "Two KiCads, two owners"): agents reload it whenever the file
+The Linux VM's KiCad belongs exclusively to board-graph agents: agents reload it whenever the file
 on disk changes, without asking, and never leave unsaved edits in it. KiCad starts the editor's title with
 "*" while it has unsaved edits (PCB_EDIT_FRAME::UpdateTitle), and its revert discards them without asking
 (API_HANDLER_PCB::handleRevertDocument), so this title is the only guard. It refuses when any PCB Editor
 title starts with "*", and unless it reads the board window's own clean title exactly once: a board whose
-title it cannot read, or that is read-only or never saved, is not reloaded. With --pid, only that editor's windows count. The editor on the owner's PC is theirs,
-reloaded only with their go; this script is for the Mac.
+title it cannot read, or that is read-only or never saved, is not reloaded. With --pid, only that editor's windows count.
 
 KiCad answers a revert without saying whether the file loaded (a failed load can leave the old board or an
 empty one), so afterwards it compares what the editor holds with the file, item by item, and says
 status=reloaded only when they match. It counts the zone fills' corners before and after, so the change it
-made can be seen. Then look at the editor with scripts/mac.py look.
+made can be seen. Then look at the editor with scripts/linux_screen.py look.
 
-  pwsh -File scripts/kicad_run.ps1 -Mode Live -Project board -Script scripts/kicad_reload_board.py -ScriptArgs --project=board
+  python3 scripts/kicad_runner.py live --project board --script scripts/kicad_reload_board.py -- --project board
 """
 
 from __future__ import annotations
@@ -34,28 +33,10 @@ import kicad_ipc
 import kicad_rules_geom as rg
 import kicad_sexp
 
-# The title of every PCB Editor window, minimized ones included, as a JSON list, "" where a window has none
-# (the same CoreGraphics list as scripts/mac_screen.sh). KiCad keeps several untitled helper windows, so an
-# empty title is normal; the board's own window must be found by its title. Titles need Screen Recording,
-# which SSH has on the Mac since 2026-10-25; without it every title is empty.
-EDITOR_TITLES = '''ObjC.import("CoreGraphics");
-const list = ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, $.kCGNullWindowID));
-if (!list || list.isNil()) throw new Error("macOS returned no window list");
-const titles = [];
-for (let i = 0; i < list.count; i++) {
-  const w = list.objectAtIndex(i);
-  if (ObjC.unwrap(w.objectForKey("kCGWindowLayer")) !== 0) continue;
-  if (ObjC.unwrap(w.objectForKey("kCGWindowOwnerName")) !== "PCB Editor") continue;
-  if (ONLY_PID && ObjC.unwrap(w.objectForKey("kCGWindowOwnerPID")) !== ONLY_PID) continue;
-  titles.push(ObjC.unwrap(w.objectForKey("kCGWindowName")) || "");
-}
-JSON.stringify(titles);'''
-
-
 project_identity = kicad_ipc.project_identity
 
 
-def _linux_editor_titles(pid: int) -> list[str]:
+def editor_titles(pid: int) -> list[str]:
     if not os.environ.get("DISPLAY"):
         raise RuntimeError("cannot read the PCB Editor's title, so cannot tell whether it has unsaved edits: DISPLAY is not set")
     if not shutil.which("xdotool"):
@@ -75,23 +56,6 @@ def _linux_editor_titles(pid: int) -> list[str]:
     for wid in (line.strip() for line in done.stdout.splitlines() if line.strip()):
         name = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True, check=False)
         titles.append((name.stdout or "").strip() if name.returncode == 0 else "")
-    return titles
-
-
-def editor_titles(pid: int) -> list[str]:
-    if sys.platform.startswith("linux"):
-        return _linux_editor_titles(pid)
-    done = subprocess.run(["osascript", "-l", "JavaScript", "-e", EDITOR_TITLES.replace("ONLY_PID", str(pid))],
-                          capture_output=True, text=True, check=False)
-    if done.returncode != 0:
-        raise RuntimeError(f"cannot read the PCB Editor's title, so cannot tell whether it has unsaved edits: "
-                           f"{(done.stderr or done.stdout).strip()}")
-    try:
-        titles = json.loads(done.stdout)
-    except ValueError:
-        titles = None
-    if not isinstance(titles, list) or not all(isinstance(title, str) for title in titles):
-        raise RuntimeError(f"cannot read the PCB Editor's title: macOS's window list came back as {done.stdout.strip()!r}")
     return titles
 
 
@@ -140,9 +104,8 @@ def main() -> int:
                              "sessions' editors, even of a board of the same name, are left out")
     args = parser.parse_args()
 
-    if sys.platform not in ("darwin", "linux"):
-        print("status=refused reason=this reloads the KiCad machine's editor only; on the owner's PC the editor is theirs, "
-              "reloaded only with their go in that turn (AGENTS.md)")
+    if not sys.platform.startswith("linux"):
+        print("status=refused reason=kicad_reload_board.py runs only on a Linux KiCad VM")
         return 2
     expected_directory, expected_board = project_identity(args.project)
     kicad = KiCad(timeout_ms=60_000)

@@ -29,42 +29,9 @@ def hash_path(path):
     return None
 
 
-def mac_keep_pace_path(where_from):
-    """The Mac checkout's logs/mac-keep-pace/status.json for `where_from`, or None when unrelated."""
-    if not where_from:
-        return None
-    path = where_from.get("path")
-    if isinstance(path, pathlib.Path):
-        for parent in path.parents:
-            if parent.name == "board-graph" and parent.parent.name == "logs":
-                return parent.parent / "mac-keep-pace" / "status.json"
-    if where_from.get("how") == "mac":
-        return _bg().mac_checkout() / "logs" / "mac-keep-pace" / "status.json"
-    return None
-
-
-def read_mac_keep_pace(where_from):
-    """Read logs/mac-keep-pace/status.json locally when available, else None."""
-    path = _bg().mac_keep_pace_path(where_from)
-    if path is None or not path.is_file():
-        return None
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as error:
-        return {"error": f"its status.json did not read ({error})"}
-    return _bg().tidy.json_status(text, "its status.json")
-
-
 def place(state=None, records=None, view=None, root=_bg().ROOT, environ=None):
     """Which database holds the graph's state and `how` it is reached, the records folder it imports from and the
     view folder that follows it.
-
-    By default the one database, on the Mac. On the Mac itself (`mac`, every checkout there alike): the file in
-    its main checkout, importing that checkout's records and followed by its view folder. Elsewhere (`ssh`): the
-    same database over SSH, named in words; the Mac imports and refreshes the view, so `imports` is None here
-    and no view follows unless `view` names a folder. `--state` or BOARD_GRAPH_STATE (or its old name) names another
-    database (`how` says which named it, `named` which variable), opened as a file, which imports from `records`
-    (this checkout's by default) and is followed only by a `view` named. A `records` or `view` given is used as given.
     """
     environ = _bg().os.environ if environ is None else environ
     named = _bg().site_settings.env_name(_bg().STATE_ENV, environ)
@@ -76,20 +43,16 @@ def place(state=None, records=None, view=None, root=_bg().ROOT, environ=None):
         if state is None:
             found["named"] = named
         return found
-    if _bg().mac.LOCAL:
-        home = _bg().mac_checkout()
-        return {"path": home / _bg().STATE_IN, "how": "mac",
-                "imports": pathlib.Path(records) if records else home / _bg().RECORDS_IN,
-                "view": pathlib.Path(view) if view else home / _bg().VIEW_IN}
-    return {"path": f"{_bg().mac.HOST}:{_bg().mac.CHECKOUT}/{_bg().STATE_IN}", "how": "ssh", "imports": None,
-            "view": pathlib.Path(view) if view else None}
+    home = pathlib.Path(_bg().site_settings.main_checkout(root))
+    return {"path": home / _bg().STATE_IN, "how": "local",
+            "imports": pathlib.Path(records) if records else home / _bg().RECORDS_IN,
+            "view": pathlib.Path(view) if view else home / _bg().VIEW_IN}
 
 
 def database_line(where_from):
     """Which database `where` reads, in words."""
     path = where_from["path"]
-    return {"mac": f"State: {path}, {_bg().DATABASE}, on this " + ("machine" if _bg().mac.ONE_MACHINE else "Mac"),
-            "ssh": f"State: {path}, {_bg().DATABASE}, on the Mac over SSH",
+    return {"local": f"State: {path}, {_bg().DATABASE}",
             "--state": f"State: {path}, named by --state",
             _bg().STATE_ENV: f"State: {path}, named by {where_from.get('named', _bg().STATE_ENV)}"}[where_from["how"]]
 
@@ -603,12 +566,12 @@ def view_at(root, at, name):
     when = at.split(".")[0] + ("Z" if at.endswith("+00:00") or at.endswith("Z") else "")
     try:
         shown = subprocess.run(["git", "log", "-1", "--format=%H", f"--until={when}", "main", "--", _bg().VIEW_FILE],
-                               cwd=str(root), capture_output=True, text=True, **_bg().NO_WINDOW_KWARGS)
+                               cwd=str(root), capture_output=True, text=True)
         revision = shown.stdout.strip()
         if shown.returncode or not revision:
             return None
         text = subprocess.run(["git", "show", f"{revision}:{_bg().VIEW_FILE}"], cwd=str(root), capture_output=True,
-                              encoding="utf-8", errors="replace", **_bg().NO_WINDOW_KWARGS)
+                              encoding="utf-8", errors="replace")
     except OSError:
         return None
     if text.returncode:

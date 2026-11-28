@@ -192,10 +192,10 @@ RECIPE = validate_board.DESCRIPTION.root / ROUTING["recipe"] if ROUTING.get("rec
 FOLDER = validate_board.DESCRIPTION.rel("folder")
 DENIED = ["Write", "Edit", "NotebookEdit", "Agent", "WebFetch", "WebSearch", f"Read(./{FOLDER}/**)", f"Grep(./{FOLDER}/**)", f"Glob(./{FOLDER}/**)"]
 ALLOWED = ["Read", "Glob", "Grep", "Skill", "Bash(date:*)",
-           f"Bash({PYTHON} {SCRIPTS_PREFIX}/kicad_route.py:*)",
+           f"Bash({PYTHON} {SCRIPTS_PREFIX}/kicad_lay.py:*)",
            f"Bash({PYTHON} {SCRIPTS_PREFIX}/kicad_edit.py:*)",
-           *(f"Bash({PYTHON} {SCRIPTS_PREFIX}/mac.py {command}:*)"
-             for command in ("look", "windows", "menus", "menu", "keys", "type", "mouse"))]
+           f"Bash({PYTHON} {SCRIPTS_PREFIX}/linux_screen.py look:*)",
+           f"Bash({PYTHON} {SCRIPTS_PREFIX}/linux_screen.py windows:*)"]
 
 
 def open_editor(path: pathlib.Path) -> tuple:
@@ -580,24 +580,19 @@ def _audit_managed_calls(args, transcript: pathlib.Path, path_stem: str, mode: s
         label = "Codex"
     if found_calls.get("wrapper_calls"):
         result.update(passed=False, why="unauthorized_wrapper",
-                      detail=f"{label} ran an ad-hoc Python wrapper instead of invoking scripts/kicad_route.py or scripts/kicad_lay.py directly")
+                      detail=f"{label} ran an ad-hoc Python wrapper instead of invoking scripts/kicad_lay.py directly")
         return True, candidate
     if mode == "ipc" and found_calls.get("gui_copper_calls"):
-        result.update(passed=False, why="mode_violation", detail="Task Mode: ipc forbids kicad_route.py and GUI routing controls")
+        result.update(passed=False, why="mode_violation", detail="Task Mode: ipc forbids removed GUI routing controls")
         return True, candidate
-    if mode == "interactive" and found_calls.get("ipc_copper_calls"):
-        result.update(passed=False, why="mode_violation", detail="Task Mode: interactive forbids scripts/kicad_lay.py")
-        return True, candidate
-    legacy = found_calls.get("editor_calls") or {}
-    acted = (found_calls.get("route") or found_calls.get("lay") or found_calls.get("edit")
-             or found_calls.get("mac") or (legacy.get("look") and (legacy.get("key") or legacy.get("mouse"))))
+    acted = (found_calls.get("lay") or found_calls.get("edit") or found_calls.get("mac"))
     if not acted:
         result.update(passed=False, why="missing_editor_evidence", detail=f"{label} transcript has no recorded routing or editor tool command")
         return True, candidate
-    looked = bool(found_calls.get("looked_after_edit") or (legacy.get("look") and (legacy.get("key") or legacy.get("mouse"))))
+    looked = bool(found_calls.get("looked_after_edit"))
     if not looked:
         result.update(passed=False, why="missing_visual_look",
-                      detail="Operator did not run mac.py look on the assigned PCB Editor after its last edit")
+                      detail="Operator did not run linux_screen.py look on the assigned PCB Editor after its last edit")
         return False, False
     return False, candidate
 
@@ -667,12 +662,12 @@ def _round_feedback_text(args, result: dict, start_check: dict, review_open: lis
     why = result.get("why")
     if why == "missing_visual_look":
         inspect_tool = "read_file" if args.provider == "gemini" else "view_image"
-        return (f'You did not inspect the board visually after your last edit. Run `{SCRIPTS_PREFIX}/mac.py look "PCB Editor"`, '
-                f'call `{inspect_tool}` on the captured PNG (and on kicad_route.py\'s picture), fix anything that looks '
+        return (f'You did not inspect the board visually after your last edit. Run `{SCRIPTS_PREFIX}/linux_screen.py look "PCB Editor"`, '
+                f'call `{inspect_tool}` on the captured PNG, fix anything that looks '
                 'wrong, confirm KiCad is idle, and describe what you saw before handing off.')
     if why == "editor_busy":
         return ("KiCad reported that it is busy (an armed tool or modal dialog is still open), so the runner "
-                f"could not save. Check {SCRIPTS_PREFIX}/kicad_ipc_status.py or {SCRIPTS_PREFIX}/mac.py look, close any open "
+                f"could not save. Check {SCRIPTS_PREFIX}/kicad_ipc_status.py or {SCRIPTS_PREFIX}/linux_screen.py look, close any open "
                 "dialog and press Escape until KiCad is idle, then hand off again.")
     if why == "pad_exit_failed":
         return "Fix the saved pad exits before handoff. " + result["detail"]

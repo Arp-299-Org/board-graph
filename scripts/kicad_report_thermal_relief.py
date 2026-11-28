@@ -16,8 +16,8 @@ net-tie footprints are counted, not judged.  Vias are not pads.  Custom DRC
 rules can also set a zone connection; the measurement sees their effect.
 
 Usage (offline, read-only):
-  .\\scripts\\kicad_run.ps1 -Mode Offline -Project board `
-      -Script scripts\\kicad_report_thermal_relief.py -ScriptArgs @('--board', '<path>.kicad_pcb')
+  python3 scripts/kicad_runner.py offline --project board \
+      --script scripts/kicad_report_thermal_relief.py -- --board <path>.kicad_pcb
 """
 
 from __future__ import annotations

@@ -20,7 +20,6 @@ os.environ["BOARD_GRAPH_SITE"] = str(SCRIPTS / "fixtures" / "board_graph_site.js
 # is not read here, nor by the board_graph.py the last test starts. The file named is not there.
 os.environ["BOARD_GRAPH_BOARDS"] = str(SCRIPTS / "fixtures" / "no_boards.json")
 import run_board_checks  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 AT = datetime(2026, 11, 11, 20, 30, 5, tzinfo=timezone.utc)
 SUMMARY = {"pass": True, "checks": [
@@ -32,7 +31,7 @@ def git(root, *args):
     env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="test",
                GIT_AUTHOR_EMAIL="test@example.com", GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.com")
     done = subprocess.run(["git", "-c", "core.autocrlf=false", *args], cwd=str(root), capture_output=True, text=True,
-                          env=env, check=False, **NO_WINDOW)
+                          env=env, check=False)
     if done.returncode:
         raise AssertionError(done.stderr)
     return done.stdout.strip()
@@ -106,23 +105,18 @@ class RunTests(unittest.TestCase):
         (self.root / "board" / "x.kicad_prl").write_text("{}", encoding="utf-8")
         self.assertEqual(self.run_checks(call=self.call()), 0)
 
-    def test_untracked_mac_keep_pace_logs_do_not_refuse_when_only_board_graph_logs_ignored(self):
+    def test_untracked_board_graph_logs_do_not_refuse_when_ignored(self):
         (self.root / ".gitignore").write_text("*.kicad_prl\nlogs/board-graph/\n", encoding="utf-8")
         git(self.root, "add", ".gitignore")
         git(self.root, "commit", "-q", "-m", "ignore only logs/board-graph")
         self.head = git(self.root, "rev-parse", "HEAD")
 
-        kp = self.root / "logs" / "mac-keep-pace"
-        kp.mkdir(parents=True)
-        (kp / "status.json").write_text('{"result":"level"}\n', encoding="utf-8")
-        (kp / "keep-pace.log").write_text("2026-11-22T00:00:00Z push level\n", encoding="utf-8")
-        (kp / "run.lock").write_text("", encoding="utf-8")
-        self.assertIn("?? logs/", git(self.root, "status", "--porcelain"))
+        bg_logs = self.root / "logs" / "board-graph"
+        bg_logs.mkdir(parents=True)
+        (bg_logs / "runner.json").write_text('{"state":"running"}\n', encoding="utf-8")
+        self.assertEqual(git(self.root, "status", "--porcelain"), "")
 
-        def touch_keep_pace():
-            (kp / "keep-pace.log").write_text("2026-11-22T00:01:00Z push level\n", encoding="utf-8")
-
-        self.assertEqual(self.run_checks(call=self.call(during=touch_keep_pace)), 0)
+        self.assertEqual(self.run_checks(call=self.call()), 0)
 
         (self.root / "logs" / "other.txt").write_text("noise\n", encoding="utf-8")
         self.assertEqual(self.run_checks(call=self.call()), 2)

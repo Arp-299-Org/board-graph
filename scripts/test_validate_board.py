@@ -140,8 +140,8 @@ class ChangedFiles(unittest.TestCase):
         with mock.patch.object(validate_board, "run", return_value=diff):
             self.assertTrue(validate_board.board_inputs_changed("0" * 40))
 
-    def test_a_change_to_the_preflights_console_helper_runs_the_board_checks(self):
-        diff = subprocess.CompletedProcess([], 0, stdout="scripts/invoke_console.ps1\0", stderr="")
+    def test_a_change_to_validate_board_runs_the_board_checks(self):
+        diff = subprocess.CompletedProcess([], 0, stdout="scripts/validate_board.py\0", stderr="")
         with mock.patch.object(validate_board, "run", return_value=diff):
             self.assertTrue(validate_board.board_inputs_changed("0" * 40))
 
@@ -612,7 +612,6 @@ class SpeedupPreflightAndZeroZone(unittest.TestCase):
                     mock.patch.object(validate_board, "BOARD", proj / "demo.kicad_pcb"), \
                     mock.patch.object(validate_board, "SCHEMATIC", proj / "demo.kicad_sch"), \
                     mock.patch.object(validate_board, "_PREFLIGHT_CACHE", set()), \
-                    mock.patch.object(validate_board, "_check_windows_remote_guard"), \
                     mock.patch.object(validate_board, "run", side_effect=fake_run), \
                     mock.patch.dict(os.environ, {"KICAD_PYTHON": str(fake_py)}, clear=False):
                 missing = validate_board.kicad_offline("scripts/not_registered_xyz.py")

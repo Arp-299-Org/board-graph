@@ -26,10 +26,10 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import kicad_ipc  # noqa: E402
+import kicad_ipc as kr  # noqa: E402
 import kicad_lay_plan as _plan  # noqa: E402
-import kicad_route as kr  # noqa: E402
 import kicad_rules_geom as rg  # noqa: E402
-import mac  # noqa: E402
+import linux_screen  # noqa: E402
 import pad_exits  # noqa: E402
 from kicad_lay_plan import (  # noqa: E402
     DEFAULT_ESCAPE_MM,
@@ -97,13 +97,13 @@ TOOL_ROOT = kicad_ipc.TOOL_ROOT
 
 
 class KipyLayBoard(kicad_ipc.KipyBoardCacheMixin):
-    """Live KiCad IPC adapter reusing kicad_route.KipyBoard."""
+    """Live KiCad IPC adapter reusing kicad_ipc.KipyBoard."""
 
     def __init__(self, pid: str | None = None):
         window = kr.pick_editor(pid)
         own = pathlib.Path(f"/tmp/kicad/api-{window['pid']}.sock")
         if not own.exists():
-            editors = [w for w in mac.windows(every=True) if w["app"] == "PCB Editor"]
+            editors = [w for w in linux_screen.windows(every=True) if w["app"] == "PCB Editor"]
             if len({w["pid"] for w in editors}) > 1:
                 raise LayFailure("which_editor", f"pid {window['pid']} has no unique IPC socket beside other PCB Editors")
         self.route = kr.KipyBoard(str(window["pid"]))
@@ -1396,8 +1396,8 @@ def main(argv: list[str] | None = None, board=None) -> int:
             spec = _batch_spec_from_args(args)
             _prevalidate_batch_spec(spec)
 
-        if board is None and not mac.LOCAL:
-            raise LayFailure("bad_request", "run this on the Mac with .venv-kicad-ipc/bin/python where the editor is open")
+        if board is None and not sys.platform.startswith("linux"):
+            raise LayFailure("bad_request", "run this on the Linux KiCad VM with .venv-kicad-ipc/bin/python where the editor is open")
         board = board or KipyLayBoard(args.pid)
         if args.verb == "pads":
             result = execute_pads(board, args.pads, args.facing)
@@ -1418,8 +1418,8 @@ def main(argv: list[str] | None = None, board=None) -> int:
         result = {"ok": False, "verb": args.verb, "status": failure.status, "reason": failure.reason, **failure.extra}
     except LayFailure as failure:
         result = {"ok": False, "verb": args.verb, "status": failure.status, "reason": failure.reason, **failure.extra}
-    except mac.MacError as error:
-        result = {"ok": False, "verb": args.verb, "status": "mac_failed", "reason": str(error)}
+    except linux_screen.ScreenError as error:
+        result = {"ok": False, "verb": args.verb, "status": "screen_failed", "reason": str(error)}
     except Exception as error:
         result = {"ok": False, "verb": args.verb, "status": "operation_failed", "reason": f"{type(error).__name__}: {error}"}
     if board is not None and "board" not in result:
@@ -1435,4 +1435,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     finally:
-        mac.report_routing_handoff()
+        linux_screen.report_routing_handoff()

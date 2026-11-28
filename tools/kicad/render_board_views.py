@@ -2,8 +2,6 @@
 """Render review views of a KiCad board: per-layer PDFs turned into PNGs, and 3D renders.
 
 Normal Python with pymupdf on the path. KiCad CLI runs through invoke_kicad_cli.py.
-On Windows the whole render runs on the KiCad host (scripts/mac.py) and the
-pictures come back, so no KiCad window opens on the owner's screen.
 
     python tools/kicad/render_board_views.py --board X.kicad_pcb --out renders/dir
 
@@ -20,7 +18,6 @@ import importlib.util
 import json
 import os
 import pathlib
-import shlex
 import shutil
 import tempfile
 import uuid
@@ -41,13 +38,7 @@ ROOT = tool_paths.project_root()
 from board_review_inputs import model_inputs  # noqa: E402
 
 LAUNCHER = TOOL_ROOT / "tools" / "kicad" / "invoke_kicad_cli.py"
-# Children are console programs; on Windows they would open a window over the
-# user's screen unless told not to (KiCad's Python even more so: importing
-# pcbnew starts its GUI toolkit).
-HIDDEN = (
-    {"creationflags": subprocess.CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL}
-    if sys.platform == "win32" else {}
-)
+HIDDEN: dict = {}
 
 VIEWS = {
     "front_copper": "F.Cu,F.Mask,Edge.Cuts,F.Fab,F.SilkS",
@@ -160,51 +151,6 @@ def resolve_board_arg(raw: str, root: pathlib.Path = ROOT) -> pathlib.Path:
     return board_description.load(found.description, root=root).path("pcb").resolve()
 
 
-def render_on_mac(board: pathlib.Path, out: pathlib.Path, *, quality: str = "high") -> None:
-    """On Windows the no-pour views would need KiCad's Python, and importing pcbnew opens a window over the
-    user's screen. So the whole render runs on the KiCad host, the agents' machine, from a copy of the board,
-    its project file, and its local models folder in a temporary source folder, and the pictures come back here."""
-    import base64, io, tarfile
-    import mac
-    tag = f"render-{uuid.uuid4().hex}"
-    remote_src, remote_out = f"/tmp/board-graph-src-{tag}", f"/tmp/board-graph-{tag}"
-    remote_board = f"{remote_src}/{shlex.quote(board.name)}"
-    bundle = io.BytesIO()
-    with tarfile.open(fileobj=bundle, mode="w:gz") as tar:
-        tar.add(board, arcname=board.name)
-        project = board.with_suffix(".kicad_pro")
-        if project.is_file():
-            tar.add(project, arcname=project.name)
-        models_dir = board.parent / "models"
-        if models_dir.is_dir():
-            for model in sorted(models_dir.rglob("*")):
-                if model.is_file():
-                    tar.add(model, arcname=model.relative_to(board.parent).as_posix())
-    payload = base64.b64encode(bundle.getvalue()).decode("ascii")
-    unpack = (
-        f"mkdir -p {remote_src} && "
-        "python3 -c 'import sys,base64; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' "
-        f"| tar -C {remote_src} -xzf -"
-    )
-    if mac.ssh(unpack, payload).returncode:
-        raise SystemExit("could not copy the board and models to the Mac")
-    env_prefix = 'BOARD_GRAPH_PROJECT="$PWD" ' if mac.TOOL_CHECKOUT else ""
-    remote_script = mac.tool_script("tools/kicad/render_board_views.py")
-    result = mac.ssh("bash -s", mac.PATH + f"""cd {mac.CHECKOUT}
-{env_prefix}python3 {remote_script} --board {remote_board} --out {remote_out} --quality {shlex.quote(quality)} >&2; status=$?
-rm -rf {remote_src}
-[ $status = 0 ] && tar -C {remote_out} -cf - .
-rm -rf {remote_out}
-exit $status
-""", timeout=900)
-    if result.returncode:
-        raise SystemExit("render on the Mac failed:\n" + mac.text(result.stderr)[-2000:])
-    with tarfile.open(fileobj=io.BytesIO(result.stdout)) as pictures:
-        pictures.extractall(out)
-    for png in sorted(out.glob("*.png")):
-        print("wrote", png)
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--board", type=str, required=True)
@@ -216,10 +162,8 @@ def main() -> None:
     board = resolve_board_arg(args.board)
     if not board.is_file():
         raise SystemExit(f"board file not found: {board}")
-    out = args.out.resolve(); out.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-        render_on_mac(board, out, quality=args.quality)
-        return
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
     render_snapshot(board, out, quality=args.quality)
 
 

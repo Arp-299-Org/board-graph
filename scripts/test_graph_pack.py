@@ -15,7 +15,6 @@ import unittest
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import graph_pack  # noqa: E402
-from no_window import KWARGS as NO_WINDOW_KWARGS  # noqa: E402
 
 # A graph with no board on it: one ordered track of three cards, the second with a script of the project's own.
 GRAPH = {
@@ -213,15 +212,14 @@ class NoBoardTests(unittest.TestCase):
 
     @classmethod
     def git(cls, *args, cwd=None):
-        done = subprocess.run(["git", *args], cwd=str(cwd or cls.root), capture_output=True, env=cls.env,
-                              **NO_WINDOW_KWARGS)
+        done = subprocess.run(["git", *args], cwd=str(cwd or cls.root), capture_output=True, env=cls.env)
         assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
         return done.stdout.decode("utf-8", "replace")
 
     @classmethod
     def graph(cls, *argv):
         done = subprocess.run([sys.executable, str(cls.root / "scripts" / "board_graph.py"), *argv],
-                              cwd=str(cls.root), capture_output=True, env=cls.env, **NO_WINDOW_KWARGS)
+                              cwd=str(cls.root), capture_output=True, env=cls.env)
         return (done.returncode, done.stdout.decode("utf-8", "replace").replace("\r\n", "\n"),
                 done.stderr.decode("utf-8", "replace").replace("\r\n", "\n"))
 
@@ -233,7 +231,7 @@ class NoBoardTests(unittest.TestCase):
         code, out, err = self.graph("where")
         self.assertEqual(code, 0, out + err)
         self.assertIn("Essay: before Outline (owner), the track's start", out)
-        self.assertIn(f"State: {self.state}, the one database, on this machine", out)
+        self.assertIn(f"State: {self.state}, the one database", out)
         self.assertNotIn("Mac", out)
 
     def test_2_the_cards_are_walked_and_the_projects_script_decides_its_card(self):
@@ -310,7 +308,7 @@ class TwoGraphsTests(NoBoardTests):
         self.assertFalse((self.root / "reports/words").exists())
         code, out, err = self.graph("--board", "talk", "where")
         self.assertIn("Talk: between Outline and Word count (auto), waiting on the lead", out)
-        self.assertIn("the graph talk's database, on this machine", out)
+        self.assertIn("the graph talk's database", out)
         self.assertTrue((self.root / "logs/graph/talk/state.sqlite3").is_file())
         # The essay has not moved, and the page's data names both graphs and the project.
         code, out, err = self.graph("--board", "essay", "where")
@@ -349,7 +347,7 @@ class RepeatedWorkTests(NoBoardTests):
     @classmethod
     def boards(cls, *argv):
         done = subprocess.run([sys.executable, str(cls.root / "scripts" / "boards.py"), *argv],
-                              cwd=str(cls.root), capture_output=True, env=cls.env, **NO_WINDOW_KWARGS)
+                              cwd=str(cls.root), capture_output=True, env=cls.env)
         return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
 
     def test_1_the_graph_checks_and_shows_its_position_with_no_board(self):
@@ -413,8 +411,7 @@ class RepeatedWorkTests(NoBoardTests):
         write(self.root / "notes/second.md", "The idea, in a sentence.\n")
         code, out, err = self.graph("--board", "second", "where")
         done = subprocess.run([sys.executable, str(self.root / "scripts" / "board_graph_view.py"), "--board", "second",
-                               "snapshot", "--quick"], cwd=str(self.root), capture_output=True, env=self.env,
-                              **NO_WINDOW_KWARGS)
+                               "snapshot", "--quick"], cwd=str(self.root), capture_output=True, env=self.env)
         self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
         view = json.loads((self.root / "tools/board_graph_view/boards/second/view.json").read_text(encoding="utf-8"))
         self.assertEqual(view["notes"], {"path": "notes/second.md", "exists": True,

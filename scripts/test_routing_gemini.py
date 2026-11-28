@@ -162,13 +162,13 @@ class GeminiRoutingTests(unittest.TestCase):
                 "step_index": 2, "state": state, "step_type": "tool", "tool_name": "run_command",
                 "tool_info": {"name": "run_command", "parameters": {"CommandLine": cmd}, "output": out}}}
 
-        route_cmd = ".venv-kicad-ipc/bin/python scripts/kicad_route.py SP1.1 J1.1 --pid 21"
-        lay_cmd = ".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 batch --file batch.json"
+        lay_cmd = ".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 batch --stdin"
+        bad_cmd = ".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1"
         events = [
-            cmd_event(route_cmd, '{"ok": false, "status": "pad_entry"}', code=1, state="ERROR"),
+            cmd_event(bad_cmd, '{"ok": false, "status": "pad_entry"}', code=1, state="ERROR"),
             cmd_event(lay_cmd, '{"ok": true, "status": "laid"}', code=0),
             cmd_event(".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 list --net /MOTOR_A", '{"ok": true}'),
-            cmd_event(".venv-kicad-ipc/bin/python scripts/mac.py look '#21'",
+            cmd_event(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
                       "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: motor [Read Only] \u2014 PCB Editor); 1 px = 1.000 points."),
             cmd_event("python3 -c 'import kipy'", "ok"),
             *self.ok_events(),
@@ -178,8 +178,8 @@ class GeminiRoutingTests(unittest.TestCase):
                                 self.log, 60, pid=21, images=[self.img_a])
         self.assertTrue(ok)
         counts = routing.calls(self.log, board_stem="motor")
-        self.assertEqual((counts["route"], counts["route_refused"], counts["lay"], counts["lay_laid"]), (1, 1, 1, 1))
-        self.assertEqual((counts["ipc_copper_calls"], counts["gui_copper_calls"]), (1, 1))
+        self.assertEqual((counts["lay"], counts["lay_laid"], counts["lay_refused"]), (2, 1, 1))
+        self.assertEqual((counts["ipc_copper_calls"], counts["gui_copper_calls"]), (2, 0))
         self.assertEqual(counts["edit_by_verb"], {"list": 1})
         self.assertEqual(counts["look"], 1)
         self.assertTrue(counts["looked_after_edit"])

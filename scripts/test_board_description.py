@@ -36,9 +36,8 @@ import json, sys
 sys.path.insert(0, {scripts!r})
 import board_graph, board_graph_actions as a, board_manual_joints, kicad_package_production, routing_run
 import validate_board, editor_step
-import mac_keep_pace, board_copper_diff, kicad_step_model, board_graph_codex
+import board_copper_diff, kicad_step_model, board_graph_codex
 print(json.dumps({{
-    "keep_pace": [mac_keep_pace.BOARD, mac_keep_pace.SCHEMATIC, mac_keep_pace.PROJECT, mac_keep_pace.SCHEMATIC_TITLE],
     "copper_diff": board_copper_diff.BOARD,
     "step_model": [str(kicad_step_model.OUT), kicad_step_model.Step("M").text().splitlines()[2],
                    sorted(kicad_step_model.parts())],
@@ -239,9 +238,7 @@ class SecondBoardTests(unittest.TestCase):
         self.assertEqual(other["package"], str(ROOT / "boards/x1/checks/drc-accepted.json"))
         self.assertEqual(other["routing"], ["boards/x1/main.kicad_pcb", "boards/x1", ["checks", "fab", "out"]])
         self.assertIn("Read(./boards/x1/**)", other["denied"])
-        # The Mac's keep-pace run, the copper diff, the STEP writer and the Codex launcher: the second board's.
-        self.assertEqual(other["keep_pace"], ["boards/x1/main.kicad_pcb", "boards/x1/main.kicad_sch", "boards/x1",
-                                              "main — Schematic Editor"])
+        # The copper diff, the STEP writer and the Codex launcher follow the second board.
         self.assertEqual(other["copper_diff"], "boards/x1/main.kicad_pcb")
         self.assertEqual(other["step_model"], [str(ROOT / "boards" / "x1" / "3d"),
                                                "FILE_DESCRIPTION(('DemoBoard part model from datasheet dimensions'),'2;1');",

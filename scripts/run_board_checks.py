@@ -47,10 +47,9 @@ if __name__ == "__main__":
 TOOL_ROOT = tool_paths.TOOL_ROOT
 ROOT = tool_paths.project_root()
 import boards  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 EVENT = "local"  # what `where` and the page show beside the run, where a workflow's run says push or pull_request
-IGNORED_UNTRACKED_PREFIXES = ("logs/mac-keep-pace/",)
+IGNORED_UNTRACKED_PREFIXES: tuple[str, ...] = ()
 
 
 def _untracked_path(line: str) -> str | None:
@@ -65,7 +64,7 @@ def _untracked_path(line: str) -> str | None:
 
 def git(root, *args):
     """git's output in `root`, or RuntimeError with what it said."""
-    done = subprocess.run(["git", *args], cwd=str(root), capture_output=True, text=True, check=False, **NO_WINDOW)
+    done = subprocess.run(["git", *args], cwd=str(root), capture_output=True, text=True, check=False)
     if done.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {(done.stderr or done.stdout).strip()}")
     return done.stdout
@@ -92,12 +91,12 @@ def run_id(at=None):
 
 
 def launch(command, cwd):
-    """Run one of the two scripts with no window of its own (no_window.py) and print what it said when it ends."""
+    """Run one of the two scripts and print what it said when it ends."""
     env = None
     if tool_paths.is_external() or pathlib.Path(cwd).resolve() != TOOL_ROOT.resolve():
         env = dict(os.environ)
         env[tool_paths.ENV] = str(pathlib.Path(cwd).resolve())
-    done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False, env=env, **NO_WINDOW)
+    done = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False, env=env)
     sys.stdout.write(done.stdout)
     sys.stderr.write(done.stderr)
     return done
@@ -167,15 +166,7 @@ def run(root=ROOT, base=None, out=None, description=None, state=None, call=launc
 
 
 def maybe_auto_run(root: pathlib.Path = ROOT) -> str | None:
-    """In one_machine mode, run board checks automatically when no DB result exists yet."""
-    import site_settings
-
-    try:
-        settings = site_settings.load(root)
-    except site_settings.SiteError:
-        return None
-    if not settings.one_machine:
-        return None
+    """Run board checks automatically when no DB result exists yet."""
     try:
         chosen = boards.chosen(root)
     except boards.BoardsError:

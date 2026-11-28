@@ -19,8 +19,8 @@ Board track-craft rules:
 Corners covered by a same-net pad or via ring are reported separately. An
 inspection candidate is not a verified defect and prevents an automatic pass.
 
-Runs under KiCad's Python, through the guarded runner (Windows or macOS):
-    ./scripts/kicad_run.ps1 -Mode Offline -Project board -Script tools/kicad/check_track_craft.py -ScriptArgs @('board.kicad_pcb')
+Runs under KiCad's Python on Linux, through the guarded runner:
+    python3 scripts/kicad_runner.py offline --project board --script tools/kicad/check_track_craft.py -- --board board.kicad_pcb
 Exit status 1 when any rule fails.
 """
 

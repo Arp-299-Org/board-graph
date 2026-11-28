@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact edits in the open PCB Editor on the Mac, over KiCad's IPC: the router finds paths, this makes exact changes.
+"""Exact edits in the open Linux PCB Editor, over KiCad's IPC: atomic via/track/text changes.
 
   .venv-kicad-ipc/bin/python scripts/kicad_edit.py list --net /ENC_A [--box X0 Y0 X1 Y1]
   .venv-kicad-ipc/bin/python scripts/kicad_edit.py list --texts [--box X0 Y0 X1 Y1]
@@ -8,7 +8,7 @@
   .venv-kicad-ipc/bin/python scripts/kicad_edit.py move-text ID X Y
   .venv-kicad-ipc/bin/python scripts/kicad_edit.py move-text --ref R44 X Y
 
-Positions are board millimetres. With several PCB Editors open, name one with --pid (from `mac.py windows`).
+Positions are board millimetres. With several PCB Editors open, name one with --pid (from `linux_screen.py windows`).
 
 `list` reads the editor's board as it is, unsaved edits included. `delete` takes tracks, arcs and vias only, and
 does nothing unless every ID is one of them. `move-via` moves the via and every track end stored at exactly its
@@ -31,7 +31,8 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import mac  # noqa: E402
+import kicad_ipc as kr  # noqa: E402
+import linux_screen  # noqa: E402
 
 NM = 1_000_000  # nanometres in a millimetre
 
@@ -257,13 +258,13 @@ class Edit:
         return out
 
 
-# The Mac: the open editor over kicad-python.
+# The Linux KiCad VM: the open editor over kicad-python.
 
 class KipyEditBoard:
-    """The open board, through the route tool's connection: its own socket, and a wait while KiCad is busy."""
+    """The open board, through the IPC connection: its own socket, and a wait while KiCad is busy."""
 
     def __init__(self, pid: str):
-        import kicad_route as kr  # mac.py, kicad_route_quality and, inside, kipy: none needed by the tests
+        import kicad_ipc as kr
         from kipy.geometry import Vector2
         from kipy.util.board_layer import canonical_name, is_copper_layer
         self.Vector2, self.name_of, self.is_copper = Vector2, canonical_name, is_copper_layer
@@ -364,13 +365,13 @@ class KipyEditBoard:
 
 def connect(pid: str | None):
     """The board of exactly one PCB Editor, refusing when which one is unclear."""
-    import kicad_route as kr
+    import kicad_ipc as kr
     try:
         window = kr.pick_editor(pid)
     except kr.RouteFailure as failure:
         raise EditFailure("which_editor", failure.reason) from failure
     own = pathlib.Path(f"/tmp/kicad/api-{window['pid']}.sock")
-    editors = [w for w in mac.windows(every=True) if w["app"] == "PCB Editor"]
+    editors = [w for w in linux_screen.windows(every=True) if w["app"] == "PCB Editor"]
     if not own.exists() and len({w["pid"] for w in editors}) > 1:
         raise EditFailure("which_editor", f"pid {window['pid']} has no socket of its own and several PCB Editors are running: "
                           "the shared socket could be another's")
@@ -386,7 +387,7 @@ def connect(pid: str | None):
 
 
 def parse_args(argv: list) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Exact edits in the open PCB Editor on the Mac, over IPC.")
+    parser = argparse.ArgumentParser(description="Exact edits in the open PCB Editor on the Linux VM, over IPC.")
     parser.add_argument("--pid", help="the PCB Editor to use, when several are open")
     verbs = parser.add_subparsers(dest="verb", required=True)
     p = verbs.add_parser("list", help="a net's tracks, arcs and vias, or the board's texts and reference fields")
@@ -432,14 +433,14 @@ def main(argv: list | None = None, board=None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     try:
-        if board is None and not mac.LOCAL:
-            raise EditFailure("bad_request", "run this on the Mac, with .venv-kicad-ipc/bin/python, where the editor is")
+        if board is None and not sys.platform.startswith("linux"):
+            raise EditFailure("bad_request", "run this on the Linux KiCad VM, with .venv-kicad-ipc/bin/python, where the editor is")
         board = board or connect(args.pid)
         result = run(args, board)
     except EditFailure as failure:
         result = {"ok": False, "verb": args.verb, "status": failure.status, "reason": failure.reason}
-    except mac.MacError as error:
-        result = {"ok": False, "verb": args.verb, "status": "mac_failed", "reason": str(error)}
+    except linux_screen.ScreenError as error:
+        result = {"ok": False, "verb": args.verb, "status": "screen_failed", "reason": str(error)}
     except Exception as error:  # kipy's ApiError and the like: an edit that did not go through as asked
         result = {"ok": False, "verb": args.verb, "status": "operation_failed", "reason": f"{type(error).__name__}: {error}"}
     if board is not None and "board" not in result:
@@ -455,4 +456,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     finally:
-        mac.report_routing_handoff()
+        linux_screen.report_routing_handoff()

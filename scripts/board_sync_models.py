@@ -16,7 +16,6 @@ if str(HERE) not in sys.path:
 import board_description  # noqa: E402
 import kicad_sexp  # noqa: E402
 import tool_paths  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 if __name__ == "__main__":
     tool_paths.take_argument()
@@ -99,7 +98,7 @@ def _apply_models_in_kicad_python(kicad_py: pathlib.Path, board_path: pathlib.Pa
         "pcbnew.SaveBoard(board_file, board)\n"
         "print(f'synced {len(raw)} footprint(s), updated={changed}')\n"
     )
-    done = subprocess.run([str(kicad_py), "-B", "-c", code, str(board_path), payload], capture_output=True, text=True, **NO_WINDOW)
+    done = subprocess.run([str(kicad_py), "-B", "-c", code, str(board_path), payload], capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(done.stderr.strip() or done.stdout.strip() or f"exit {done.returncode}")
     if done.stdout.strip():
@@ -130,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     _apply_models_in_kicad_python(kicad_py, board_path, bindings)
     if not args.no_lib_sync:
         sync_script = TOOL_ROOT / "scripts" / "kicad_footprints_to_library.py"
-        done = subprocess.run([str(kicad_py), "-B", str(sync_script), "--board", str(board_path), "--apply"], **NO_WINDOW)
+        done = subprocess.run([str(kicad_py), "-B", str(sync_script), "--board", str(board_path), "--apply"])
         return done.returncode
     return 0
 

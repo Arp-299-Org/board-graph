@@ -32,7 +32,7 @@ SUBCOMMANDS = {
     "view": "scripts/board_graph_view.py",
     "serve": "scripts/board_graph_serve.py",
     "hub": "scripts/board_graph_hub.py",
-    "mac": "scripts/mac.py",
+    "screen": "scripts/linux_screen.py",
     "tidy": "scripts/tidy.py",
     "boards": "scripts/boards.py",
     "tool": "scripts/board_graph_tool.py",
@@ -66,7 +66,7 @@ VALUE_FLAGS = frozenset({
     "--board-name", "--project-title", "--source", "--config", "--bind", "--port", "--started-at",
     "--lcsc", "--planning-qty", "--render-dir", "--quality", "--listings", "--parts", "--datasheets-dir", "--dpi",
     "--query", "--limit", "--min-stock", "--models-dir", "--min-silk-height", "--min-silk-thickness",
-    "--mac-tool-checkout", "--mac-tree", "--mac-steps", "--ref", "--version", "--root", "--skip",
+    "--ref", "--version", "--root", "--skip",
     "--track", "--node", "--output", "--json", "--timeout", "--exclusions", "--production", "--base-name", "--name",
     "--fab", "--spec", "--size", "--offset", "--color", "--sch", "--board",
     "--from-card", "--mode", "--tool-dev", "--pid", "--exit-code", "--notify-url",
@@ -88,19 +88,19 @@ def usage(out=None) -> None:
         "  route ...              scripts/routing_run.py\n"
         "  validate ...           scripts/validate_board.py\n"
         "  run-checks ...         scripts/run_board_checks.py\n"
-        "  track-craft ...        scripts/board_track_craft.py (uses configured KiCad machine)\n"
+        "  track-craft ...        scripts/board_track_craft.py\n"
         "  view ...               scripts/board_graph_view.py\n"
         "  serve ...              scripts/board_graph_serve.py\n"
         "  hub ...                scripts/board_graph_hub.py (multi-run flat 2D dashboard)\n"
-        "  mac ...                scripts/mac.py\n"
+        "  screen ...             scripts/linux_screen.py (X11/Xvfb windows and screenshots)\n"
         "  tidy ...               scripts/tidy.py\n"
         "  boards ...             scripts/boards.py\n"
         "  tool ...               scripts/board_graph_tool.py (auto-adds --root DIR)\n"
         "  render ...             tools/kicad/render_board_views.py\n"
         "  render-schematic ...   tools/kicad/render_schematic_pages.py\n"
         "  kicad-cli ...          tools/kicad/invoke_kicad_cli.py\n"
-        "  kicad-run ...          scripts/kicad_run.ps1 (via pwsh)\n"
-        "  kicad-preflight ...    scripts/kicad_preflight.ps1 (via pwsh)\n"
+        "  kicad-run ...          scripts/kicad_runner.py run\n"
+        "  kicad-preflight ...    scripts/kicad_runner.py preflight\n"
         "  site-settings ...      scripts/site_settings.py\n"
         "  board-description ...  scripts/board_description.py\n"
         "  part-search ...        scripts/board_part_search.py (search in-stock JLCPCB SMT parts)\n"
@@ -181,31 +181,10 @@ def _extract_leading_board(argv: list[str]) -> tuple[str | None, list[str]]:
     return selected, argv[i:]
 
 
-def _find_pwsh() -> str | None:
-    pwsh = shutil.which("pwsh")
-    if pwsh:
-        return pwsh
-    fallback = pathlib.Path.home() / ".local" / "bin" / "pwsh"
-    if fallback.is_file():
-        return str(fallback)
-    return None
-
-
-def _ps_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _kicad_ps_cmd(pwsh: str, ps_path: pathlib.Path, command: str, tail: list[str]) -> list[str]:
-    """Build pwsh invocation, converting '-- <args...>' into a native PowerShell -ScriptArgs array."""
-    if command != "kicad-run" or "--" not in tail:
-        return [pwsh, "-NoProfile", "-File", str(ps_path), *tail]
-    split_at = tail.index("--")
-    head, post = tail[:split_at], tail[split_at + 1:]
-    head_parts = [tok if (tok.startswith("-") and tok[1:2].isalpha()) else _ps_quote(tok) for tok in head]
-    post_parts = ", ".join(_ps_quote(tok) for tok in post)
-    joined_head = " ".join(head_parts)
-    stmt = f"& {_ps_quote(str(ps_path))} {joined_head} -ScriptArgs @({post_parts}); exit $LASTEXITCODE"
-    return [pwsh, "-NoProfile", "-NonInteractive", "-Command", stmt]
+def _kicad_runner_cmd(runner_path: pathlib.Path, command: str, tail: list[str]) -> list[str]:
+    """Build kicad_runner.py invocation for `kicad-run` or `kicad-preflight`."""
+    sub = "run" if command == "kicad-run" else "preflight"
+    return [sys.executable, "-B", str(runner_path), sub, *tail]
 
 
 def _has_root_arg(args: list[str]) -> bool:
@@ -453,8 +432,7 @@ def _run_init(explicit_project: pathlib.Path | None, tail: list[str]) -> int:
         f"\nInitialized board-graph project in {target}.\n"
         "Next steps:\n"
         "  1. Put your KiCad files in board/ and edit board/board.json\n"
-        "  2. Edit tools/board_graph_site.json (set one_machine: true or kicad_machine settings)\n"
-        "  3. Run board-graph check and board-graph where"
+        "  2. Run board-graph check and board-graph where"
     )
     return 0
 
@@ -514,12 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, boards.BoardsError) as error:
             print(f"board-graph: {error}", file=sys.stderr)
             return 2
-        pwsh = _find_pwsh()
-        if not pwsh:
-            print("board-graph: pwsh was not found on PATH", file=sys.stderr)
-            return 1
-        ps_script = "kicad_run.ps1" if command == "kicad-run" else "kicad_preflight.ps1"
-        cmd = _kicad_ps_cmd(pwsh, TOOL_ROOT / "scripts" / ps_script, command, tail)
+        cmd = _kicad_runner_cmd(TOOL_ROOT / "scripts" / "kicad_runner.py", command, tail)
     elif command in SUBCOMMANDS:
         try:
             project = explicit_project or tool_paths.find_project_root()

@@ -18,7 +18,7 @@ downstream PCB repositories never receive it.
    toy-only fixtures, and documentation drift in `README.md`, `AGENTS.md`, `docs/ROUTING_NOTES.md`, or `UPGRADING.md`.
 5. **`live_smoke`** (`agent` with connected script `live_smoke`, `approval_source: "tool_code"`,
    requires `tool_checks` current): First checks `pgrep -fl 'pcbnew|editor_step|routing_run'`
-   on `BOARD_GRAPH_DEV_MAC_HOST` (or `BOARD_GRAPH_DEV_LINUX_HOST` / local Linux Xvfb) and
+   on `BOARD_GRAPH_DEV_LINUX_HOST` (or local Linux Xvfb) and
    refuses immediately if active work is running. When idle and IPC or routing files changed,
    runs a disposable KiCad 10 CLI + live IPC smoke in `/tmp`.
 6. **`release`** (`agent`, `pass_check: "release_gate"`, requires current `tool_checks`,

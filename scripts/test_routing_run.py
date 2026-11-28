@@ -219,13 +219,12 @@ class ResumedAdoption(unittest.TestCase):
                                 status={"state": "finished"}, wait={"state": "finished"}).items():
             self.resources.enter_context(mock.patch.object(routing_run, name, return_value=value))
         self.resources.enter_context(mock.patch.object(routing_run, "fetch", side_effect=fetch))
-        self.resources.enter_context(mock.patch.object(routing_run.mac, "ssh", return_value=mock.Mock(returncode=0, stdout=b"abc")))
         self.record = mock.Mock()
         self.resources.enter_context(mock.patch.multiple(routing_run.board_graph, Graph=mock.Mock(),
                                     check_routing_terms=mock.Mock(), record=self.record,
                                     carry=mock.Mock(return_value=""), recorded=mock.Mock(return_value="")))
         self.args = argparse.Namespace(tasks=self.tasks, attempt=self.attempt, provider="codex", by="agent:test",
-                                       note="", agent=None, graph=root / "graph.json", mac_tree="~/tree", mac_steps="~/steps")
+                                       note="", agent=None, graph=root / "graph.json", steps="~/steps")
 
     def resume(self, status):
         with redirect_stdout(StringIO()):
@@ -283,7 +282,7 @@ class ResumedAdoption(unittest.TestCase):
         state = bg.State(outside / "db", self.root / "records")
         terms = bg.approval_inputs(graph, state, routing_run.NODE, self.root)
         state.open_work(graph, routing_run.NODE, self.args.by, "test", terms, str(self.root), run_id=self.attempt)
-        with mock.patch.object(routing_run, "engine", return_value=(graph,state,dict(how="ssh",path="fixture"))), \
+        with mock.patch.object(routing_run, "engine", return_value=(graph,state,dict(how="local",path="fixture"))), \
              mock.patch.multiple(bg, Graph=REAL_GRAPH, record=REAL_RECORD, check_routing_terms=REAL_TERMS), \
              mock.patch.object(bg, "keep_pull_request", return_value=""):
             self.resume(0)
@@ -409,7 +408,7 @@ class Note(unittest.TestCase):
     def test_a_stand_in_run(self):
         steps = [step("1-route", True), step("2-undo", False, why="check_failed", after=(19, 19, 46))]
         text = routing_run.note(steps, SUMMARY, [], "0123456789abcdef")
-        self.assertEqual(text, "Routing run 01234567 in the Mac's PCB Editor: 1 of 2 steps kept. Open connections 19 "
+        self.assertEqual(text, "Routing run 01234567 in the PCB Editor: 1 of 2 steps kept. Open connections 19 "
                                "to 18, errors 19 to 19, findings 46 to 45. Route calls: not counted (a stand-in agent). "
                                "Tokens: none counted (a stand-in agent). Not kept: 2-undo (check_failed). Stopped: not "
                                "kept: 2-undo, check_failed. Adopted: the board after the last kept step, tracks, arcs "
@@ -507,20 +506,16 @@ class RunState(unittest.TestCase):
 
     def test_one_machine_routes_from_the_existing_checkout(self):
         branch = "build/route"
-        with mock.patch.object(routing_run.mac, "ONE_MACHINE", True):
-            self.assertEqual(routing_run.routing_tree(None, branch), str(routing_run.ROOT.resolve()))
-            self.assertEqual(routing_run.routing_tree("/explicit", branch), "/explicit")
-        with mock.patch.object(routing_run.mac, "ONE_MACHINE", False):
-            self.assertEqual(routing_run.routing_tree(None, branch), routing_run.mac.SITE.worktree(branch))
+        self.assertEqual(routing_run.routing_tree(branch), str(routing_run.ROOT.resolve()))
 
     def test_the_wrapper_takes_and_gives_back_the_editor(self):
-        args = argparse.Namespace(mac_steps="~/demo-steps/routing-run", minutes=3, model=None, effort="low", provider=None,
+        args = argparse.Namespace(steps="~/demo-steps/routing-run", minutes=3, model=None, effort="low", provider=None,
                                   review_model=None, agent='eval "$TASK"')
         text = routing_run.wrapper(args, "abc", "~/demo-x", "board/reports/r/tasks", "c0ffee")
         self.assertIn('run="$HOME/demo-steps/routing-run/run-abc"', text)
-        self.assertIn('until mkdir "$lock" 2>/dev/null; do', text)
+        self.assertIn('until mkdir -p "$(dirname "$lock")" && mkdir "$lock" 2>/dev/null; do', text)
         self.assertIn("trap 'rm -f \"$holder\"; rmdir \"$lock\" 2>/dev/null' EXIT", text)
-        self.assertLess(text.index("mkdir \"$lock\""), text.index("trap 'rm"))  # never removes a lock it did not make
+        self.assertLess(text.index('mkdir "$lock"'), text.index("trap 'rm"))  # never removes a lock it did not make
         self.assertIn('"$HOME/demo-steps/routing-run/run-abc/board/demo.kicad_pcb" --tasks '
                       '"$HOME/demo-x/board/reports/r/tasks" --minutes 3 --effort low --agent \'eval "$TASK"\'', text)
         self.assertIn('reclaimed stale lock', text)
@@ -545,7 +540,7 @@ class RunState(unittest.TestCase):
 
     def test_card_budget_caps_model_calls_and_time_waiting_for_the_lock(self):
         import editor_step
-        args = argparse.Namespace(mac_steps="~/steps", minutes=3, batch_minutes=5, model=None, effort=None,
+        args = argparse.Namespace(steps="~/steps", minutes=3, batch_minutes=5, model=None, effort=None,
                                   provider=None, review_model=None, agent=None)
         wrapper = routing_run.wrapper(args, "abc", "~/tree", "tasks", "abc123")
         self.assertIn("BOARD_GRAPH_ROUTE_DEADLINE=$(( $(date +%s) + 300 ))", wrapper)
@@ -555,17 +550,22 @@ class RunState(unittest.TestCase):
             self.assertEqual(editor_step.batch_seconds(180, now=610), 0)
 
     def test_the_launch_makes_the_kicad_python_environment_before_anything_runs_and_refuses_when_it_cannot(self):
-        import argparse
-        args = argparse.Namespace(mac_steps="~/steps", minutes=3, model=None, effort=None, review_model=None, agent=None, provider=None)
-        with mock.patch.object(routing_run, "mac_bash") as sent, mock.patch.object(routing_run, "git", return_value="cafe"), mock.patch.object(routing_run.board_graph_tool, "differences", return_value=[]):
-            receipt = routing_run.prepare_mac("claude/x", "c0ffee", "~/tree")
-        self.assertEqual(receipt["manifest_blob"], "cafe")
-        text = sent.call_args.args[0]
-        self.assertIn('ipc_py="${KICAD_IPC_PYTHON:-$main/.venv-kicad-ipc/bin/python}"', text)
-        self.assertIn('if [ ! -x "$ipc_py" ]; then', text)
-        self.assertIn("pwsh -NoProfile -File scripts/setup_kicad_ipc.ps1", text)
-        self.assertIn("so the step runner cannot start: nothing was run", text)
-        self.assertLess(text.index("scripts/board_graph_tool.py check"), text.index("setup_kicad_ipc.ps1"))
+        with (mock.patch.object(routing_run, "_external_tool_mode", return_value=False),
+              mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.43.0"}),
+              mock.patch.object(routing_run.board_graph_tool, "differences", return_value=[]),
+              mock.patch.object(routing_run, "git_in", side_effect=["c0ffee\n", ""]),
+              mock.patch.object(routing_run.kicad_runner, "ensure_ipc_venv", return_value="/tmp/py") as ensure_mock):
+            receipt = routing_run.prepare_host("c0ffee", "~/tree")
+        ensure_mock.assert_called_once()
+        self.assertEqual((receipt["version"], receipt["runner_commit"]), ("0.43.0", "c0ffee"))
+        with (mock.patch.object(routing_run, "_external_tool_mode", return_value=False),
+              mock.patch.object(routing_run.board_graph_tool, "load", return_value={"version": "0.43.0"}),
+              mock.patch.object(routing_run.board_graph_tool, "differences", return_value=[]),
+              mock.patch.object(routing_run, "git_in", side_effect=["c0ffee\n", ""]),
+              mock.patch.object(routing_run.kicad_runner, "ensure_ipc_venv",
+                                side_effect=routing_run.kicad_runner.PreflightError("ipc_venv", "broken venv"))):
+            with self.assertRaisesRegex(routing_run.Refused, "broken venv"):
+                routing_run.prepare_host("c0ffee", "~/tree")
 
     def test_any_valid_model_name_passes_run_args_and_adoption(self):
         import editor_step
@@ -583,9 +583,9 @@ class RunState(unittest.TestCase):
         self.assertEqual(routing_run.sh("~/$x"), "'~/$x'")
 
     def test_codex_selection_reaches_the_locked_editor_and_is_saved_at_launch(self):
-        args = argparse.Namespace(mac_steps="~/steps", minutes=2, provider="codex", model="gpt-6.1-terra",
+        args = argparse.Namespace(steps="~/steps", minutes=2, provider="codex", model="gpt-6.1-terra",
                                   effort="low", review_model="gpt-6.1-terra", agent=None)
-        with mock.patch.object(routing_run, "mac_bash") as sent:
+        with mock.patch.object(routing_run, "local_bash") as sent:
             routing_run.launch(args, "abc", "codex/routing", "abc123", "~/tree", "board/routing/tasks", {"runner_commit": "abc123"})
         script = sent.call_args.args[0]
         self.assertIn('"provider": "codex"', script)
@@ -654,19 +654,19 @@ class RunState(unittest.TestCase):
                 args = argparse.Namespace(
                     tasks=tasks, by="agent:codex", preflight=False, attempt=None, retain_only=False,
                     note="", minutes=6, model="gpt-6.1-terra", provider="codex", effort="low",
-                    review_model="gpt-6.1-terra", agent=None, mac_tree=None, mac_steps="~/steps",
+                    review_model="gpt-6.1-terra", agent=None, steps="~/steps",
                     state=None, graph=root / "graph.json", records=None,
                 )
                 with (mock.patch.object(routing_run, "engine", return_value=(None, fake_state, {"path": "db"})),
                       mock.patch.object(routing_run.routing_delivery, "journal", return_value=root / "no-journal.json"),
                       mock.patch.object(routing_run, "preflight", return_value=("codex/joiner", "tasks")),
                       mock.patch.object(routing_run, "level_with_main") as merged,
-                      mock.patch.object(routing_run, "prepare_mac") as mac_prep,
+                      mock.patch.object(routing_run, "prepare_host") as host_prep,
                       mock.patch.object(routing_run, "start") as started):
                     with self.assertRaisesRegex(routing_run.Refused, "task preflight failed"):
                         routing_run.run(args)
                 merged.assert_not_called()
-                mac_prep.assert_not_called()
+                host_prep.assert_not_called()
                 started.assert_not_called()
 
     def test_cross_provider_adoption_launch_and_resume_guard(self):
@@ -686,9 +686,9 @@ class RunState(unittest.TestCase):
         self.assertEqual(routing_evidence.adoption_problem([legacy_step], legacy_summary, "a" * 64, "codex"), "")
         self.assertNotEqual(routing_evidence.adoption_problem([legacy_step], summary, "a" * 64, "codex"), "")
 
-        args = argparse.Namespace(mac_steps="~/steps", minutes=2, provider="codex", review_provider="gemini",
+        args = argparse.Namespace(steps="~/steps", minutes=2, provider="codex", review_provider="gemini",
                                   model="gpt-6.1-terra", effort="low", review_model="gemini-4-neon-high", agent=None)
-        with mock.patch.object(routing_run, "mac_bash") as sent:
+        with mock.patch.object(routing_run, "local_bash") as sent:
             routing_run.launch(args, "abc", "codex/routing", "abc123", "~/tree", "board/routing/tasks", {"runner_commit": "abc123"})
         script = sent.call_args.args[0]
         self.assertIn('"review_provider": "gemini"', script)
@@ -757,10 +757,10 @@ class RunState(unittest.TestCase):
             ipc_tasks = {"01-chunk.txt": "Mode: ipc\n" + expected_tasks["01-chunk.txt"],
                          "02-last.txt": expected_tasks["02-last.txt"]}
             self.assertEqual(routing_evidence.adoption_problem(
-                [dict(step1, routing_mode="ipc"), dict(step2, routing_mode="hybrid")],
+                [dict(step1, routing_mode="ipc"), dict(step2, routing_mode="ipc")],
                 summary, board_sha, "codex", ipc_tasks, review_provider="gemini"), "")
             self.assertNotEqual(routing_evidence.adoption_problem(
-                [dict(step1, routing_mode="hybrid"), dict(step2, routing_mode="hybrid")],
+                [dict(step1, routing_mode="hybrid"), dict(step2, routing_mode="ipc")],
                 summary, board_sha, "codex", ipc_tasks, review_provider="gemini"), "")
             self.assertNotEqual(routing_evidence.adoption_problem(
                 [dict(step1, routing_mode="magic"), step2],
@@ -902,18 +902,17 @@ class AdoptFromTests(unittest.TestCase):
         args = argparse.Namespace(
             tasks=tasks, attempt=None, adopt_from=prior_id, provider="gemini", review_provider=None,
             model=None, review_model=None, effort=None, agent=None, by="agent:gemini", note="",
-            graph=graph_file, mac_tree="~/tree", mac_steps="~/steps",
+            graph=graph_file, steps="~/steps",
         )
         bg = routing_run.board_graph
         with (mock.patch.object(routing_run, "ROOT", root),
-              mock.patch.object(routing_run, "engine", return_value=(graph, state, dict(how="ssh", path="fixture"))),
+              mock.patch.object(routing_run, "engine", return_value=(graph, state, dict(how="local", path="fixture"))),
               mock.patch.object(bg, "run_tidy", return_value={"code": 0, "said": "ok\n", "mac": None}),
               mock.patch.object(routing_run, "status", return_value=prior_state),
               mock.patch.object(routing_run, "fetch", side_effect=fetch),
-              mock.patch.object(routing_run, "prepare_mac", side_effect=AssertionError("prepare_mac ran")),
+              mock.patch.object(routing_run, "prepare_host", side_effect=AssertionError("prepare_host ran")),
               mock.patch.object(routing_run, "launch", side_effect=AssertionError("launch ran")),
               mock.patch.object(routing_run, "wait", side_effect=AssertionError("wait ran")),
-              mock.patch.object(routing_run.mac, "ssh", return_value=mock.Mock(returncode=0, stdout=b"abc")),
               mock.patch.multiple(bg, Graph=REAL_GRAPH, record=REAL_RECORD, check_routing_terms=REAL_TERMS),
               mock.patch.object(bg, "keep_pull_request", return_value=""),
               redirect_stdout(StringIO())):
@@ -951,7 +950,7 @@ class AdoptFromTests(unittest.TestCase):
         args = argparse.Namespace(
             tasks=tasks, attempt=None, adopt_from=prior_id, provider="gemini", review_provider=None,
             model=None, review_model=None, effort=None, agent=None, by="agent:gemini", note="",
-            graph=graph_file, mac_tree="~/tree", mac_steps="~/steps",
+            graph=graph_file, steps="~/steps",
         )
         for label, prior_state, meta, out_text, download, expected_err in cases:
             with self.subTest(case=label):

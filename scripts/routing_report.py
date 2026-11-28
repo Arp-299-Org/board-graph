@@ -261,7 +261,7 @@ def note(steps: list, summary, changed: list, attempt: str, problem: str = "", p
     kept = sum(1 for step in steps if step.get("kept"))
     total = summary["tasks"] if summary else len(steps)
     before, after = checks_span(steps)
-    words = [f"Routing run {attempt[:8]} in the Mac's PCB Editor: {kept} of {total} steps kept."]
+    words = [f"Routing run {attempt[:8]} in the PCB Editor: {kept} of {total} steps kept."]
     if problem:
         words.append(problem)
     words.append(

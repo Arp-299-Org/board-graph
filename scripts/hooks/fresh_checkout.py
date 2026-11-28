@@ -22,7 +22,6 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-import no_window  # noqa: E402
 
 FETCH_EVERY_SECONDS = 120
 
@@ -30,7 +29,7 @@ FETCH_EVERY_SECONDS = 120
 def git(cwd: pathlib.Path, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-        check=False, timeout=timeout, **no_window.KWARGS,
+        check=False, timeout=timeout,
     )
 
 

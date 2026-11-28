@@ -18,7 +18,6 @@ import board_context  # noqa: E402
 import editor_step_audit  # noqa: E402
 import kicad_ipc  # noqa: E402
 import kicad_lay  # noqa: E402
-import kicad_route  # noqa: E402
 import kicad_rules_geom as rg  # noqa: E402
 import kicad_sexp  # noqa: E402
 import pad_exits  # noqa: E402
@@ -535,7 +534,7 @@ def _make_real_lay_harness(raw_board, bundle: dict[str, object]) -> kicad_lay.Ki
     layer_id_to_name = {0: "F.Cu", 1: "In1.Cu", 2: "In2.Cu", 31: "B.Cu"}
     layer_name_to_id = {v: k for k, v in layer_id_to_name.items()}
 
-    route = kicad_route.KipyBoard.__new__(kicad_route.KipyBoard)
+    route = kicad_ipc.KipyBoard.__new__(kicad_ipc.KipyBoard)
     route.board = raw_board
     route.canonical_name = lambda lid: layer_id_to_name[lid]
     route.layer_id = lambda name: layer_name_to_id[name]
@@ -730,7 +729,7 @@ class DenseBoardIntegrationTests(unittest.TestCase):
         entries = [
             ("py -3 scripts/kicad_lay.py batch --board board/dense-demo.kicad_pcb...", '{"ok": true, "status": "laid"}', 0, "completed"),
             (
-                "py -3 scripts/mac.py look #123 --out /tmp/look.png",
+                "py -3 scripts/linux_screen.py look #123 --out /tmp/look.png",
                 "800x600 px of window #123 (PCB Editor: dense-demo \u2014 PCB Editor); 1 px = 0.05 mm\n/tmp/look.png",
                 0,
                 "completed",

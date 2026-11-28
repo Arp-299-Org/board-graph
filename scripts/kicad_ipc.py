@@ -6,14 +6,18 @@ can import cleanly under Python 3.9+.
 """
 from __future__ import annotations
 
+import argparse
+import dataclasses
 import hashlib
 import json
+import math
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -21,10 +25,49 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import kicad_rules_geom as rg  # noqa: E402
+import linux_screen  # noqa: E402
 import tool_paths  # noqa: E402
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
 INVOKE_KICAD_CLI = TOOL_ROOT / "tools" / "kicad" / "invoke_kicad_cli.py"
+OTHER_SIDE = {"F.Cu": "B.Cu", "B.Cu": "F.Cu"}
+PAD_REACH = 0.05
+
+
+class RouteFailure(Exception):
+    """Structured failure raised by IPC routing/editing adapters."""
+
+    def __init__(self, status: str, reason: str, **extra):
+        super().__init__(reason)
+        self.status, self.reason, self.extra = status, reason, extra
+
+
+@dataclasses.dataclass
+class PadInfo:
+    name: str
+    net: str
+    x: float
+    y: float
+    layers: tuple[str, ...]
+    half: float
+    through: bool
+    size: tuple[float, float] | None = None
+    angle: float = 0.0
+    round: bool = False
+    copper: object | None = None
+    others: tuple = ()
+    track_end: bool = False
+
+
+@dataclasses.dataclass
+class Item:
+    id: str
+    kind: str
+    net: str
+    layer: str | None
+    start: tuple[float, float]
+    end: tuple[float, float]
+    width: float
 
 
 def invoke_kicad_cli_path() -> pathlib.Path:
@@ -378,3 +421,236 @@ class KipyBoardCacheMixin:
             self._wait_ready_if_present()
             self._cached_zones = list(self.board.get_zones())
         return self._cached_zones
+
+
+def point_arg(text: str) -> tuple[float, float]:
+    try:
+        x, y = (float(part) for part in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text}: a board position is x,y in mm") from None
+    return x, y
+
+
+def width_arg(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text}: track width must be a number in mm") from None
+    if not math.isfinite(value) or not (0.0 < value <= 100.0):
+        raise argparse.ArgumentTypeError(f"{text}: track width must be > 0 and <= 100 mm")
+    return value
+
+
+def split_pad_spec(spec: str) -> tuple[str, tuple[float, float] | None]:
+    """Parse `R15.1` or `SW1.1@117.365,101.11` into `(pad_name, optional_xy)`."""
+    name, at, point = spec.partition("@")
+    if "." not in name.strip(".") or not name.rpartition(".")[2]:
+        raise RouteFailure("bad_request", f"{spec}: a pad is written like R15.1, or SW1.1@X,Y for one of several pads numbered 1")
+    if not at:
+        return name, None
+    try:
+        return name, point_arg(point)
+    except argparse.ArgumentTypeError as exc:
+        raise RouteFailure("bad_request", str(exc)) from None
+
+
+def choose_pad(name: str, near: tuple[float, float] | None, found: list[PadInfo]) -> PadInfo:
+    """Select the unique matching pad, or the closest one to `near` within PAD_REACH."""
+    where = ", ".join(f"({pad.x}, {pad.y})" for pad in found)
+    if near is None:
+        if len(found) > 1:
+            raise RouteFailure("bad_request", f"{name} names {len(found)} pads, at {where}: say which, like {name}@{found[0].x},{found[0].y}")
+        return found[0]
+    best = min(found, key=lambda pad: math.dist((pad.x, pad.y), near))
+    if math.dist((best.x, best.y), near) > PAD_REACH:
+        raise RouteFailure("bad_request", f"no pad {name} within {PAD_REACH} mm of ({near[0]}, {near[1]}): it is at {where}")
+    return best
+
+
+def _near_segment(p: tuple[float, float], a: tuple[float, float], b: tuple[float, float], reach: float) -> bool:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = dx * dx + dy * dy
+    t = 0.0 if length == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy) <= reach
+
+
+def connected(start: PadInfo, target: PadInfo, items: list[Item]) -> bool:
+    """Whether copper tracks and vias of `start.net` connect `start` to `target`."""
+    def on_pad(item: Item, pad: PadInfo) -> bool:
+        if item.kind == "via":
+            return math.hypot(item.start[0] - pad.x, item.start[1] - pad.y) <= pad.half
+        return item.layer in pad.layers and any(
+            math.hypot(end[0] - pad.x, end[1] - pad.y) <= pad.half for end in (item.start, item.end))
+
+    def touch(a: Item, b: Item) -> bool:
+        if a.kind == "track" and b.kind == "track" and a.layer != b.layer:
+            return False
+        reach = max(a.width, b.width) / 2
+        return (any(_near_segment(end, b.start, b.end, reach) for end in (a.start, a.end))
+                or any(_near_segment(end, a.start, a.end, reach) for end in (b.start, b.end)))
+
+    net = [item for item in items if item.net == start.net]
+    frontier = [item for item in net if on_pad(item, start)]
+    seen = {item.id for item in frontier}
+    while frontier:
+        item = frontier.pop()
+        if on_pad(item, target):
+            return True
+        for other in net:
+            if other.id not in seen and touch(item, other):
+                seen.add(other.id)
+                frontier.append(other)
+    return False
+
+
+def pick_editor(pid: str | None) -> dict:
+    """Return the single matching PCB Editor X11 window dict."""
+    editors = [w for w in linux_screen.windows() if w["app"] == "PCB Editor"]
+    if pid:
+        editors = [w for w in editors if str(w["pid"]) == pid]
+    if len(editors) != 1:
+        listing = "; ".join(f'pid {w["pid"]}: {w["title"]}' for w in editors) or "none"
+        raise RouteFailure("bad_request", f"{len(editors)} PCB Editor windows to choose from ({listing}): name one with --pid")
+    return editors[0]
+
+
+class KipyBoard(KipyBoardCacheMixin):
+    """Live open KiCad board over IPC, bound to `pid`'s socket when present."""
+
+    def __init__(self, pid: str):
+        from kipy import KiCad
+        from kipy.util.board_layer import canonical_name, is_copper_layer, layer_from_canonical_name
+
+        self.canonical_name, self.layer_id, self.is_copper = canonical_name, layer_from_canonical_name, is_copper_layer
+        own = f"/tmp/kicad/api-{pid}.sock"
+        self.kicad = KiCad(socket_path=f"ipc://{own}" if os.path.exists(own) else None, timeout_ms=60000)
+        self.board = self.kicad.get_board()
+        self.name = pathlib.PurePosixPath(self.board.document.board_filename).stem
+        self.project = self.board.document.project.path
+        self.init_ipc_caches()
+
+    def pad(self, spec: str) -> PadInfo:
+        name, near = split_pad_spec(spec)
+        reference, _, number = name.rpartition(".")
+        fps = self.footprints_for_ref(reference)
+        if not fps:
+            raise RouteFailure("bad_request", f"no footprint {reference} on {self.name}")
+        found = [
+            self._pad_info(spec, fp, pad)
+            for fp in fps
+            for pad in fp.definition.pads
+            if pad.number == number
+        ]
+        if not found:
+            raise RouteFailure("bad_request", f"{reference} has no pad {number}")
+        return choose_pad(name, near, found)
+
+    def _pad_info(self, spec: str, footprint, pad) -> PadInfo:
+        from kicad_route_quality import PadCopper
+
+        info = extract_pad_geometry(pad, self.canonical_name, self.copper_here)
+        layers = info["layers"] if info else ()
+        center = info["center"] if info else (pad.position.x / 1e6, pad.position.y / 1e6)
+        px, py = info["position"] if info else (pad.position.x / 1e6, pad.position.y / 1e6)
+        size_mm = info["size"] if info else (0.0, 0.0)
+        angle_deg = info["angle_deg"] if info else float(pad.padstack.angle.degrees)
+        shape_name = info["shape"] if info else "unknown"
+        round_ratio = info["round_ratio"] if info else 0.0
+        net_name = info["net"] if info else pad.net.name
+        others = tuple(
+            pad_copper_box(other)
+            for other in footprint.definition.pads
+            if other.net.name != pad.net.name
+            and any(self.is_copper(layer) and self.canonical_name(layer) in layers for layer in other.padstack.layers)
+        )
+        return PadInfo(
+            spec,
+            net_name,
+            px,
+            py,
+            layers,
+            min(size_mm) / 2.0,
+            len(layers) > 1,
+            size_mm,
+            angle_deg,
+            shape_name == "circle",
+            PadCopper(center, size_mm, angle_deg, shape_name, round_ratio),
+            others,
+        )
+
+    def pad_boxes(self) -> list:
+        """Return `(name, net, box)` for every copper pad on the board."""
+        out = []
+        for footprint in self.all_footprints():
+            reference = footprint.reference_field.text.value
+            for pad in footprint.definition.pads:
+                if any(self.copper_here(layer) for layer in pad.padstack.layers):
+                    out.append((f"{reference}.{pad.number}", pad.net.name, pad_copper_box(pad)))
+        return out
+
+    def copper_here(self, layer) -> bool:
+        return self.is_copper(layer) and layer in self.enabled_layer_ids()
+
+    def net_names(self) -> list[str]:
+        return list(self.net_map())
+
+    def active_layer(self) -> str:
+        return self.canonical_name(self.board.get_active_layer())
+
+    def set_active_layer(self, name: str) -> None:
+        self.wait_ready()
+        self.board.set_active_layer(self.layer_id(name))
+
+    def items(self) -> list[Item]:
+        self.wait_ready()
+        out = []
+        for track in self.board.get_tracks():
+            out.append(
+                Item(
+                    str(track.id.value),
+                    "track",
+                    track.net.name,
+                    self.canonical_name(track.layer),
+                    (track.start.x / 1e6, track.start.y / 1e6),
+                    (track.end.x / 1e6, track.end.y / 1e6),
+                    track.width / 1e6,
+                )
+            )
+        for via in self.board.get_vias():
+            at = (via.position.x / 1e6, via.position.y / 1e6)
+            out.append(Item(str(via.id.value), "via", via.net.name, None, at, at, via.diameter / 1e6))
+        return out
+
+    def wait_ready(self) -> None:
+        for _ in range(30):
+            try:
+                self.board.get_active_layer()
+                return
+            except Exception as error:
+                if "busy" not in str(error).lower():
+                    raise RouteFailure("ipc_failed", f"IPC failed: {error}") from error
+                time.sleep(0.1)
+        raise RouteFailure("ipc_failed", "KiCad stayed busy: a tool or dialog is holding it")
+
+    def clear_selection(self) -> None:
+        self.board.clear_selection()
+
+    def save(self) -> None:
+        self.board.save()
+
+    def text(self) -> str:
+        return self.board.get_as_string()
+
+    def quality(self) -> dict:
+        from kicad_route_quality import audit_live_board
+
+        findings, _ = audit_live_board(pathlib.Path(self.project), self.board)
+        result = {}
+        for item in findings:
+            if item.severity in {"error", "warning"}:
+                identity = (item.severity, item.rule, item.net, item.layer, item.point_mm, item.message)
+                occurrence = 0
+                while (identity, occurrence) in result:
+                    occurrence += 1
+                result[identity, occurrence] = f"{item.severity}: {item.rule} at {item.point_mm}: {item.message}"
+        return result

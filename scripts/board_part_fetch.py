@@ -21,7 +21,6 @@ if str(HERE) not in sys.path:
 
 import board_description  # noqa: E402
 import tool_paths  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 if __name__ == "__main__":
     tool_paths.take_argument()
@@ -264,7 +263,7 @@ def render_datasheet(
     pdftotext = which("pdftotext")
     if pdftotext:
         txt_file = out_dir / f"{stem}.txt"
-        done = run([pdftotext, "-layout", str(pdf_path), str(txt_file)], capture_output=True, text=True, check=False, **NO_WINDOW)
+        done = run([pdftotext, "-layout", str(pdf_path), str(txt_file)], capture_output=True, text=True, check=False)
         if done.returncode == 0 and txt_file.is_file():
             text_out = txt_file.name
             for old in out_dir.glob(f"{stem}.text-part-*.txt"):
@@ -284,7 +283,7 @@ def render_datasheet(
         prefix = out_dir / f"{stem}_p"
         done = run(
             [pdftoppm, "-png", "-r", str(int(dpi)), "-f", "1", "-l", str(int(max_pages)), str(pdf_path), str(prefix)],
-            capture_output=True, text=True, check=False, **NO_WINDOW,
+            capture_output=True, text=True, check=False,
         )
         if done.returncode == 0:
             pages = [p.name for p in sorted(out_dir.glob(f"{stem}_p-*.png"))]

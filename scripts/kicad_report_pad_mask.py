@@ -7,8 +7,8 @@ aperture, plus the board-level mask expansion, so that a board's package can be
 checked against the same failure before any order.
 
 Usage (offline, read-only):
-  .\\scripts\\kicad_run.ps1 -Mode Offline -Project <board folder> `
-      -Script scripts\\kicad_report_pad_mask.py -ScriptArgs @('--board', '<path>.kicad_pcb')
+  python3 scripts/kicad_runner.py offline --project <board folder> \
+      --script scripts/kicad_report_pad_mask.py -- --board <path>.kicad_pcb
 """
 
 from __future__ import annotations

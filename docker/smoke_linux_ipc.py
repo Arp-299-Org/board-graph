@@ -204,15 +204,15 @@ def main() -> int:
             if not pic_path.is_file() or pic_path.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
                 raise RuntimeError("picture_of_editor did not produce a valid PNG")
 
-            look_png = root / "mac-look.png"
+            look_png = root / "screen-look.png"
             look_done = subprocess.run(
-                [sys.executable, str(SCRIPTS_DIR / "mac.py"), "look", "PCB Editor", "--out", str(look_png)],
+                [sys.executable, str(SCRIPTS_DIR / "linux_screen.py"), "look", "PCB Editor", "--out", str(look_png)],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             if look_done.returncode != 0 or not look_png.is_file() or look_png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
-                raise RuntimeError(f"mac.py look failed ({look_done.returncode}): {look_done.stderr or look_done.stdout}")
+                raise RuntimeError(f"linux_screen.py look failed ({look_done.returncode}): {look_done.stderr or look_done.stdout}")
 
             os.environ["KICAD_API_SOCKET"] = socket
             board = kicad_lay.KipyLayBoard(pid=str(proc.pid))
@@ -237,7 +237,7 @@ def main() -> int:
                 "drc_violations": len(drc_data.get("violations", [])),
                 "tracks_created": batch["tracks_created"],
                 "editor_png_bytes": pic_path.stat().st_size,
-                "mac_look_png_bytes": look_png.stat().st_size,
+                "screen_look_png_bytes": look_png.stat().st_size,
                 **contracts,
             }))
         finally:

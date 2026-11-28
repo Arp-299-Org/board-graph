@@ -13,8 +13,6 @@ import subprocess
 import sys
 import tempfile
 
-from no_window import KWARGS as NO_WINDOW
-
 OPERATOR_DISABLED = ("multi_agent", "code_mode", "plugins", "remote_plugin", "apps", "hooks",
                      "browser_use", "computer_use", "artifact", "image_generation", "goals")
 DISABLED = ("shell_tool", "unified_exec", "view_image", *OPERATOR_DISABLED)
@@ -31,12 +29,12 @@ def preflight() -> str:
     """Inspect the installed CLI without opening an editor or invoking a model."""
     binary = shutil.which("codex")
     if not binary:
-        raise ValueError("Codex CLI was not found on the KiCad machine")
+        raise ValueError("Codex CLI was not found on this host")
     for args, required in ((["exec", "--help"], ("--ephemeral", "--ignore-user-config", "--ignore-rules", "--strict-config",
                                                 "--skip-git-repo-check", "--sandbox", "--json", "--image")),
                            (["features", "list"], DISABLED)):
         try:
-            proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=15, **NO_WINDOW)
+            proc = subprocess.run([binary, *args], capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise ValueError(f"Cannot inspect the Codex CLI: {error}") from error
         missing = [flag for flag in required if not re.search(r"(?<![\w-])" + re.escape(flag) + r"(?![\w-])", proc.stdout)]
@@ -54,7 +52,7 @@ def _catalog(env, model, destination, *, operator=False):
         models = json.loads(source.read_text(encoding="utf-8"))["models"]
         entry, = [m for m in models if m.get("slug") == model]
     except (OSError, KeyError, TypeError, ValueError) as error:
-        raise ValueError(f"The Mac's Codex model catalog has no usable entry for {model} ({source})") from error
+        raise ValueError(f"The host's Codex model catalog has no usable entry for {model} ({source})") from error
     if "image" not in entry.get("input_modalities", []):
         raise ValueError(f"{model} does not advertise image input for the PCB Editor")
     # Remove delegation, patch writers and web search; keep the model's native shell for the operator only.
@@ -145,7 +143,7 @@ def tokens(log, model):
 
 
 def _route_status(text: str) -> str:
-    return _tool_status(text, "kicad_route.py")
+    return _tool_status(text, "kicad_lay.py")
 
 
 def _parse_tool_statuses(text: str) -> list[tuple[str, str, str]]:
@@ -402,7 +400,7 @@ def _command_parts(command: str) -> list[list[str]]:
 
 
 def _valid_editor_look(after: list[str], output: str, exit_code, status: str, board_stem: str | None = None) -> bool:
-    """True only when mac.py look exited 0, targeted the assigned PCB Editor (or whole screen), and wrote a PNG."""
+    """True only when linux_screen.py look exited 0, targeted the assigned PCB Editor (or whole screen), and wrote a PNG."""
     if exit_code != 0 or status == "failed":
         return False
     args = after[1:]
@@ -441,41 +439,16 @@ def _valid_editor_look(after: list[str], output: str, exit_code, status: str, bo
 
 
 _WRAPPER_RE = re.compile(
-    r"(?:\b(?:import|from)\s+(?:kicad_route|kicad_edit|kicad_lay|kipy|pcbnew)\b|(?:\bpython[0-9.]*\b|\bpy\b)[^\n]*?/tmp/[^\s\"']+\.py\b)"
+    r"(?:\b(?:import|from)\s+(?:kicad_edit|kicad_lay|kicad_ipc|kipy|pcbnew)\b|(?:\bpython[0-9.]*\b|\bpy\b)[^\n]*?/tmp/[^\s\"']+\.py\b)"
 )
 
 
 def _is_wrapper_command(command: str, parts: list[list[str]]) -> bool:
-    """Detect ad-hoc inline or /tmp Python wrappers importing KiCad router/IPC internals instead of repo scripts."""
+    """Detect ad-hoc inline or /tmp Python wrappers importing KiCad IPC internals instead of repo scripts."""
     if any(_script_index(words, name) is not None
-           for words in parts for name in ("kicad_route.py", "kicad_edit.py", "kicad_lay.py", "kicad_hover_key.py", "kicad_ipc_status.py")):
+           for words in parts for name in ("kicad_edit.py", "kicad_lay.py", "kicad_ipc_status.py", "linux_screen.py")):
         return False
     return bool(_WRAPPER_RE.search(command))
-
-
-VIEW_ONLY_KEYS = frozenset({
-    "home", "pageup", "pagedown", "page_up", "page_down", "pgup", "pgdn",
-    "f1", "f2", "f3", "f4", "escape", "esc", "+", "-",
-})
-VIEW_ONLY_MENU_ITEMS = frozenset({
-    "zoom in", "zoom out", "zoom to fit", "zoom to selection", "zoom to objects", "zoom to area",
-    "center", "redraw", "flip board view", "switch to next layer", "switch to previous layer",
-    "high contrast mode",
-})
-
-
-def _is_view_only_mac(after: list[str]) -> bool:
-    """True only for strictly read-only mac.py viewport navigation (Zoom/Fit/Home/PageUp/PageDown)."""
-    sub = after[:1]
-    if sub == ["keys"]:
-        return len(after) >= 3 and all(combo.lower() in VIEW_ONLY_KEYS for combo in after[2:])
-    if sub == ["menu"]:
-        return (
-            len(after) >= 4
-            and after[2].lower() == "view"
-            and (after[3].lower().startswith("zoom") or after[3].lower() in VIEW_ONLY_MENU_ITEMS)
-        )
-    return False
 
 
 def audit_commands(entries, board_stem: str | None = None):
@@ -502,22 +475,7 @@ def audit_commands(entries, board_stem: str | None = None):
         parsed_statuses = _parse_tool_statuses(output) if output else []
         used_lay: set[int] = set()
         for words in parts:
-            if _script_index(words, "kicad_route.py") is not None:
-                matched = True
-                if output:
-                    status, reason = _tool_status_and_reason(output, "kicad_route.py")
-                else:
-                    status, reason = "no_result", ""
-                route[status] += 1
-                if status == "usage":
-                    help_calls += 1
-                else:
-                    gui_copper_calls += 1
-                    edited, looked_after_edit = True, False
-                    if status != "closed" and status != "no_result":
-                        key = f"kicad_route: {status}: {reason}" if reason else f"kicad_route: {status}"
-                        cmd_refusal_keys.append(key)
-            elif (idx := _script_index(words, "kicad_lay.py")) is not None:
+            if (idx := _script_index(words, "kicad_lay.py")) is not None:
                 matched = True
                 after = words[idx + 1:]
                 if "-h" in after or "--help" in after:
@@ -556,7 +514,7 @@ def audit_commands(entries, board_stem: str | None = None):
                             cmd_refusal_keys.append(f"kicad_edit: {st}: {reason}" if reason else f"kicad_edit: {st}")
                     else:
                         edited, looked_after_edit = True, False
-            elif (idx := _script_index(words, "mac.py")) is not None:
+            elif (idx := _script_index(words, "linux_screen.py")) is not None:
                 matched = True
                 after = words[idx + 1:]
                 if after[:1] == ["look"]:
@@ -566,14 +524,6 @@ def audit_commands(entries, board_stem: str | None = None):
                             looked_after_edit = True
                 else:
                     mac_calls += 1
-                    if after[:1] in (["keys"], ["type"], ["mouse"], ["menu"]) and not _is_view_only_mac(after):
-                        gui_copper_calls += 1
-                        edited, looked_after_edit = True, False
-            elif _script_index(words, "kicad_hover_key.py") is not None:
-                matched = True
-                gui_copper_calls += 1
-                mac_calls += 1
-                edited, looked_after_edit = True, False
             elif _script_index(words, "kicad_ipc_status.py") is not None:
                 matched = True
                 mac_calls += 1

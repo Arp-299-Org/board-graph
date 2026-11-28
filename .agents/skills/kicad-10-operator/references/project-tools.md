@@ -1,65 +1,51 @@
 # Project tools: where KiCad work happens
 
 The board's files are the ones `board/board.json` names
-(`py -3 scripts/board_description.py` prints them); the KiCad machine's
+(`python3 scripts/board_description.py` prints them); the Linux VM's
 folders are the ones `tools/board_graph_site.json` names
-(`py -3 scripts/site_settings.py`). Below, `<checkout>` is the site settings'
+(`python3 scripts/site_settings.py`). Below, `<checkout>` is the site settings'
 `checkout` and `<prefix>` its `worktree_prefix`.
 
 ## Which checkout
 
-On the Mac each branch has its own worktree beside the main checkout,
+Each branch can use its own worktree beside the main checkout,
 `<prefix><name>`:
 
 ```bash
-py -3 scripts/mac.py run "git fetch -q origin && git worktree add -b <branch> <prefix><name> origin/main"
+git fetch -q origin && git worktree add -b <branch> <prefix><name> origin/main
 ```
 
 For a branch that already exists, `git worktree add <prefix><name> <branch>`.
 Commit and push from that worktree, and open its files from there.
 
-`<checkout>` stays on `main`. A push to main keeps it level with GitHub: the
-pusher's `scripts/mac.py sync` (or a sync workflow) runs
-`scripts/mac_keep_pace.py`, which fetches and fast-forwards main, then reloads
-an editor that has a changed board or schematic open, and retries a refused
-reload on later runs. It changes no file, and says why, when the checkout is
-off main or holds commits GitHub lacks, a git operation is in progress, a
-tracked file has uncommitted changes, or the incoming commits change a file
-KiCad has open and it cannot see that KiCad holds no unsaved edits.
-
-The board checks run in the branch's worktree:
-`py -3 scripts/mac.py run "cd <prefix><name> && python3 scripts/validate_board.py --out /tmp/validate-<name> --base origin/main"`.
+`<checkout>` stays on `main`. The board checks run in the branch's worktree:
+`cd <prefix><name> && python3 scripts/validate_board.py --out /tmp/validate-<name> --base origin/main`.
 
 ## Reloading
 
-- An editor `mac.py open` started: File > Revert
-  (`mac.py menu <pid> File Revert`, then `keys <pid> return` to confirm). It
-  discards unsaved edits without asking.
-- Any other reload: `scripts/kicad_reload_board.py` through
-  `scripts/kicad_run.ps1 -Mode Live` on the Mac. It prints
-  `status=reloaded` (exit 0) only when the editor matches the file item by
-  item; `status=refused` (exit 2) changed nothing, and
-  `status=verification_failed` (exit 3) means look.
+- Reload the open PCB Editor from disk with `scripts/kicad_reload_board.py`
+  through `scripts/kicad_runner.py live`. It prints `status=reloaded` (exit 0)
+  only when the editor matches the file item by item; `status=refused` (exit 2)
+  changed nothing, and `status=verification_failed` (exit 3) means inspect
+  with `python3 scripts/linux_screen.py look`.
 
 ## Checks after the work
 
 - Before the first KiCad script of a session, run
-  `scripts/kicad_preflight.ps1 -Project board -Mode Live` (or `-Mode Offline`
-  for file-only work). Run KiCad Python scripts through `scripts/kicad_run.ps1`,
-  never bare `python`. A project script is registered with its modes in
-  `scripts/kicad-script-modes.project.json`; the tool's own scripts are in
-  `scripts/kicad-script-modes.json`, which changes only in the tool's
-  repository. Scripts must run on Python 3.9 (the Mac's KiCad Python).
-  `scripts/setup_kicad_ipc.ps1` installs dependencies, is never run as a
-  probe, and needs the approval any dependency change needs.
+  `python3 scripts/kicad_runner.py preflight --project board --mode live`
+  (or `--mode offline` for file-only work). Run KiCad Python scripts through
+  `python3 scripts/kicad_runner.py`, never bare `python`. A project script is
+  registered with its modes in `scripts/kicad-script-modes.project.json`; the
+  tool's own scripts are in `scripts/kicad-script-modes.json`, which changes
+  only in the tool's repository.
 - `tools/kicad/create_disposable_project_copy.py` copies the whole project
   folder and renames `.kicad_dru` with the project. Models outside the project
   folder are not copied: judge 3D on the real board or on a copy that keeps
   them reachable.
-- Copy a board to the temp folder before loading it in a script while an
-  editor holds it, or the lock file can hang the load.
+- Copy a board to `/tmp` before loading it in a script while an editor holds it,
+  or the lock file can hang the load.
 - `scripts/kicad_route_elegance.py --board <pcb>`, through
-  `scripts/kicad_run.ps1 -Mode Offline`, is advisory: fix an unnecessary
+  `scripts/kicad_runner.py offline`, is advisory: fix an unnecessary
   detour, corner or neck, and record the rest.
 - Reports that will be cited are stamped with
   `scripts/kicad_report_freshness.py stamp` against the board they describe,
@@ -71,7 +57,7 @@ The board checks run in the branch's worktree:
 Render after every board change: `tools/kicad/render_board_views.py`
 (per-layer PDFs rasterized, no-pour views on a zones-stripped copy, 3D top and
 bottom) and, for the schematic, `tools/kicad/render_schematic_pages.py` (PDF to
-PNG overview and block crops). Open the PNGs with the Read tool, full frame
+PNG overview and block crops). Open the PNGs with your file reader, full frame
 first and then crops of every region that changed. Do not export SVG for
 looking; a dense sheet makes a file no viewer here renders reliably.
 
@@ -84,20 +70,19 @@ looking; a dense sheet makes a file no viewer here renders reliably.
 - **DRC checks a project turns off.** Read the project's rule severities: if
   `track_not_centered_on_via` is off, a track that ends off a via's center
   passes DRC, so compare track endpoints with via centers explicitly.
-- **The editor's socket can vanish.** After a night with a second Schematic
-  Editor open, `api.sock` was gone and a Live job failed with "Connection
-  refused"; restarting the PCB Editor brought it back.
+- **The editor's socket can vanish.** After a session restarts or closes an
+  editor, `api.sock` can disappear and a Live job fails with "Connection refused";
+  restarting the PCB Editor inside Xvfb brings it back.
 - **Plan one change at a time.** Changes planned in parallel against the same
   board state collide, because none of them can see the others.
 
-## Hybrid tools
+## IPC helpers
 
 `scripts/kicad_sexp.py` parses saved KiCad s-expressions;
 `tools/kicad/kicad_semantic_snapshot.py` reads a semantic snapshot of the open
 board when IPC use is in scope. The main-editor IPC refill helper is
-`scripts/kicad_refill_zones.py`.
-
-`scripts/kicad_hover_key.py <pid> '[[x, y, "e"], ...]'` hovers board positions
+`scripts/kicad_refill_zones.py`, and `scripts/kicad_edit.py` makes verified
+single-commit via, track, and text adjustments over IPC.
 in the open Mac editor with the route tool's own window mapping, proves each
 from the status bar and presses a key there; `--zones` lists the live board's
 zones and rule areas over IPC, and `scripts/kicad_edit.py list --net NET --box

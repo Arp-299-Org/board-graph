@@ -5,14 +5,12 @@ engine safely while building real circuit boards.
 
 ## How the loop works
 
-1. Fork `Arp-299-Org/board-graph` on GitHub, clone your fork locally (and on
-   your KiCad machine or Linux container if using a remote runner), and install
-   it in editable mode:
+1. Fork `Arp-299-Org/board-graph` on GitHub, clone your fork on your Linux VM
+   (or GCE/Docker workspace), and install it in editable mode:
    ```sh
    pip install --no-build-isolation -e .
    ```
-2. Point your board's `tools/board_graph_site.json` at `"one_machine": true`
-   (or set `kicad_machine.tool_checkout` to your fork clone on the KiCad machine).
+2. Point your board's `tools/board_graph_site.json` at `"one_machine": true`.
 3. When a board hits a genuine tool bug or KiCad edge case, **do not hack around
    it inside the board repository**. Let the card record `needs_lead` with the
    exact failure receipt.

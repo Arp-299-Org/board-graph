@@ -50,13 +50,6 @@ if ! apt-cache policy kicad | grep -q "kicad-10.0-releases"; then
   $SUDO add-apt-repository -y ppa:kicad/kicad-10.0-releases
 fi
 
-if ! command -v pwsh >/dev/null 2>&1; then
-  TMP_DEB="$(mktemp /tmp/ms-prod-XXXXXX.deb)"
-  curl -sSL -o "$TMP_DEB" https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb
-  $SUDO dpkg -i "$TMP_DEB"
-  rm -f "$TMP_DEB"
-fi
-
 if ! command -v gh >/dev/null 2>&1; then
   $SUDO mkdir -p -m 755 /etc/apt/keyrings
   curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
@@ -68,7 +61,7 @@ fi
 
 $SUDO apt-get update
 $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  kicad kicad-symbols kicad-footprints powershell gh
+  kicad kicad-symbols kicad-footprints gh
 
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed -E 's/^v([0-9]+).*/\1/')" -lt 20 ]; then
   echo "==> Installing Node.js 22 LTS..."

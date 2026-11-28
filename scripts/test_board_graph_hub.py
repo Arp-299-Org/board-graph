@@ -23,6 +23,10 @@ import board_graph_serve  # noqa: E402
 import tool_paths  # noqa: E402
 
 
+def _open(target, timeout=5):
+    return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(target, timeout=timeout)
+
+
 class BoardGraphHubTests(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
@@ -91,11 +95,11 @@ class BoardGraphHubTests(unittest.TestCase):
         self.addCleanup(stop_event.set)
         hub_url = f"http://127.0.0.1:{hub.server_port}"
 
-        with urllib.request.urlopen(f"{hub_url}/", timeout=5) as resp:
+        with _open(f"{hub_url}/", timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("board-graph Hub", resp.read().decode("utf-8"))
 
-        with urllib.request.urlopen(f"{hub_url}/api/summary", timeout=5) as resp:
+        with _open(f"{hub_url}/api/summary", timeout=5) as resp:
             summary = json.loads(resp.read().decode("utf-8"))
         by_name = {row["name"]: row for row in summary["sources"]}
         self.assertTrue(by_name["claude"]["online"])
@@ -106,11 +110,11 @@ class BoardGraphHubTests(unittest.TestCase):
         self.assertEqual(by_name["local"]["position"], "inventory")
         self.assertFalse(by_name["down"]["online"])
 
-        with urllib.request.urlopen(f"{hub_url}/api/source/claude/view.json", timeout=5) as resp:
+        with _open(f"{hub_url}/api/source/claude/view.json", timeout=5) as resp:
             proxied = json.loads(resp.read().decode("utf-8"))
         self.assertEqual(proxied["project"], "Claude")
 
-        stream = urllib.request.urlopen(f"{hub_url}/events", timeout=5)
+        stream = _open(f"{hub_url}/events", timeout=5)
         self.addCleanup(stream.close)
         first_line = stream.readline().decode("utf-8")
         self.assertTrue(first_line.startswith("data: "), first_line)
@@ -171,19 +175,19 @@ class BoardGraphHubTests(unittest.TestCase):
         self.addCleanup(hub.shutdown)
         hub_url = f"http://127.0.0.1:{hub.server_port}"
 
-        with urllib.request.urlopen(f"{hub_url}/api/summary", timeout=5) as resp:
+        with _open(f"{hub_url}/api/summary", timeout=5) as resp:
             summary = json.loads(resp.read().decode("utf-8"))
         self.assertEqual(summary["default_scope"], "auto")
         row = summary["sources"][0]
         self.assertEqual(row["model"], "gpt-6.2-sol")
         self.assertEqual(row["preview_images"][0]["path"], "board/reports/front.png")
-        with urllib.request.urlopen(f"{hub_url}/api/source/alpha/live-pcb.png", timeout=5) as resp:
+        with _open(f"{hub_url}/api/source/alpha/live-pcb.png", timeout=5) as resp:
             self.assertEqual(resp.read(), png_bytes)
-        with urllib.request.urlopen(f"{hub_url}/api/source/alpha/files/board/reports/front.png", timeout=5) as resp:
+        with _open(f"{hub_url}/api/source/alpha/files/board/reports/front.png", timeout=5) as resp:
             self.assertEqual(resp.read(), png_bytes)
         (proj / "board" / "DECISIONS.md").write_text("# Board decisions\n\n- Keep 32 x 35 mm.\n",
                                                     encoding="utf-8", newline="\n")
-        with urllib.request.urlopen(f"{hub_url}/api/source/alpha/files/board/DECISIONS.md?raw=1", timeout=5) as resp:
+        with _open(f"{hub_url}/api/source/alpha/files/board/DECISIONS.md?raw=1", timeout=5) as resp:
             self.assertEqual(resp.read().decode("utf-8"), "# Board decisions\n\n- Keep 32 x 35 mm.\n")
 
     def test_seed_exclusions_and_library_findings_when_exclusions_missing(self) -> None:
@@ -245,7 +249,7 @@ class BoardGraphHubTests(unittest.TestCase):
         threading.Thread(target=hub.serve_forever, daemon=True).start()
         self.addCleanup(hub.server_close)
         self.addCleanup(hub.shutdown)
-        with urllib.request.urlopen(f"http://127.0.0.1:{hub.server_port}/api/summary", timeout=5) as resp:
+        with _open(f"http://127.0.0.1:{hub.server_port}/api/summary", timeout=5) as resp:
             by_name = {r["name"]: r for r in json.loads(resp.read().decode("utf-8"))["sources"]}
         self.assertEqual(by_name["codex"]["timing"], {
             "started_at": "2026-11-27T19:25:54+00:00",
@@ -342,7 +346,7 @@ class BoardGraphHubTests(unittest.TestCase):
             threading.Thread(target=hub.serve_forever, daemon=True).start()
             self.addCleanup(hub.server_close)
             self.addCleanup(hub.shutdown)
-            with urllib.request.urlopen(f"http://127.0.0.1:{hub.server_port}/api/summary", timeout=5) as resp:
+            with _open(f"http://127.0.0.1:{hub.server_port}/api/summary", timeout=5) as resp:
                 summary = json.loads(resp.read().decode("utf-8"))
         self.assertEqual(summary["local_tool_heal"]["version"], "fix-demo")
         self.assertEqual(summary["sources"][0]["tool_heal"]["passed_count"], 1)

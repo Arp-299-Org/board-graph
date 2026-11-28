@@ -39,10 +39,17 @@ def read_runner_status(project_root: pathlib.Path) -> dict:
 
 def _best_effort_notify(notify_url: str | None = None) -> None:
     if notify_url:
+        import urllib.parse  # noqa: E402
         target = f"{notify_url.rstrip('/')}/changed"
         req = urllib.request.Request(target, data=b"", method="POST")
+        host = (urllib.parse.urlsplit(target).hostname or "").lower()
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+            if host in ("127.0.0.1", "localhost", "::1")
+            else urllib.request.urlopen
+        )
         try:
-            with urllib.request.urlopen(req, timeout=2.0):
+            with opener(req, timeout=2.0):
                 return
         except (OSError, urllib.error.URLError):
             return

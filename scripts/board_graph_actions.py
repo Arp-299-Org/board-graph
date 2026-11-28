@@ -38,7 +38,6 @@ import routing_evidence
 import tool_paths
 from graph_pack import PROJECT_ACTIONS, Action, Gate, Pack, file_sha256, project_actions, sha256  # noqa: F401
 from kicad_sexp import child, children, normalize_angles, parse, prop
-from no_window import KWARGS as NO_WINDOW
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
 
@@ -912,7 +911,7 @@ def board_checks_findings(summary):
 def board_checks(root, lookup=None):
     """Board checks on HEAD from the graph DB, auto-running scripts/run_board_checks.py in one_machine mode."""
     root = pathlib.Path(root)
-    done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), capture_output=True, check=False, **NO_WINDOW)
+    done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), capture_output=True, check=False)
     if done.returncode != 0:
         raise RuntimeError(f"git rev-parse HEAD: {done.stderr.decode('utf-8', 'replace').strip()}")
     head = done.stdout.decode("ascii").strip()

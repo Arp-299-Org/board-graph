@@ -28,8 +28,7 @@ flowchart LR
 1. **Refuse silent workarounds:** When a card script or router hits a bug, the
    card stops and records `needs_lead` with the exact error receipt (`AGENTS.md`).
 2. **Fork and install editable:** Clone your fork of `Arp-299-Org/board-graph`
-   and install it with `pip install --no-build-isolation -e .` (and set
-   `kicad_machine.tool_checkout` if driving a remote KiCad host).
+   and install it with `pip install --no-build-isolation -e .`.
 3. **Walk the enforced 6-card self-healing board (`board-graph heal start <slug>`):**
    `board-graph next`, `record`, and `route` mechanically block PCB work if the
    tool checkout has uncommitted or unverified tool edits outside the 6-card
@@ -61,30 +60,26 @@ Recent bugs from real boards that became permanent engine invariants:
 
 | Need | Why |
 |---|---|
-| `board-graph` installed (`pip install git+https://github.com/Arp-299-Org/board-graph.git@v0.33.1`) on your PC, and a clone on the KiCad machine (`kicad_machine.tool_checkout`) if running over SSH | Runs the `board-graph` CLI against any board project without copying tool scripts into each repo |
-| KiCad 10.0.x, at least the version `scripts/kicad_preflight.ps1` names | Editor work, ERC, DRC and fabrication exports |
-| Python 3 (3.9 or newer on the KiCad machine, matching KiCad's Python) | Every script |
-| PowerShell 7 (`pwsh`) | `kicad-run` and preflight checks |
+| `board-graph` installed (`pip install git+https://github.com/Arp-299-Org/board-graph.git@v0.43.0`) on each Linux VM | Runs the `board-graph` CLI against any board project without copying tool scripts into each repo |
+| KiCad 10.0.x (matching `tools/kicad/kicad_install.py`) + `Xvfb` | Editor work, live `Mode: ipc`, ERC, DRC, and fabrication exports |
+| Python 3 (3.10 or newer on Ubuntu 24.04) | Every script and `kicad_runner.py` preflight/IPC execution |
 | git and the GitHub CLI (`gh`), signed in | Records are committed and pushed; board branches get pull requests |
-| An SSH key from the PC to the KiCad machine (when using a separate KiCad machine) | Reaches the state database and editor through `board-graph mac` |
 
-Today you can run `board-graph` either **on one machine** (Linux + `Xvfb`,
-Docker `docker/Dockerfile`, or a local macOS/Linux workstation) or across
-**two machines** (for example a Windows PC where you and agents work plus a
-Mac or Linux VM running KiCad over SSH). `Mode: ipc` routing, pours, DRC,
-screenshots, and Gerber exports work on both macOS and Linux + `Xvfb`
-(`.github/workflows/linux-kicad-smoke.yml`); `Mode: interactive` GUI shoving
-(`kicad_route.py`) remains macOS-only.
+`board-graph` runs self-contained on **Linux + `Xvfb`** (Ubuntu 24.04 VMs such as
+Google Compute Engine or Docker `docker/Dockerfile`). Run N boards in parallel
+across N VMs and aggregate them from a single central HTTP/SSE Hub
+(`board-graph hub`, `docker/watch_benchmark_events.py`). `Mode: ipc` routing,
+pours, DRC, screenshots, and Gerber exports all run directly on each VM
+(`.github/workflows/linux-kicad-smoke.yml`).
 
 ## Whose files are whose
 
 A board repository keeps only project files and starter files. The tool itself
-lives in the installed `board-graph` package (plus `kicad_machine.tool_checkout`
-on a remote KiCad machine).
+lives in the installed `board-graph` package.
 
 | Files | Owner | Rule |
 |---|---|---|
-| Installed `board-graph` package (`board-graph` CLI) | the tool | Installed once per machine (`pip install git+...@v0.33.1`, or editable `-e .` when hacking on `board-graph` itself) |
+| Installed `board-graph` package (`board-graph` CLI) | the tool | Installed once per VM (`pip install git+...@v0.43.0`, or editable `-e .` when hacking on `board-graph` itself) |
 | `tools/board_graph.json`, `board/board.json`, `tools/board_graph_site.json`, `tools/board_graph_records/`, `tools/board_graph_view/snapshot.js` (the page's copy of the graph, written by a full snapshot), `scripts/board_graph_project_actions.py` (optional), `tools/board_graph_pack.json` (optional: without it, the electronics pack), `tools/board_graph_boards.json` and each further board's files, the board's KiCad files, the docs under `board/` and `docs/`, `AGENTS.md`, `CLAUDE.md`, `.agents/`, `.claude/`, `.codex/`, `README.md` | the project | Created by `board-graph init` as a starting template; the project owns and edits them from then on |
 
 Starter files written by `board-graph init` (never overwritten once present):
@@ -128,11 +123,11 @@ Every path is relative to the repository root. `board-graph board-description` p
 
 ## Quick start
 
-### Fast path: single machine (macOS, Linux + Xvfb, or Docker)
+### Linux VM + Xvfb (or Docker)
 
 1. Install `board-graph` (pinned tag or editable fork):
    ```sh
-   pip install git+https://github.com/Arp-299-Org/board-graph.git@v0.33.1
+   pip install git+https://github.com/Arp-299-Org/board-graph.git@v0.43.0
    board-graph version
    ```
 2. Create your board folder and initialize it (pass `--autonomous` for unattended test/benchmark runs through `quote_files`; `order` always requires `owner`):
@@ -141,11 +136,20 @@ Every path is relative to the repository root. `board-graph board-description` p
    git init -b main
    board-graph init
    ```
-3. Set `tools/board_graph_site.json` to one-machine mode (state DB stored locally, no SSH needed):
+3. Configure `tools/board_graph_site.json` (`one_machine` is required; `state_database` holds the SQLite state locally in the checkout):
    ```json
    {
      "one_machine": true,
-     "state_database": "logs/board-graph/state.sqlite3"
+     "checkout": "/workspace/my-board",
+     "steps": "/tmp/board-graph-steps",
+     "editor_lock": "/tmp/board-graph-editor.lock",
+     "worktree_prefix": "/workspace/my-board-",
+     "cache": "/tmp/board-graph-cache",
+     "disposable_copies": "/tmp/board-graph-copy-",
+     "state_database": "logs/board-graph/state.sqlite3",
+     "graph_page": {
+       "address": "http://127.0.0.1:8000"
+     }
    }
    ```
 4. Edit `board/board.json` and `tools/board_graph.json` with your board name and paths, put your KiCad files under `board/`, fill `docs/PRODUCT_TRUTH.md` and `AGENTS.md`, then verify and start:
@@ -155,25 +159,7 @@ Every path is relative to the repository root. `board-graph board-description` p
    board-graph check
    board-graph where
    ```
-   To run headlessly in Linux Docker with KiCad 10 + `Xvfb` preinstalled, build `docker/Dockerfile` (`docker build -t board-graph-linux -f docker/Dockerfile .`).
-
-### Optional: two-machine setup (PC + remote Mac/Linux KiCad runner over SSH)
-
-Follow steps 1 and 2 above, then:
-
-1. Replace `example` paths in `board/board.json` and `tools/board_graph.json` with your board names, and verify with `board-graph board-description`.
-2. Edit `tools/board_graph_site.json` with `kicad_machine` (SSH host, key, `tool_checkout` e.g. `"~/board-graph"`, checkout path, steps folder, worktree prefix, cache, disposable-copy prefix, and `editor_lock`). When using a remote checkout, `routing_run.py` automatically verifies or syncs the matching release/commit there before routing. Add `graph_page.python` if the page should run under another Python than `/usr/bin/python3`. Verify with `board-graph site-settings`.
-3. Fill `docs/PRODUCT_TRUTH.md` and the product section of `AGENTS.md`, then run `board-graph check`, commit, and push. Use `--skip docs/PRODUCT_TRUTH.md board/DECISIONS.md` on `board-graph init` if your repo keeps those files under other names.
-4. On the separate KiCad machine, clone your project repo and `board-graph` (matching tag), create the steps/state directories, and install the KiCad IPC environment:
-
-   ```sh
-   ssh -i <ssh_key> <ssh_host> "gh repo clone <owner>/<repo> <checkout>"
-   ssh -i <ssh_key> <ssh_host> "git clone --branch v0.33.1 https://github.com/Arp-299-Org/board-graph.git ~/board-graph"
-   ssh -i <ssh_key> <ssh_host> "mkdir -p <steps> <checkout>/logs/board-graph"
-   ```
-
-   Run `scripts/setup_kicad_ipc.ps1` inside `<tool_checkout>`, and on macOS allow SSH Screen Recording and Accessibility in System Settings so `board-graph mac look` works (on Linux, use `Xvfb` or `docker/Dockerfile`).
-5. On the PC, run `board-graph where` and `board-graph next` to walk Inventory through first-board bring-up, `board-graph track-craft --output <path>` to run track-craft checks on the configured KiCad machine, `board-graph mac run "python3 <tool_checkout>/scripts/board_graph_serve.py --project <checkout> --install"` for the web graph page, and `board-graph run-checks` (or `board-graph mac run ...`) to record `Board checks` results.
+   To run headlessly in Linux Docker with KiCad 10 + `Xvfb` preinstalled, build `docker/Dockerfile` (`docker build -t board-graph-linux -f docker/Dockerfile .`) or provision a GCE VM with `docker/bootstrap_linux_vm.sh`.
 
 ## Several boards in one repository
 
@@ -199,12 +185,12 @@ records and its position. Every other board has files of its own:
 |---|---|---|
 | Cards and open issues | `tools/board_graph.json` | `tools/board_graph.<name>.json` |
 | Records | `tools/board_graph_records/` | `tools/board_graph_records.<name>/` |
-| State database on the KiCad machine | the site settings' `state_database` | beside it, `<name>/<the same file name>` |
+| State database | the site settings' `state_database` | beside it, `<name>/<the same file name>` |
 | The page's data | `tools/board_graph_view/` | `tools/board_graph_view/boards/<name>/` |
 | Reports, decisions file, footprint library, order package | from its description | from its description |
 
-Two boards may name the same `parts_data` and `datasheets`. The KiCad machine
-has one editor lock, so two boards are never edited at once.
+Two boards may name the same `parts_data` and `datasheets`. Each VM
+keeps one editor lock, so two boards never edit the open PCB Editor at once.
 `board-graph boards` prints each board and its files.
 
 | Command | With no board named | With `--board <name>` |
@@ -247,9 +233,8 @@ On a branch, in the project:
 6. Where the project's own files tell an agent to run `where` and `next`
    (its `AGENTS.md`), say that a command names its board. A workflow that
    runs `board-graph checks` names it too.
-7. Commit, open a pull request and merge it. The KiCad machine's main
-   checkout must hold the list and the new cards before the new board's
-   first command: `board-graph mac sync --apply`.
+7. Commit, open a pull request, and merge it so main holds the updated
+   `tools/board_graph_boards.json` and board card files.
 8. `board-graph where` now shows both boards, and
    `board-graph --board <name> next` runs Inventory for the new one.
 
@@ -383,8 +368,7 @@ shared `board-graph` rules in `AGENTS.md` while keeping the project's
 `## Product` section intact.
 
 If you installed editable from a local git clone (`pip install -e .`),
-`git pull` updates your PC immediately and `kicad_machine.tool_checkout` syncs
-your KiCad machine to the matching commit SHA automatically. Finishing a
+`git pull` updates your VM immediately. Finishing a
 `board-graph heal` cycle also runs `sync-agents` for the linked board project.
 
 ### Event-driven multi-VM benchmark watching
@@ -411,19 +395,18 @@ notifies `/events` immediately. `watch_benchmark_events.py` exits on:
 ## The tool's tests
 
 Every `test_*.py` the manifest lists is the tool's. Run them in this
-repository after checking hygiene and the manifest (`python3` instead of
-`py -3` on macOS/Linux):
+repository after checking hygiene and the manifest:
 
 ```sh
-py -3 .github/scripts/check_hygiene.py
-py -3 scripts/board_graph_tool.py check
-py -3 dev/test_tool_dev.py
-for t in $(py -3 -c "import json; print(' '.join(f for f in json.load(open('tools/board_graph_tool.json'))['files'] if f.rsplit('/', 1)[-1].startswith('test_') and f.endswith('.py')))"); do py -3 "$t" || echo "FAILED $t"; done
+python3 .github/scripts/check_hygiene.py
+python3 scripts/board_graph_tool.py check
+python3 dev/test_tool_dev.py
+python3 -m unittest discover -s scripts -p "test_*.py"
 ```
 
-The unit and workflow suites need no SSH, no macOS host, and no local KiCad
+The unit and workflow suites need no SSH, no external host, and no local KiCad
 install. Their fixtures live under `scripts/fixtures/` (generic `DemoBoard`
-graph, board description, machine settings, launchd plist, and frozen routing
+graph, board description, machine settings, and frozen routing
 receipts), while `scripts/test_boards.py` builds a two-board repository in a
 temporary directory. Cases that drive real KiCad binaries skip unless
 `BOARD_GRAPH_TEST_KICAD=1` is set (`tools/kicad/test_kicad_semantic_snapshot.py`
@@ -438,12 +421,10 @@ live IPC Docker smoke on pull requests and pushes.
   and folders from a pack (`pack: none` runs non-board workflows on a single
   machine). A few UI labels and multi-graph list names still default to `board`
   terminology.
-- **Two machines vs single-machine mode.** Single-machine workflows work on one
-  host (`"one_machine": true`), and `Mode: ipc` routing, pours, DRC, renders,
-  and Gerber exports run on Linux + `Xvfb` as well as macOS and Windows.
-  `Mode: interactive` GUI shoving (`scripts/kicad_route.py`) and `launchd` graph
-  page installation remain macOS-only. `scripts/editor_step.py` supports Codex,
-  Gemini (`agy`), and Claude providers.
+- **Linux VM + Xvfb runtime.** `Mode: ipc` routing, pours, DRC, renders, and
+  Gerber exports run on Linux + `Xvfb` (GCE VMs or Docker), supervised in parallel
+  via `board-graph hub` and `docker/watch_benchmark_events.py`.
+  `scripts/editor_step.py` supports Codex, Gemini (`agy`), and Claude providers.
 - **Routing model choice.** `board-graph` allows any model supported by Claude,
   Codex, or Gemini (`agy`). Note that in earlier routing trials, Claude Opus
   models repeatedly tried to bypass the live KiCad editor (writing offline

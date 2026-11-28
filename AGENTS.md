@@ -80,14 +80,13 @@ wrong while doing something else, say so with the file and line.
   approvals (`recheck`) blocking `next` are refreshed by walking `returned`
   cleanly through the graph, not by stopping with `needs_lead`.
 - **Copper.** Copper is laid only by the Routing batch card's routing run, in the
-  locked KiCad editor, using the task's authorized mode (`Mode: ipc`,
-  `Mode: hybrid` default, or `Mode: interactive`): checked atomic IPC chunks via
-  `scripts/kicad_lay.py`, and/or KiCad's interactive router via
-  `scripts/kicad_route.py` (`--mode shove` / GUI). Ad-hoc scripts or
-  wrappers (`wrapper_calls`), raw `create_items`, direct `.kicad_pcb` edits,
-  and unauthorized external autorouters remain forbidden. Report the mode and
-  solver provenance honestly in receipts; only the owner's own record accepts
-  copper laid outside a run. If the run fails, stop and report it.
+  locked KiCad editor, using `Mode: ipc`: checked atomic IPC chunks via
+  `scripts/kicad_lay.py` (and `scripts/kicad_edit.py` for precision edits).
+  Ad-hoc scripts or wrappers (`wrapper_calls`), raw `create_items`, direct
+  `.kicad_pcb` edits, and unauthorized external autorouters remain forbidden.
+  Report the mode and solver provenance honestly in receipts; only the owner's
+  own record accepts copper laid outside a run. If the run fails, stop and
+  report it.
 - **Board.** The schematic is the source; the board is updated from it, never
   changed behind it. Never route ahead of placement the owner approved on a
   rendered view; placement settles position, rotation and side. After every
@@ -103,10 +102,10 @@ wrong while doing something else, say so with the file and line.
   opens a window; KiCad's command-line tool runs through
   `tools/kicad/invoke_kicad_cli.py`.
 - **Tool files.** `board-graph` runs from its installed package or shared
-  checkout (and `kicad_machine.tool_checkout` on a separate KiCad machine), so
-  a project repository holds only project files (`board/`, `tools/board_graph.json`,
-  `tools/board_graph_site.json`, records, docs, and starter config). Change tool
-  code in the `board-graph` repository, never inside a board repository.
+  checkout, so a project repository holds only project files (`board/`,
+  `tools/board_graph.json`, `tools/board_graph_site.json`, records, docs, and
+  starter config). Change tool code in the `board-graph` repository, never
+  inside a board repository.
   Run `board-graph tool sync-agents` in a board project after updating
   `board-graph` to refresh shared tool rules in `AGENTS.md` while preserving
   `## Product`.

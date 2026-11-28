@@ -265,17 +265,17 @@ class WhichEditor(unittest.TestCase):
         self.assertEqual(caught.exception.status, "busy")
 
     def test_no_single_editor(self):
-        import kicad_route as kr
+        import kicad_ipc as kr
         with patch.object(kr, "pick_editor", side_effect=kr.RouteFailure("bad_request", "2 PCB Editor windows")):
             with self.assertRaises(ke.EditFailure) as caught:
                 ke.connect(None)
         self.assertEqual(caught.exception.status, "which_editor")
 
     def test_shared_socket_with_several_editors(self):
-        import kicad_route as kr
+        import kicad_ipc as kr
         window = {"pid": 999999, "number": 1, "title": "demo PCB Editor", "app": "PCB Editor"}
         other = dict(window, pid=999998, number=2)
-        with patch.object(kr, "pick_editor", return_value=window), patch.object(ke.mac, "windows", return_value=[window, other]):
+        with patch.object(kr, "pick_editor", return_value=window), patch.object(ke.linux_screen, "windows", return_value=[window, other]):
             with self.assertRaises(ke.EditFailure) as caught:
                 ke.connect("999999")
         self.assertEqual(caught.exception.status, "which_editor")
@@ -283,9 +283,9 @@ class WhichEditor(unittest.TestCase):
 
 
 class Elsewhere(unittest.TestCase):
-    def test_refuses_off_the_mac(self):
-        if ke.mac.LOCAL:
-            self.skipTest("this is the Mac")
+    def test_refuses_off_linux(self):
+        if sys.platform.startswith("linux"):
+            self.skipTest("this is Linux")
         code, result = call(["list", "--texts"], None)
         self.assertEqual((code, result["status"]), (1, "bad_request"))
 

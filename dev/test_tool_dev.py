@@ -125,16 +125,16 @@ class ToolDevWorkflowTests(unittest.TestCase):
             fp_code = tool_actions.tool_code_fingerprint(root)
             self.assertNotEqual(fp0["digest"], fp_code["digest"])
 
-    def test_live_smoke_refuses_busy_mac_and_skips_when_no_ipc_changed(self) -> None:
+    def test_live_smoke_refuses_busy_linux_host_and_skips_when_no_ipc_changed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            with mock.patch.object(tool_actions, "check_mac_idle", return_value=(False, "4321 pcbnew demo-board")):
+            with mock.patch.object(tool_actions, "check_linux_idle", return_value=(False, "4321 pcbnew demo-board")):
                 res = tool_actions.run_live_smoke(root)
                 self.assertEqual(res["outcome"], "needs_lead")
                 self.assertIn("not idle", res["findings"][0])
 
             with (
-                mock.patch.object(tool_actions, "check_mac_idle", return_value=(True, "NONE_RUNNING")),
+                mock.patch.object(tool_actions, "check_linux_idle", return_value=(True, "NONE_RUNNING")),
                 mock.patch.object(tool_actions, "changed_ipc_routing_files", return_value=("v0.28.1", [])),
             ):
                 res = tool_actions.run_live_smoke(root)

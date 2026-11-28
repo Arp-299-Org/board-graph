@@ -13,7 +13,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = ROOT / "tools" / "kicad" / "kicad_semantic_snapshot.py"
 REGISTRY = ROOT / "scripts" / "kicad-script-modes.json"
-PREFLIGHT = ROOT / "scripts" / "kicad_preflight.ps1"
+RUNNER = ROOT / "scripts" / "kicad_runner.py"
 TARGET_SHA256 = "B1780DB3CEEFCCAB866E654A432BDCD5E4350DDB5C871A70E77D0017BB2A2499"
 
 APPROVED_IMPORTS = {
@@ -914,9 +914,8 @@ def preflight_compares_live_project_path(source: str) -> bool:
         fragment in source
         for fragment in (
             "project_path=",
-            "$liveProjectLine",
-            "$liveProject",
             "wrong_live_project",
+            "verify_live_project",
         )
     )
 
@@ -943,7 +942,7 @@ def main() -> int:
         raise AssertionError(f"snapshot registry mode must be exactly ['Live'], got {modes!r}")
     if "net.code" in source:
         raise AssertionError("snapshot must not emit or order by deprecated net.code")
-    if not preflight_compares_live_project_path(PREFLIGHT.read_text(encoding="utf-8")):
+    if not preflight_compares_live_project_path(RUNNER.read_text(encoding="utf-8")):
         raise AssertionError(
             "live preflight must compare the resolved project_path, not only the board filename"
         )

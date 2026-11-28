@@ -17,9 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 os.environ.pop("BOARD_GRAPH_BOARDS", None)  # each test here names its own repository, which holds its own list
 import boards  # noqa: E402
-import mac_keep_pace  # noqa: E402
 import run_board_checks  # noqa: E402
-from no_window import KWARGS as NO_WINDOW_KWARGS  # noqa: E402
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 TWO = {"first": "strip", "boards": {"strip": "board/board.json", "driver": "driver/board.json"}}
@@ -138,61 +136,6 @@ class ListTests(unittest.TestCase):
             self.assertTrue(str(caught.exception).startswith(boards.LIST), caught.exception)
 
 
-class KeepPaceTests(unittest.TestCase):
-    """The Mac's keep-pace run follows every listed board: a change to any board's cards or to the list rewrites
-    the views, and another board's PCB and schematic are reloaded in KiCad with that board's description."""
-
-    def test_one_board_is_as_it_was(self):
-        with tempfile.TemporaryDirectory() as folder:
-            graphs, reloaders = mac_keep_pace.every_board(pathlib.Path(folder))
-        self.assertEqual(graphs, {"tools/board_graph.json", boards.LIST})
-        self.assertEqual(reloaders, {mac_keep_pace.BOARD: ("the PCB Editor", "reload_board", None),
-                                     mac_keep_pace.SCHEMATIC: ("the Schematic Editor", "revert_schematic", None)})
-
-    def test_another_boards_files_are_followed_with_its_description(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = pathlib.Path(folder)
-            write(root / boards.LIST, json.dumps(TWO))
-            write(root / "board/board.json", json.dumps(description("board", "strip")))
-            write(root / "driver/board.json", json.dumps(description("driver", "driver")))
-            graphs, reloaders = mac_keep_pace.every_board(root)
-        self.assertEqual(graphs, {"tools/board_graph.json", "tools/board_graph.driver.json", boards.LIST})
-        self.assertEqual(reloaders["driver/driver.kicad_pcb"], ("the PCB Editor", "reload_board", "driver/board.json"))
-        self.assertEqual(reloaders["driver/driver.kicad_sch"],
-                         ("the Schematic Editor", "revert_schematic", "driver/board.json"))
-        self.assertIsNone(reloaders[mac_keep_pace.BOARD][2])
-
-    def test_a_pending_reload_of_another_board_is_given_its_description(self):
-        calls = []
-
-        class Machine:
-            def fetch(self):
-                return None
-
-            def standing(self):
-                return {"branch": "main", "head": "a" * 40, "target": "a" * 40, "ahead": 0, "behind": 0, "busy": None,
-                        "dirty": [], "incoming": []}
-
-            def open_in_kicad(self, paths):
-                return paths
-
-            def titles(self):
-                return ["driver — PCB Editor"]
-
-            def reload_board(self, description=None):
-                calls.append(description)
-                return True, "status=reloaded"
-
-        reloaders = dict(mac_keep_pace.RELOADERS,
-                         **{"driver/driver.kicad_pcb": ("the PCB Editor", "reload_board", "driver/board.json")})
-        previous = {"pending": [{"file": "driver/driver.kicad_pcb", "since": "t", "why": "changed"},
-                                {"file": mac_keep_pace.BOARD, "since": "t", "why": "changed"}]}
-        with mock.patch.object(mac_keep_pace, "RELOADERS", reloaders):
-            status = mac_keep_pace.keep_pace(Machine(), "hand", previous=previous)
-        self.assertEqual(calls, ["driver/board.json", None])
-        self.assertEqual((status["result"], status["pending"]), ("level", []))
-
-
 class BoardChecksTests(unittest.TestCase):
     """scripts/run_board_checks.py with several boards: the board named has its description checked and its
     result kept in its own database; with none named, nothing runs."""
@@ -274,26 +217,19 @@ class TwoBoardsTests(unittest.TestCase):
         (cls.root / "tools/board_graph.driver.json").write_bytes(graph)
         write(cls.root / boards.LIST, json.dumps(TWO, indent=2) + "\n")
         write(cls.root / "tools/board_graph_site.json", json.dumps({
-            "kicad_machine": {"ssh_host": "nobody@127.0.0.1", "ssh_key": str(cls.base / "no-such-key"),
-                              "checkout": cls.root.as_posix(), "steps": "~/no-steps",
-                              "editor_lock": "~/no-steps/EDITOR_BUSY.d", "worktree_prefix": "~/no-",
-                              "cache": "~/.cache/no-kicad", "disposable_copies": "/tmp/no-"},
-            "graph_page": {"address": "http://127.0.0.1:9", "launchd_label": "no.board-graph-page"},
+            "one_machine": True,
+            "graph_page": {"address": "http://127.0.0.1:9"},
             "state_database": "logs/board-graph/state.sqlite3"}))
         for folder, stem in (("board", "strip"), ("driver", "driver")):
             write(cls.root / folder / "board.json", json.dumps(description(folder, stem), indent=2) + "\n")
             write(cls.root / folder / f"{stem}.kicad_sch", "(kicad_sch (version 1))\n")
             write(cls.root / folder / f"{stem}.kicad_pro", "{}\n")
             write(cls.root / folder / "DECISIONS.md", f"# Decisions for {stem}\n")
-        # The driver script that reads the scratch repository as the KiCad machine reads its main checkout: each
-        # board's database as a file where the list puts it, with no SSH.
-        write(cls.root / "scripts/as_the_mac.py", "\n".join([
+        write(cls.root / "scripts/local_board.py", "\n".join([
             "import pathlib, sys",
             "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))",
             "import boards",
             "boards.take_argument()",
-            "import mac",
-            "mac.LOCAL = True",
             "import board_graph",
             "board_graph.PROGRAM = pathlib.Path(__file__).resolve()",
             "sys.exit(board_graph.main())", ""]))
@@ -320,15 +256,14 @@ class TwoBoardsTests(unittest.TestCase):
 
     @classmethod
     def git(cls, *args, cwd=None):
-        done = subprocess.run(["git", *args], cwd=str(cwd or cls.root), capture_output=True, env=cls.env,
-                              **NO_WINDOW_KWARGS)
+        done = subprocess.run(["git", *args], cwd=str(cwd or cls.root), capture_output=True, env=cls.env)
         assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
         return done.stdout.decode("utf-8", "replace")
 
     @classmethod
     def script(cls, name, *argv, stdin=None, env=None):
         done = subprocess.run([sys.executable, str(cls.root / "scripts" / name), *argv], cwd=str(cls.root),
-                              input=stdin, capture_output=True, env=dict(cls.env, **(env or {})), **NO_WINDOW_KWARGS)
+                              input=stdin, capture_output=True, env=dict(cls.env, **(env or {})))
         return (done.returncode, done.stdout.decode("utf-8", "replace").replace("\r\n", "\n"),
                 done.stderr.decode("utf-8", "replace").replace("\r\n", "\n"))
 
@@ -379,24 +314,24 @@ class TwoBoardsTests(unittest.TestCase):
                              [f"{folder}/{stem}.kicad_pro", f"{folder}/{stem}.kicad_sch"])
 
     def test_where_with_no_board_named_shows_every_boards_position(self):
-        code, out, err = self.script("as_the_mac.py", "where")
+        code, out, err = self.script("local_board.py", "where")
         self.assertEqual(code, 0, err)
         strip, driver = out.split("Board driver, driver/board.json:\n")
         self.assertTrue(strip.startswith("Board strip, board/board.json:\n"), strip[:200])
         self.assertIn("Board: between Decisions and Constraints (agent)", strip)
         self.assertIn("Board: between Inventory and Decisions (owner)", driver)
-        self.assertIn(f"State: {self.states['strip']}, the board strip's database, on this Mac", strip)
-        self.assertIn(f"State: {self.states['driver']}, the board driver's database, on this Mac", driver)
+        self.assertIn(f"State: {self.states['strip']}, the board strip's database", strip)
+        self.assertIn(f"State: {self.states['driver']}, the board driver's database", driver)
         # What a person is told to run names the board.
-        self.assertIn("py -3 scripts/board_graph.py --board driver next", self.script(
-            "as_the_mac.py", "--board", "driver", "brief", "decisions")[1])
-        code, out, err = self.script("as_the_mac.py", "where", "--json")
+        self.assertIn("board_graph.py --board driver next", self.script(
+            "local_board.py", "--board", "driver", "brief", "decisions")[1])
+        code, out, err = self.script("local_board.py", "where", "--json")
         self.assertEqual(code, 0, err)
         found = {item["name"]: item for item in json.loads(out)["boards"]}
         self.assertEqual({name: (item["description"], item["where"]["tracks"][0]["position"])
                           for name, item in found.items()},
                          {"strip": ("board/board.json", "constraints"), "driver": ("driver/board.json", "decisions")})
-        one = self.script("as_the_mac.py", "where", "--board", "driver")[1]  # after the command's name too
+        one = self.script("local_board.py", "where", "--board", "driver")[1]  # after the command's name too
         self.assertIn("between Inventory and Decisions", one)
         self.assertNotIn("Board strip", one)
 
@@ -408,7 +343,7 @@ class TwoBoardsTests(unittest.TestCase):
             self.assertEqual((code, out), (2, ""), argv)
             command = argv[-1] if argv[0].startswith("--") else argv[0]
             self.assertEqual(err, f"{command}: this repository has 2 boards (strip, driver); name the one this is "
-                                  f"for, e.g. py -3 scripts/board_graph.py --board strip {command}\n")
+                                  f"for, e.g. board-graph --board strip {command}\n")
         self.assertEqual(self.rows("driver"), [("inventory", "pass", "decisions")])
         code, _, err = self.script("board_graph.py", "--board", "strap", "where")
         self.assertEqual((code, err), (2, f"no board 'strap' here: {boards.LIST} lists strip, driver\n"))
@@ -428,7 +363,7 @@ class TwoBoardsTests(unittest.TestCase):
     def test_a_board_the_list_does_not_name_cannot_write_the_first_boards_position(self):
         write(self.root / "tmp/board.json", json.dumps(description("tmp", "scratch")))
         self.addCleanup(shutil.rmtree, self.root / "tmp")
-        code, out, err = self.script("as_the_mac.py", "where", env={boards.ENV: "tmp/board.json"})
+        code, out, err = self.script("local_board.py", "where", env={boards.ENV: "tmp/board.json"})
         self.assertEqual((code, out), (2, ""))
         self.assertEqual(err, f"where: tmp/board.json is not a board {boards.LIST} lists (strip, driver); list it "
                               "there, or name a scratch database with --state\n")
@@ -438,48 +373,35 @@ class TwoBoardsTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn(f"State: {scratch}, named by --state", out)
 
-    def test_the_mac_is_told_which_board_and_keeps_each_boards_database_apart(self):
-        # As a computer that is not the Mac sees it, wherever the test runs: on the Mac, place() names a file.
-        probe = ("import mac; mac.LOCAL = False; "
-                 "import json, board_graph; print(json.dumps([board_graph.CHOSEN.name, board_graph.SERVE, "
-                 "board_graph.place(environ={})['path'], board_graph.RECORDS_IN, board_graph.VIEW_IN, "
+    def test_each_board_keeps_its_own_database_and_folders_apart(self):
+        probe = ("import json, pathlib, board_graph; print(json.dumps([board_graph.CHOSEN.name, "
+                 "pathlib.Path(board_graph.place(environ={})['path']).resolve().relative_to(board_graph.ROOT.resolve()).as_posix(), "
+                 "board_graph.RECORDS_IN, board_graph.VIEW_IN, "
                  "str(board_graph.GRAPH.relative_to(board_graph.ROOT).as_posix())]))")
         found = {}
         for name, env in (("none", {}), ("strip", {boards.ENV: "board/board.json"}),
                           ("driver", {boards.ENV: "driver/board.json"})):
             done = subprocess.run([sys.executable, "-c", probe], cwd=str(self.root / "scripts"), capture_output=True,
-                                  env=dict(self.env, **env), **NO_WINDOW_KWARGS)
+                                  env=dict(self.env, **env))
             self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
             found[name] = json.loads(done.stdout)
-        checkout = self.root.as_posix()
-        strip = ["strip", f"cd {checkout} && exec python3 scripts/board_graph.py serve",
-                 f"nobody@127.0.0.1:{checkout}/logs/board-graph/state.sqlite3", "tools/board_graph_records",
+        strip = ["strip", "logs/board-graph/state.sqlite3", "tools/board_graph_records",
                  "tools/board_graph_view", "tools/board_graph.json"]
-        self.assertEqual(found["none"], strip)  # none named: the first board, reached as a one-board repository is
+        self.assertEqual(found["none"], strip)
         self.assertEqual(found["strip"], strip)
         self.assertEqual(found["driver"], [
-            "driver", f"cd {checkout} && exec python3 scripts/board_graph.py --board driver serve",
-            f"nobody@127.0.0.1:{checkout}/logs/board-graph/driver/state.sqlite3", "tools/board_graph_records.driver",
+            "driver", "logs/board-graph/driver/state.sqlite3", "tools/board_graph_records.driver",
             "tools/board_graph_view/boards/driver", "tools/board_graph.driver.json"])
-        # What the Mac runs for that command: serve answers from the board's own database.
-        request = json.dumps({"op": "read", "args": {}, "graph": None}).encode("utf-8")
-        for board, argv, count in (("driver", ["--board", "driver", "serve"], 1), ("strip", ["serve"], 2)):
-            code, out, err = self.script("as_the_mac.py", *argv, stdin=request)
-            self.assertEqual(code, 0, err)
-            copy = self.base / f"copy-{board}.sqlite3"
-            copy.write_bytes(__import__("base64").b64decode(json.loads(out)["copy"]))
-            with contextlib.closing(sqlite3.connect(str(copy))) as db:
-                self.assertEqual(db.execute("SELECT COUNT(*) FROM transitions").fetchone()[0], count, board)
 
     def test_the_page_has_a_view_for_each_board_that_names_the_boards(self):
-        code, out, err = self.script("as_the_mac.py", "--board", "driver", "where")  # a read on the Mac
+        code, out, err = self.script("local_board.py", "--board", "driver", "where")
         self.assertEqual(code, 0, err)
-        probe = ("import mac; mac.LOCAL = True; import board_graph, board_graph_view as v; "
+        probe = ("import board_graph, board_graph_view as v; "
                  "state = board_graph.open_state(board_graph.place(), board_graph.RECORDS); "
                  "v.quick_snapshot(board_graph.Graph(), state, board_graph.place()['view'])")
         for env in ({boards.ENV: "board/board.json"}, {boards.ENV: "driver/board.json"}):
             done = subprocess.run([sys.executable, "-c", probe], cwd=str(self.root / "scripts"), capture_output=True,
-                                  env=dict(self.env, **env), **NO_WINDOW_KWARGS)
+                                  env=dict(self.env, **env))
             self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
         views = {name: json.loads((self.root / folder / "view.json").read_text(encoding="utf-8"))
                  for name, folder in (("strip", "tools/board_graph_view"),

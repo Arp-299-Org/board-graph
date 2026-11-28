@@ -62,8 +62,8 @@ import board_description  # noqa: E402
 import boards  # noqa: E402
 import routing_evidence  # noqa: E402
 
-# What the checks read besides the board's own files. kicad_preflight.ps1 loads invoke_console.ps1.
-GENERAL_INPUTS = ("scripts/kicad", "scripts/invoke_console.ps1", "scripts/validate_board.py",
+# What the checks read besides the board's own files.
+GENERAL_INPUTS = ("scripts/kicad", "scripts/kicad_runner.py", "scripts/validate_board.py",
                   "scripts/board_manual_joints.py", "scripts/board_description.py", "scripts/board_copper_origin.py",
                   "scripts/routing_evidence.py", "tools/kicad/", ".github/workflows/validate.yml")
 
@@ -96,19 +96,12 @@ REFILL_INPUTS = (".kicad_pcb", ".kicad_pro", ".kicad_dru", "-lib-table", ".prett
 
 
 def run(command: list[str]) -> subprocess.CompletedProcess[str]:
-    """A console child that never opens a window on Windows (see invoke_kicad_cli.py)."""
-    options: dict = {}
-    if sys.platform == "win32":
-        startup = subprocess.STARTUPINFO()
-        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startup.wShowWindow = subprocess.SW_HIDE
-        options.update(startupinfo=startup, creationflags=subprocess.CREATE_NO_WINDOW,
-                       stdin=subprocess.DEVNULL)
+    """Run a child command inside ROOT with external project env when needed."""
     env = None
     if tool_paths.is_external():
         env = dict(os.environ)
         env[tool_paths.ENV] = str(ROOT)
-    return subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True, check=False, env=env, **options)
+    return subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True, check=False, env=env)
 
 
 _PREFLIGHT_LOCK = threading.Lock()
@@ -164,26 +157,6 @@ def _resolve_offline_script(script: str) -> pathlib.Path:
     return script_path
 
 
-def _check_windows_remote_guard() -> None:
-    if sys.platform != "win32":
-        return
-    site_env = os.environ.get("BOARD_GRAPH_SITE")
-    site_file = pathlib.Path(site_env) if site_env else (ROOT / "tools" / "board_graph_site.json")
-    if not site_file.is_file():
-        return
-    try:
-        site_data = json.loads(site_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    if isinstance(site_data, dict) and site_data.get("one_machine") is not True:
-        ssh_host = (site_data.get("kicad_machine") or {}).get("ssh_host")
-        if ssh_host:
-            raise ValueError(
-                f"Refusing local Windows Offline KiCad Python while a remote KiCad machine ({ssh_host}) "
-                f"is configured in {site_file}."
-            )
-
-
 def _ensure_offline_preflight(kicad_python: str) -> None:
     project_dir = (ROOT / PROJECT).resolve()
     try:
@@ -226,7 +199,6 @@ def kicad_offline(script: str, *script_args: object) -> subprocess.CompletedProc
     """Run a registered Offline pcbnew script directly on KiCad's Python after once-per-process preflight."""
     try:
         script_path = _resolve_offline_script(script)
-        _check_windows_remote_guard()
         kicad_python = os.environ.get("KICAD_PYTHON") or str(kicad_install.KICAD_PYTHON)
         _ensure_offline_preflight(kicad_python)
     except (OSError, ValueError) as error:

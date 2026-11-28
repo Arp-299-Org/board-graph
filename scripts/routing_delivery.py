@@ -5,7 +5,6 @@ import json
 import subprocess
 import tempfile
 
-from no_window import KWARGS
 from workflow_history import payload, publish
 
 
@@ -14,7 +13,7 @@ class DeliveryError(ValueError):
 
 
 def git(root, *args):
-    result = subprocess.run(["git", *args], cwd=root, capture_output=True, **KWARGS)
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True)
     if result.returncode:
         raise DeliveryError(result.stderr.decode("utf-8", "replace").strip() or f"git {args[0]} failed")
     return result.stdout.decode("utf-8").strip()

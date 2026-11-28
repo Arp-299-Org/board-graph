@@ -74,21 +74,21 @@ def still_open(earlier: list, answer: str) -> list:
     return carried + [line.strip() for line in answer.splitlines() if line.strip().startswith("MUST FIX") and line.strip() not in carried]
 
 
-ROUTING_MODES = ("interactive", "ipc", "hybrid")
-LEGACY_ROUTING_MODES = ("autoroute",)
-DEFAULT_ROUTING_MODE = "hybrid"
+ROUTING_MODES = ("ipc",)
+LEGACY_ROUTING_MODES = ("autoroute", "interactive", "hybrid")
+DEFAULT_ROUTING_MODE = "ipc"
 
 
 def parse_task_mode(text: str) -> str | None:
-    """Parse an optional Mode: interactive|ipc|hybrid header line."""
+    """Parse an optional Mode: ipc header line."""
     mode_lines = [line.strip() for line in text.splitlines() if line.strip().lower().startswith("mode:")]
     if not mode_lines:
         return None
     if len(mode_lines) > 1:
-        raise ValueError("Use Mode: interactive|ipc|hybrid at most once")
+        raise ValueError("Use Mode: ipc at most once")
     value = mode_lines[0].split(":", 1)[1].strip().lower()
     if value not in ROUTING_MODES:
-        raise ValueError(f"Unsupported routing mode {value!r}; use one of: {', '.join(ROUTING_MODES)}")
+        raise ValueError(f"Unsupported routing mode {value!r}; use Mode: ipc (interactive/hybrid were removed in 0.43.0)")
     return value
 
 

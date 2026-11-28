@@ -25,7 +25,7 @@ ROUTE_QUALITY_SUMMARY = (
     "When `Pad exits: centered` is set, cross each facing short edge at its center within 0.02 mm offset and 1 deg perpendicular."
 )
 
-PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Mac (pid {pid}) — do not probe status at startup.
+PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Linux VM (pid {pid}) — do not probe status at startup.
 
 {task}
 
@@ -33,16 +33,15 @@ The board file is locked. The only way to change the board is in that open edito
 
 You have no general shell here, whatever the recipe says. You can read files, and run these from the folder you are in, each as its own command with no `cd`:
 - date
-- {python} {scripts_prefix}/kicad_lay.py (in ipc or hybrid mode)
-- {python} {scripts_prefix}/kicad_route.py (in interactive or hybrid mode)
+- {python} {scripts_prefix}/kicad_lay.py
 - {python} {scripts_prefix}/kicad_edit.py list, delete or move-via
 - {mac_legacy_line}
 
 {copper_tools}
 
-At {deadline} on the Mac, finish or cancel the current gesture, leave KiCad idle and return for inspection. Check the time with date. Do not start another edit after the handoff time.
+At {deadline}, leave KiCad idle and return for inspection. Check the time with date. Do not start another edit after the handoff time.
 
-Before you stop, look at what you did with `mac.py look`, and fix what is plainly wrong, such as a needless detour or corner, or a track that now bends badly. The script then runs the design check, route quality and the electrical audit, and another agent reviews the result.{board_context}{recipe}"""
+Before you stop, look at what you did with `linux_screen.py look`, and fix what is plainly wrong, such as a needless detour or corner, or a track that now bends badly. The script then runs the design check, route quality and the electrical audit, and another agent reviews the result.{board_context}{recipe}"""
 
 RECIPE_TAIL = """
 
@@ -52,9 +51,9 @@ The routing recipe{whose} follows. Where it says `py -3`, run {python}.
 
 BACK = """{what}
 
-It is {now}. In {seconds} seconds, at {deadline}, finish or cancel the current gesture and return with KiCad idle.
+It is {now}. In {seconds} seconds, at {deadline}, finish and return with KiCad idle.
 
-Keep going. Use what you have not tried yet: `--mode shove` pushes other nets' tracks aside, a route may take several vias and `--through` corners, it may leave a pad in the other direction, a via or track can be dragged with `D`, and Command-Z undoes your last step in the editor."""
+Keep going. Inspect the geometry brief and exact `kicad_lay.py` failure details, adjust your `"steps"` waypoints, layer, or via positions, and re-check with `linux_screen.py look`."""
 
 REVIEW = """A routing agent changed {board} in KiCad. Its task: {task}
 
@@ -77,7 +76,7 @@ An earlier review of this step found these, word for word, and the agent was sen
 Check each one in the pictures and the table: it names its places and nets. Answer each first, one line each with its number: FIXED 1: what you see now, or STILL OPEN 1: what you see. One you do not call FIXED stays open. Do not repeat one as a new finding.
 """
 
-CODEX_PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Mac (pid {pid}) — do not call kicad_ipc_status.py at startup.
+CODEX_PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Linux VM (pid {pid}) — do not call kicad_ipc_status.py at startup.
 
 {task}
 
@@ -87,13 +86,13 @@ The board file is locked. The only way to change the board is in that open edito
 Use the right tool for each job:
 {copper_tools}
 - Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --pid {pid}` (`list`, `delete`, `move-via`). It never creates copper.
-- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/mac.py look "PCB Editor"` and call `view_image` on the `mac.py look` PNG (and `kicad_route.py`'s `picture` when used). Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `mac.py look` after your last edit is sent back.
+- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` and call `view_image` on the PNG it prints. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `linux_screen.py look` after your last edit is sent back.
 {mac_gui_line}
-- KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` (or press Escape twice) before handoff if you used interactive/GUI tools or are recovering from a busy error.
+- KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` before handoff if you are recovering from a busy error.
 
-At {deadline} on the Mac, finish or cancel the current gesture, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
+At {deadline}, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
 
-GEMINI_PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Mac (pid {pid}) — do not call kicad_ipc_status.py at startup.
+GEMINI_PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Linux VM (pid {pid}) — do not call kicad_ipc_status.py at startup.
 
 {task}
 
@@ -103,12 +102,12 @@ The board file is locked. The only way to change the board is in that open edito
 Use the right tool for each job:
 {copper_tools}
 - Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --pid {pid}` (`list`, `delete`, `move-via`). It never creates copper.
-- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/mac.py look "PCB Editor"` and inspect the `mac.py look` PNG (and `kicad_route.py`'s `picture` when used) using `read_file`. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `mac.py look` after your last edit is sent back.
+- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` and inspect the PNG it prints using `read_file`. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `linux_screen.py look` after your last edit is sent back.
+- Pass `BypassSandbox: true` when calling `run_command` to reach live KiCad IPC or X11 windows.
 {mac_gui_line}
-- KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` (or press Escape twice) before handoff if you used interactive/GUI tools or are recovering from a busy error.
-- Mac KiCad IPC (`kicad_lay.py`, `kicad_route.py`, `kicad_edit.py`, `kicad_ipc_status.py`) and GUI screen capture (`mac.py`) require host IPC/WindowServer access outside the terminal sandbox; run them with `BypassSandbox: true` on the first call rather than retrying from inside the sandbox.
+- KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` before handoff if you are recovering from a busy error.
 
-At {deadline} on the Mac, finish or cancel the current gesture, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
+At {deadline}, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
 
 LOOK_ONLY_RETRY_PROMPT = (
     "The editor already holds your completed edits on `{path}` (PID {pid}).\n"
@@ -132,15 +131,17 @@ def _facade():
 def allowed_tools(mode: str, *, python: str | None = None, scripts_prefix: str | None = None) -> list:
     py = python if python is not None else getattr(_facade(), "PYTHON", PYTHON)
     sp = scripts_prefix if scripts_prefix is not None else getattr(_facade(), "SCRIPTS_PREFIX", SCRIPTS_PREFIX)
-    base = ["Read", "Glob", "Grep", "Skill", "Bash(date:*)", f"Bash({py} {sp}/kicad_edit.py:*)"]
-    if mode in ("ipc", "hybrid"):
-        base.append(f"Bash({py} {sp}/kicad_lay.py:*)")
-    if mode in ("interactive", "hybrid"):
-        base.append(f"Bash({py} {sp}/kicad_route.py:*)")
-        mac_cmds = ("look", "windows", "menus", "menu", "keys", "type", "mouse")
-    else:
-        mac_cmds = ("look", "windows")
-    return [*base, *(f"Bash({py} {sp}/mac.py {cmd}:*)" for cmd in mac_cmds)]
+    return [
+        "Read",
+        "Glob",
+        "Grep",
+        "Skill",
+        "Bash(date:*)",
+        f"Bash({py} {sp}/kicad_edit.py:*)",
+        f"Bash({py} {sp}/kicad_lay.py:*)",
+        f"Bash({py} {sp}/linux_screen.py look:*)",
+        f"Bash({py} {sp}/linux_screen.py windows:*)",
+    ]
 
 
 def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bool = False) -> str:
@@ -174,43 +175,15 @@ def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bo
 
 
 def mode_guidance(mode: str, python: str, scripts_prefix: str, pid: int, *, centered: bool = False) -> str:
-    if mode == "ipc":
-        return (
-            f"- Routing mode is `ipc` (checked atomic IPC only). Lay clean 45-degree copper chunks atomically with "
-            f"`{python} {scripts_prefix}/kicad_lay.py --pid {pid} batch --json '...'` or `--stdin <<'EOF' ... EOF` (or `route ...`). "
-            "NEVER call `write_file` or write scratch JSON files (`--file`), NEVER invoke `kicad_route.py`, `kicad_hover_key.py`, "
-            "`mac.py type`, `mac.py mouse`, editing menus, or routing/editing hotkeys in `ipc` mode, never call `create_items` directly, "
-            "never write temporary Python wrapper scripts, and never edit `.kicad_pcb` directly. For visual framing you may use "
-            "`mac.py look`, `mac.py windows`, `mac.py menu \"PCB Editor\" \"View\" \"Zoom to Fit\"`, or view-only keys (`Home`, `pageup`, `pagedown`). "
-            "If `kicad_lay.py` refuses a batch (`obstacle_collision`, `route_quality`, or DRC), read the exact collision/coordinates, "
-            "adjust your `\"steps\"` waypoints, layer, or via positions, and retry within your time window; "
-            "only stop for `needs_lead` if no legal path exists after adjusting geometry or if the tool itself crashes.\n"
-            f"{_ipc_cheat_sheet(python, scripts_prefix, pid, centered=centered)}\n"
-            f"  {ROUTE_QUALITY_SUMMARY}"
-        )
-    if mode == "interactive":
-        return (
-            f"- Routing mode is `interactive` (GUI Push-and-Shove only). Lay copper ONLY through KiCad's real "
-            f"interactive router: `{python} {scripts_prefix}/kicad_route.py` directly (pass `--pid {pid}`, and `--width MM`, "
-            "`--width-at X,Y,MM` for a mid-route neck-down or width switch, `--through X,Y`, `--via X,Y`, `--layer`, "
-            f"`--mode shove` as needed), or GUI `X` via `{scripts_prefix}/mac.py` / `{scripts_prefix}/kicad_hover_key.py`. "
-            "NEVER invoke `kicad_lay.py`, raw `create_items`, temporary Python wrapper scripts, or direct `.kicad_pcb` "
-            "edits, and never change KiCad's global Preferences (such as grid snap). If "
-            f"`{scripts_prefix}/kicad_route.py` refuses a route, adjust your waypoints, layer, or mode and retry within "
-            "your time window; only stop for `needs_lead` if no legal path exists after adjusting geometry or if the tool itself crashes.\n"
-            f"  {ROUTE_QUALITY_SUMMARY}"
-        )
     return (
-        f"- Routing mode is `hybrid`: use the right checked tool for each region:\n"
-        f"  * Clean open channels, parallel buses, and straight pad-to-pad runs: lay atomic checked 45-degree chunks with "
-        f"`{python} {scripts_prefix}/kicad_lay.py --pid {pid} batch --json '...'` or `--stdin <<'EOF' ... EOF` (or `route ...`; "
-        "never call `write_file` or create scratch files).\n"
-        f"  * Dense spots, shoving existing copper, or surgical rework: use KiCad's interactive router "
-        f"`{python} {scripts_prefix}/kicad_route.py` directly (pass `--pid {pid}`, and `--width MM`, `--width-at X,Y,MM`, "
-        f"`--through X,Y`, `--via X,Y`, `--layer`, `--mode shove` as needed), or GUI `X` via `{scripts_prefix}/mac.py` / "
-        f"`{scripts_prefix}/kicad_hover_key.py`.\n"
-        "  * NEVER write temporary Python wrapper scripts importing `kipy`/`pcbnew`/`kicad_lay`/`kicad_route`, never call "
-        "raw `create_items` outside `kicad_lay.py`, never edit `.kicad_pcb` directly, and never change KiCad Preferences.\n"
+        f"- Routing mode is `ipc` (checked atomic IPC only). Lay clean 45-degree copper chunks atomically with "
+        f"`{python} {scripts_prefix}/kicad_lay.py --pid {pid} batch --json '...'` or `--stdin <<'EOF' ... EOF` (or `route ...`). "
+        "NEVER call `write_file` or write scratch JSON files (`--file`), NEVER write temporary Python wrapper scripts, "
+        "never call `create_items` directly, and never edit `.kicad_pcb` directly. For visual inspection use "
+        f"`{python} {scripts_prefix}/linux_screen.py look \"PCB Editor\"` and `linux_screen.py windows`. "
+        "If `kicad_lay.py` refuses a batch (`obstacle_collision`, `route_quality`, or DRC), read the exact collision/coordinates, "
+        "adjust your `\"steps\"` waypoints, layer, or via positions, and retry within your time window; "
+        "only stop for `needs_lead` if no legal path exists after adjusting geometry or if the tool itself crashes.\n"
         f"{_ipc_cheat_sheet(python, scripts_prefix, pid, centered=centered)}\n"
         f"  {ROUTE_QUALITY_SUMMARY}"
     )
@@ -282,20 +255,11 @@ def review_reading() -> dict:
 
 
 def _mac_prompt_lines(mode: str, python: str, scripts_prefix: str) -> tuple[str, str]:
-    if mode == "ipc":
-        managed = (
-            f'- Viewport inspection when needed (`{python} {scripts_prefix}/mac.py look "PCB Editor"` is required after your last edit; '
-            f'you may use `{python} {scripts_prefix}/mac.py menu "PCB Editor" "View" "Zoom to Fit"` or view-only keys '
-            '`Home` / `pageup` / `pagedown` for framing; NEVER use `kicad_hover_key.py`, `type`, `mouse`, editing hotkeys, or non-View menus in `ipc` mode).'
-        )
-        legacy = f'{python} {scripts_prefix}/mac.py look, windows, or menu "PCB Editor" View ...'
-        return managed, legacy
     managed = (
-        f'- GUI dialogs when needed in interactive/hybrid mode (e.g. `E` Track Properties, `D` drag, `Q` dimensions): '
-        f'`{python} {scripts_prefix}/kicad_hover_key.py` and `{python} {scripts_prefix}/mac.py` '
-        '(`look`, `windows`, `menus`, `menu`, `keys`, `type`, `mouse`).'
+        f'- Viewport inspection when needed (`{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` is required after your last edit; '
+        f'`{python} {scripts_prefix}/linux_screen.py windows` lists open windows).'
     )
-    legacy = f'{python} {scripts_prefix}/mac.py look, windows, menus, menu, keys, type or mouse'
+    legacy = f'{python} {scripts_prefix}/linux_screen.py look or windows'
     return managed, legacy
 
 

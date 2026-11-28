@@ -37,26 +37,21 @@ def _facade():
 
 
 def screen_locked() -> bool:
-    """A locked screen takes every window away from the agent, and nothing here can unlock it."""
-    if sys.platform.startswith("linux"):
-        return False
-    f = _facade()
-    found = f.subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True).stdout
-    return bool(re.search(r'CGSSessionScreenIsLocked"?\s*=\s*Yes', found))
+    """Xvfb on Linux has no screen lock."""
+    return False
 
 
 def is_locked(path: pathlib.Path) -> bool:
     """Whether the board file is locked against editor writes."""
-    st = path.stat()
-    if sys.platform == "darwin":
-        return bool(getattr(st, "st_flags", 0))
-    return not bool(st.st_mode & 0o200)
+    return not bool(path.stat().st_mode & 0o200)
 
 
-def _picture_linux(f, pid: int, out: pathlib.Path, board_name=None) -> None:
+def picture_of_editor(pid: int, out: pathlib.Path, board_name=None) -> None:
+    """The screen with this editor in front: another window on top would hide the board from a reviewer."""
+    f = _facade()
     if board_name:
-        import mac
-        windows = [w for w in mac.windows() if w["pid"] == pid and mac.pcb_window_title(w["title"], board_name)]
+        import linux_screen
+        windows = [w for w in linux_screen.windows() if w["pid"] == pid and linux_screen.pcb_window_title(w["title"], board_name)]
         if len(windows) != 1 or f.screen_locked():
             raise RuntimeError(f"cannot capture one unlocked PCB Editor window for {board_name}")
         wid = str(windows[0]["number"])
@@ -68,33 +63,6 @@ def _picture_linux(f, pid: int, out: pathlib.Path, board_name=None) -> None:
                 raise ValueError(f"invalid editor capture: {out.name}")
         return
     f.subprocess.run(["import", "-window", "root", str(out)], check=False)
-
-
-def picture_of_editor(pid: int, out: pathlib.Path, board_name=None) -> None:
-    """The screen with this editor in front: another window on top would hide the board from a reviewer."""
-    f = _facade()
-    if sys.platform.startswith("linux"):
-        _picture_linux(f, pid, out, board_name)
-        return
-    if board_name:
-        import mac
-        windows = [w for w in mac.windows() if w["pid"] == pid and mac.pcb_window_title(w["title"], board_name)]
-        if len(windows) != 1 or f.screen_locked():
-            raise RuntimeError(f"cannot capture one unlocked PCB Editor window for {board_name}")
-        # macOS can show a newly launched editor while a windowless application still owns keyboard focus.
-        mac.osascript(f'tell application "System Events" to set frontmost of {mac.process(str(pid))} to true')
-        f.time.sleep(0.4)
-        f.subprocess.run(["screencapture", "-x", "-l", str(windows[0]["number"]), str(out)], check=True)
-        with out.open("rb") as image:
-            if image.read(8) != b"\x89PNG\r\n\x1a\n":
-                raise ValueError(f"invalid editor capture: {out.name}")
-        return
-    f.subprocess.run(
-        ["osascript", "-e", f'tell application "System Events" to set frontmost of (first process whose unix id is {pid}) to true'],
-        capture_output=True, check=False,
-    )
-    f.time.sleep(1)
-    f.subprocess.run(["screencapture", "-x", str(out)], check=False)
 
 
 def layer_pictures(socket: str, pid: int, folder: pathlib.Path, tag: str, board_name=None, extra_layers=()) -> list:
@@ -129,12 +97,8 @@ def sha(path: pathlib.Path) -> str:
 
 
 def lock(path: pathlib.Path, locked: bool) -> None:
-    f = _facade()
-    if sys.platform.startswith("linux"):
-        mode = path.stat().st_mode
-        os.chmod(path, (mode & ~0o222) if locked else (mode | 0o200))
-        return
-    f.subprocess.run(["chflags", "uchg" if locked else "nouchg", str(path)], check=True)
+    mode = path.stat().st_mode
+    os.chmod(path, (mode & ~0o222) if locked else (mode | 0o200))
 
 
 def board_path(project_path: str, board_filename: str) -> pathlib.Path:
@@ -176,12 +140,12 @@ def running_editors(pgrep_lines: str) -> list:
 
 
 def refuse_if_editor_running() -> None:
-    """The Mac's editor has one user at a time: never open a second beside another session's."""
+    """One PCB Editor per VM session at a time: never open a second beside an active session."""
     f = _facade()
     found = f.running_editors(f.subprocess.run(["pgrep", "-lf", "pcbnew"], capture_output=True, text=True).stdout)
     if found:
-        raise SystemExit(f"a PCB Editor is already running on this Mac (pid {', '.join(map(str, found))}), and the editor has one "
-                         "user at a time: nothing was opened and nothing ran")
+        raise SystemExit(f"a PCB Editor is already running (pid {', '.join(map(str, found))}), and the editor has one "
+                         "session at a time: nothing was opened and nothing ran")
 
 
 def open_editor(path: pathlib.Path) -> tuple:
@@ -267,7 +231,7 @@ def not_idle(proc, socket: str, path: pathlib.Path) -> str:
     """Why the editor cannot take the next step, or "" when it is idle and clean and holds this board."""
     from kipy import KiCad
     import kicad_reload_board
-    import mac
+    import linux_screen
     f = _facade()
     if proc.poll() is not None:
         return "the editor has closed"
@@ -289,7 +253,7 @@ def not_idle(proc, socket: str, path: pathlib.Path) -> str:
     accepted_titles = {board_title, f"{path.stem} - PCB Editor"}
     if any(title.startswith("*") for title in titles):
         return f"the editor has unsaved edits: {titles}"
-    if sum(mac.pcb_window_title(title, path.stem) for title in titles) != 1:
+    if sum(linux_screen.pcb_window_title(title, path.stem) for title in titles) != 1:
         return f"the board's window was not found by its title {board_title!r} exactly once among {titles}"
     if len(titles) > 1:
         return f"another window of the editor is open: {[title for title in titles if title not in accepted_titles]}"

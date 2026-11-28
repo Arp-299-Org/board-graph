@@ -19,7 +19,6 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import tool_paths  # noqa: E402
-from no_window import KWARGS as NO_WINDOW  # noqa: E402
 
 TOOL_GRAPH_REL = pathlib.PurePosixPath("dev/tool_graph.json")
 HEAL_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -336,7 +335,6 @@ def refresh_project_view(project_root: pathlib.Path | None = None, tool_root: pa
         capture_output=True,
         text=True,
         check=False,
-        **NO_WINDOW,
     )
 
 
@@ -364,7 +362,6 @@ def _run_tool_dev(args: list[str], *, tool_root: pathlib.Path, project_root: pat
         cwd=str(tool_root),
         env=env,
         check=False,
-        **NO_WINDOW,
     )
     if done.returncode == 0 and args and args[0] == "record":
         _sync_board_project_agents(tool_root, project_root)
