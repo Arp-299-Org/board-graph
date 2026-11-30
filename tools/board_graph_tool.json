@@ -143,7 +143,7 @@
     "scripts/validate_board.py": "96c10345695beaab30d6b34904fa79777436d1cb7efb14e23e6e98591b3f9a6a",
     "scripts/workflow_history.py": "096e7c6ef324b529879daf17d17826a3013e778a912ad795c879aff301c95c9a",
     "tools/board_graph_view/.gitignore": "0627000d8b3230e02fdacfefce4015354e15eb9ebc27029c0cc777419143db6d",
-    "tools/board_graph_view/index.html": "a3426c19048e1439ef9c4d3815c806cd9cfc946d1a9be3e2a4af24d065144997",
+    "tools/board_graph_view/index.html": "7f29d6eccb11d1b0e39171e881cd99905423ea79c2767c1edbc061d776a39623",
     "tools/kicad/check_track_craft.py": "7c9650e9c24532e8694ae5a55b863b66213e867c4965b361b6a63bc74ea82c11",
     "tools/kicad/create_disposable_project_copy.py": "f7a57c7450b174fc79c51de8430d246e1a7569a4fbbe40271a44e67eddc53106",
     "tools/kicad/invoke_kicad_cli.py": "45fe0c038a7a96e845d3fab4fe8edeaa4b41e629aef7f5b9dfbd9e9e92889c8d",

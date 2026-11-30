@@ -584,7 +584,7 @@
     const transitions = boardTrack.transitions || [];
     const last = transitions[transitions.length - 1];
     const th = view.tool_heal;
-    const healActive = !!(th && (th.active || th.gate_ok === false));
+    const healActive = !!(th && ((th.active && !th.done) || th.gate_ok === false));
     const healPill = $('heal-pill');
     if (healActive) {
       healPill.style.display = 'inline-flex';
@@ -609,7 +609,7 @@
 
   function renderHealBanner(th) {
     const el = $('heal-banner');
-    if (!th || (!th.active && th.gate_ok !== false)) {
+    if (!th || ((!th.active || th.done) && th.gate_ok !== false)) {
       el.style.display = 'none';
       el.innerHTML = '';
       return;
