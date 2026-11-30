@@ -560,6 +560,10 @@ class DenseBoardIntegrationTests(unittest.TestCase):
         self.bundle = build_dense_board_bundle(self.root)
 
     def test_bounded_ipc_rpc_counts_on_20_route_batch_and_unconnected_rollback(self) -> None:
+        from unittest import mock
+        p = mock.patch.dict("os.environ", {"BOARD_GRAPH_HEADLESS_IPC": ""})
+        p.start()
+        self.addCleanup(p.stop)
         _install_fake_kipy(self.addCleanup)
         raw = _make_counting_raw_board(self.bundle)
         board = _make_real_lay_harness(raw, self.bundle)

@@ -227,6 +227,7 @@ class CodexStep(unittest.TestCase):
     def setUp(self):
         self.resources = ExitStack()
         self.addCleanup(self.resources.close)
+        self.resources.enter_context(mock.patch.dict("os.environ", {"BOARD_GRAPH_HEADLESS_IPC": ""}))
         self.folder = pathlib.Path(self.resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.path = self.folder / "motor.kicad_pcb"
         self.path.write_text("(kicad_pcb)")
@@ -977,6 +978,7 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
     def setUp(self):
         self.resources = ExitStack()
         self.addCleanup(self.resources.close)
+        self.resources.enter_context(mock.patch.dict("os.environ", {"BOARD_GRAPH_HEADLESS_IPC": ""}))
         self.folder = pathlib.Path(self.resources.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.path = self.folder / "motor.kicad_pcb"
         self.path.write_text("(kicad_pcb)", encoding="utf-8")
@@ -1258,6 +1260,11 @@ class StepExtensionAndCandidateTests(unittest.TestCase):
 
 
 class PourEditorStepTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict("os.environ", {"BOARD_GRAPH_HEADLESS_IPC": ""})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _args(self):
         return SimpleNamespace(
             provider="gemini",

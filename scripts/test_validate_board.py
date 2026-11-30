@@ -613,7 +613,7 @@ class SpeedupPreflightAndZeroZone(unittest.TestCase):
                     mock.patch.object(validate_board, "SCHEMATIC", proj / "demo.kicad_sch"), \
                     mock.patch.object(validate_board, "_PREFLIGHT_CACHE", set()), \
                     mock.patch.object(validate_board, "run", side_effect=fake_run), \
-                    mock.patch.dict(os.environ, {"KICAD_PYTHON": str(fake_py)}, clear=False):
+                    mock.patch.dict(os.environ, {"KICAD_PYTHON": str(fake_py), "BOARD_GRAPH_HEADLESS_IPC": ""}, clear=False):
                 missing = validate_board.kicad_offline("scripts/not_registered_xyz.py")
                 self.assertEqual(missing.returncode, 1)
                 self.assertIn("does not exist", missing.stderr)
@@ -644,6 +644,7 @@ class SpeedupPreflightAndZeroZone(unittest.TestCase):
                     mock.patch.object(validate_board, "BOARD", proj / "demo.kicad_pcb"), \
                     mock.patch.object(validate_board, "SCHEMATIC", proj / "demo.kicad_sch"), \
                     mock.patch.object(validate_board, "_PREFLIGHT_CACHE", set()), \
+                    mock.patch.dict(os.environ, {"BOARD_GRAPH_HEADLESS_IPC": ""}, clear=False), \
                     mock.patch.object(validate_board, "run", return_value=subprocess.CompletedProcess([], 0, stdout="3.12.0|10.0.8\n", stderr="")):
                 validate_board._ensure_offline_preflight(str(fake_py))
 
