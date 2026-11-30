@@ -586,6 +586,8 @@ HUB_HTML = """<!doctype html>
               : '';
       const modelHtml = src.model ? `<span class="model-pill" style="color:${accent};border-color:${accent}66;background:${accent}18">${esc(src.model)}</span>` : '';
       const thinkingHtml = src.thinking ? `<span class="model-pill" style="color:${accent};border-color:${accent}44;background:${accent}10">thinking: ${esc(src.thinking)}</span>` : '';
+      const healCount = (src.tool_heal && typeof src.tool_heal.heal_count === 'number') ? src.tool_heal.heal_count : null;
+      const healCountHtml = healCount !== null ? `<span class="model-pill" style="color:${healCount > 0 ? '#f59e0b' : 'var(--ink-3)'};border-color:${healCount > 0 ? '#f59e0b66' : 'var(--line)'};background:${healCount > 0 ? '#f59e0b14' : 'transparent'}">self-heals: ${esc(healCount)}</span>` : '';
       const timerHtml = tm.started_at ? `<span class="timer-pill${tm.finished_at ? ' done' : ''}" data-start="${esc(tm.started_at)}" data-end="${esc(tm.finished_at || '')}">--:--</span>` : '';
       const runnerHtml = runnerPillHtml(src);
       const tp = toolPillInfo(src);
@@ -617,7 +619,7 @@ HUB_HTML = """<!doctype html>
         <div class="run-top">
           <div class="run-title">
             <h2>${esc(src.project || src.name)}</h2>
-            ${modelHtml}${thinkingHtml}${runnerHtml}${timerHtml}${alertBadge}${toolPillHtml}
+            ${modelHtml}${thinkingHtml}${healCountHtml}${runnerHtml}${timerHtml}${alertBadge}${toolPillHtml}
           </div>
           <div style="display:flex;gap:6px;align-items:center">
             <span class="sub">${passedCount}/${visible.length} (${pct}%)</span>

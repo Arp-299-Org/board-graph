@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import closing
+from datetime import datetime, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -146,7 +147,104 @@ def _build_cards(nodes: list[dict], transitions: list[dict], attempts: list[dict
     }
 
 
-def tool_heal_summary(tool_root: pathlib.Path | None = None) -> dict | None:
+def _parse_iso_ts(value: str | None) -> float | None:
+    if not value:
+        return None
+    raw = str(value).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _collect_run_heals(
+    root: pathlib.Path,
+    nodes: list[dict],
+    cur: dict,
+    board_project: pathlib.Path | str | None,
+    since: str | None,
+) -> list[dict]:
+    """Return heal cycles under logs/tool-dev/releases matching optional board_project and since filters."""
+    rel_dir = root / "logs" / "tool-dev" / "releases"
+    if not rel_dir.is_dir():
+        return []
+    want_proj = pathlib.Path(board_project).resolve() if board_project else None
+    since_ts = _parse_iso_ts(since)
+    start_id = nodes[0]["id"] if nodes else "triage"
+    heals: list[dict] = []
+    for child in sorted(rel_dir.iterdir()):
+        if not child.is_dir():
+            continue
+        slug = child.name
+        meta_path = child / "meta.json"
+        meta: dict = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (OSError, ValueError):
+                meta = {}
+        elif cur.get("version") == slug:
+            meta = dict(cur)
+        mode = meta.get("mode") or ("release" if re.fullmatch(r"v\d+\.\d+\.\d+", slug) else "heal")
+        if mode != "heal":
+            continue
+        bp = meta.get("board_project")
+        if want_proj is not None and bp:
+            try:
+                if pathlib.Path(str(bp)).resolve() != want_proj:
+                    continue
+            except OSError:
+                continue
+        state_path = child / "state.sqlite3"
+        transitions, attempts = _read_dev_db(state_path)
+        pos = transitions[-1]["target"] if transitions else start_id
+        done = pos == "done"
+        built = _build_cards(nodes, transitions, attempts, pos) if nodes else {"passed_count": 0}
+        ts_candidates = [t.get("at") for t in transitions if t.get("at")]
+        ts_candidates.extend(a.get("started_at") for a in attempts if a.get("started_at"))
+        ts_candidates.extend(a.get("finished_at") for a in attempts if a.get("finished_at"))
+        if meta.get("started_at"):
+            ts_candidates.append(meta["started_at"])
+        parsed = [(ts, raw) for raw in ts_candidates if (ts := _parse_iso_ts(raw)) is not None]
+        if parsed:
+            started_at = min(parsed, key=lambda x: x[0])[1]
+            last_ts, last_at = max(parsed, key=lambda x: x[0])
+        elif state_path.is_file():
+            last_ts = state_path.stat().st_mtime
+            started_at = last_at = datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat(timespec="seconds")
+        else:
+            last_ts = None
+            started_at = last_at = None
+        if since_ts is not None and last_ts is not None and last_ts < (since_ts - 5.0):
+            continue
+        heals.append({
+            "version": slug,
+            "from_card": meta.get("from_card"),
+            "board_project": bp,
+            "position": pos,
+            "done": done,
+            "passed_count": built["passed_count"],
+            "total_count": len(nodes),
+            "started_at": started_at,
+            "finished_at": last_at if done else None,
+        })
+    heals.sort(key=lambda item: item.get("started_at") or "")
+    return heals
+
+
+def tool_heal_summary(
+    tool_root: pathlib.Path | None = None,
+    *,
+    board_project: pathlib.Path | str | None = None,
+    since: str | None = None,
+) -> dict | None:
     """Summarize the repo-local 6-card tool-fixing workflow and whether current tool edits passed it."""
     root = pathlib.Path(tool_root or tool_paths.TOOL_ROOT).resolve()
     tstatus = tool_paths.tool_status(root)
@@ -200,6 +298,19 @@ def tool_heal_summary(tool_root: pathlib.Path | None = None) -> dict | None:
             gate_reason = f"cycle '{version}' is still at '{position}', not 'done'"
         elif verified_digest != cur_digest:
             gate_reason = f"tool code changed after '{version}' was approved; rerun tool_checks -> release"
+    run_heals = _collect_run_heals(root, nodes, cur, board_project, since)
+    heal_count = len(run_heals)
+    completed_heals = sum(1 for item in run_heals if item["done"])
+    scoped = board_project is not None or since is not None
+    cur_in_run = bool(version and any(item["version"] == version for item in run_heals))
+    if scoped and not cur_in_run and gate_ok:
+        version = None
+        position = None
+        done = False
+        cur = {}
+        built = {
+            "cards": [], "passed_count": 0, "working": None, "blocked_outcome": None, "blocked_node": None, "last_by_node": {},
+        }
     return {
         "available": has_dev,
         "version": version,
@@ -225,6 +336,9 @@ def tool_heal_summary(tool_root: pathlib.Path | None = None) -> dict | None:
         "gate_ok": gate_ok,
         "gate_reason": gate_reason,
         "cards": built["cards"],
+        "heal_count": heal_count,
+        "completed_heals": completed_heals,
+        "run_heals": run_heals,
     }
 
 

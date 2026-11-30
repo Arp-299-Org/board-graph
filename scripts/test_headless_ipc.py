@@ -277,6 +277,8 @@ class HeadlessIpcTests(unittest.TestCase):
         self.assertIn('id="heal-banner"', html)
         self.assertIn("renderHealBanner", html)
         self.assertIn("view.tool_heal", html)
+        self.assertIn("heal_count", html)
+        self.assertIn("self-heals:", html)
 
     def test_close_editor_signals_process_group_and_unlinks_socket(self):
         import signal
