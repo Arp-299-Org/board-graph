@@ -152,16 +152,16 @@ class Guard(unittest.TestCase):
         )
         self.assertEqual(routing_run.guard(base, normalized), [])
         with mock.patch.dict(sys.modules, {"kipy": types.SimpleNamespace(KiCad=object)}):
-            import kicad_reload_board
-            self.assertEqual(kicad_reload_board.board_items(base), kicad_reload_board.board_items(normalized))
+            import kicad_rules_geom
+            self.assertEqual(kicad_rules_geom.board_items(base), kicad_rules_geom.board_items(normalized))
 
             rotated = normalized.replace("(at 0 8.6 90)", "(at 0 8.6 180)")
             self.assertEqual(routing_run.guard(base, rotated), ["footprint JB1 changed"])
-            self.assertNotEqual(kicad_reload_board.board_items(base), kicad_reload_board.board_items(rotated))
+            self.assertNotEqual(kicad_rules_geom.board_items(base), kicad_rules_geom.board_items(rotated))
 
             moved = normalized.replace("(at 10 20)", "(at 10.5 20)")
             self.assertEqual(routing_run.guard(base, moved), ["footprint JB1 changed"])
-            self.assertNotEqual(kicad_reload_board.board_items(base), kicad_reload_board.board_items(moved))
+            self.assertNotEqual(kicad_rules_geom.board_items(base), kicad_rules_geom.board_items(moved))
 
 
 class ResumedAdoption(unittest.TestCase):
@@ -1229,11 +1229,11 @@ class V27AdoptAndProfileTests(unittest.TestCase):
         fake_kipy = types.SimpleNamespace(KiCad=object)
         with mock.patch.dict(sys.modules, {"kipy": fake_kipy}):
             import importlib
-            import kicad_reload_board
+            import kicad_rules_geom
 
-            importlib.reload(kicad_reload_board)
-            self.assertEqual(kicad_reload_board.board_items(clean), kicad_reload_board.board_items(with_empty))
-            self.assertNotEqual(kicad_reload_board.board_items(clean), kicad_reload_board.board_items(with_setting))
+            importlib.reload(kicad_rules_geom)
+            self.assertEqual(kicad_rules_geom.board_items(clean), kicad_rules_geom.board_items(with_empty))
+            self.assertNotEqual(kicad_rules_geom.board_items(clean), kicad_rules_geom.board_items(with_setting))
 
     def test_format_profile_groups_normalized_cross_step_refusals(self) -> None:
         steps = [
@@ -1447,13 +1447,13 @@ class KiCad10SaveNormalizationTests(unittest.TestCase):
         self.assertEqual(routing_run.guard(k8, k10), [])
         fake_kipy = types.SimpleNamespace(KiCad=object)
         with mock.patch.dict(sys.modules, {"kipy": fake_kipy}):
-            import kicad_reload_board
-            importlib.reload(kicad_reload_board)
-            self.assertEqual(kicad_reload_board.board_items(k8), kicad_reload_board.board_items(k10))
+            import kicad_rules_geom
+            importlib.reload(kicad_rules_geom)
+            self.assertEqual(kicad_rules_geom.board_items(k8), kicad_rules_geom.board_items(k10))
 
             bad_net = k10.replace('(net "VBUS")', '(net "GND")', 1)
             self.assertEqual(routing_run.guard(k8, bad_net), ["footprint C1 changed"])
-            self.assertNotEqual(kicad_reload_board.board_items(k8), kicad_reload_board.board_items(bad_net))
+            self.assertNotEqual(kicad_rules_geom.board_items(k8), kicad_rules_geom.board_items(bad_net))
 
             bad_fonts = k10.replace("(embedded_fonts no)", "(embedded_fonts yes)", 1)
             self.assertIn("embedded_fonts added", routing_run.guard(k8, bad_fonts))
@@ -1467,7 +1467,7 @@ class KiCad10SaveNormalizationTests(unittest.TestCase):
             # Edge case 1: pad renamed to literal net "1" when (net 1 "VBUS") exists in net_map must NOT mask change.
             bad_num_net = k10.replace('(net "VBUS")', '(net "1")', 1)
             self.assertEqual(routing_run.guard(k8, bad_num_net), ["footprint C1 changed"])
-            self.assertNotEqual(kicad_reload_board.board_items(k8), kicad_reload_board.board_items(bad_num_net))
+            self.assertNotEqual(kicad_rules_geom.board_items(k8), kicad_rules_geom.board_items(bad_num_net))
 
         # Edge case 2: normalize_angles must run before child repr sorting (SW1 twin pads at 0 vs 90 deg).
         sw_k8 = """(kicad_pcb
@@ -1558,9 +1558,9 @@ class KiCad10SaveNormalizationTests(unittest.TestCase):
         self.assertEqual(routing_run.guard(k9, k10), [])
         fake_kipy = types.SimpleNamespace(KiCad=object)
         with mock.patch.dict(sys.modules, {"kipy": fake_kipy}):
-            import kicad_reload_board
-            importlib.reload(kicad_reload_board)
-            self.assertEqual(kicad_reload_board.board_items(k9), kicad_reload_board.board_items(k10))
+            import kicad_rules_geom
+            importlib.reload(kicad_rules_geom)
+            self.assertEqual(kicad_rules_geom.board_items(k9), kicad_rules_geom.board_items(k10))
 
         self.assertEqual(routing_run.guard(k9, k10.replace("(capping no)", "(capping yes)")), ["setup changed"])
         self.assertEqual(

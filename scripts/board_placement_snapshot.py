@@ -61,32 +61,6 @@ def extract_placement(board_text: str) -> dict:
     return {"parts": {ref: parts[ref] for ref in sorted(parts, key=_ref_sort_key)}}
 
 
-def normalize_pcb(board_path: pathlib.Path) -> bool:
-    """Save `board_path` once via KiCad (headless IPC or offline pcbnew) so boilerplate/setup blocks are settled."""
-    tools_dir = TOOL_ROOT / "tools" / "kicad"
-    if str(tools_dir) not in sys.path:
-        sys.path.insert(0, str(tools_dir))
-    import kicad_install  # noqa: E402
-
-    if kicad_install.headless_ipc_enabled():
-        import editor_step_kicad  # noqa: E402
-        proc, socket = editor_step_kicad.open_editor(board_path)
-        try:
-            editor_step_kicad.editor_board(socket, save=True)
-        finally:
-            editor_step_kicad.close_editor(proc)
-        return True
-
-    kicad_py = getattr(kicad_install, "KICAD_PYTHON", None)
-    if not isinstance(kicad_py, pathlib.Path) or not kicad_py.is_file():
-        return False
-    code = "import sys, pcbnew; p = sys.argv[1]; b = pcbnew.LoadBoard(p); pcbnew.SaveBoard(p, b)"
-    done = subprocess.run([str(kicad_py), "-B", "-c", code, str(board_path)], capture_output=True, text=True)
-    if done.returncode != 0:
-        raise RuntimeError(done.stderr.strip() or done.stdout.strip() or f"pcbnew normalize failed (exit {done.returncode})")
-    return True
-
-
 def _is_hidden_text(node: list) -> bool:
     if any(part == "hide" or part == ["hide", "yes"] for part in node[2:]):
         return True
@@ -184,14 +158,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=pathlib.Path, help="Output owner_placement.json file")
     parser.add_argument("--render-dir", type=pathlib.Path, help="Render output directory")
     parser.add_argument("--no-render", action="store_true", help="Skip rendering 2D/3D review views")
-    parser.add_argument("--no-normalize", action="store_true", help="Skip KiCad 10 load/save normalization")
-    parser.add_argument("--normalize-only", action="store_true", help="Normalize PCB to KiCad 10 and exit")
     parser.add_argument("--no-drc", action="store_true", help="Skip KiCad silkscreen DRC overlap check")
     parser.add_argument("--strict-silk", action="store_true", help="Exit 1 if any silkscreen text is undersized")
     parser.add_argument("--min-silk-height", type=float, default=1.0, help="Min silkscreen height mm (default 1.0)")
     parser.add_argument("--min-silk-thickness", type=float, default=0.15, help="Min silkscreen stroke mm (default 0.15)")
-    default_quality = "basic" if os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1" else "high"
-    parser.add_argument("--quality", choices=("basic", "high"), default=default_quality)
+    parser.add_argument("--quality", choices=("basic", "high"), default="basic")
     board_description.add_argument(parser)
     args = parser.parse_args(argv)
 
@@ -199,13 +170,6 @@ def main(argv: list[str] | None = None) -> int:
     board = (args.board or desc.path("pcb")).resolve()
     out = (args.out or desc.path("owner_placement")).resolve()
     render_dir = (args.render_dir or (desc.path("reports") / "placement")).resolve()
-
-    if not args.no_normalize:
-        normalized = normalize_pcb(board)
-        if normalized:
-            print(f"normalized {board} via offline pcbnew")
-    if args.normalize_only:
-        return 0
 
     board_text = board.read_text(encoding="utf-8")
     placement = extract_placement(board_text)

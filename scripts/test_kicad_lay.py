@@ -1116,9 +1116,6 @@ class V281IpcCachingTests(unittest.TestCase):
         counts = {"footprints": 0, "layers": 0, "nets": 0, "netclasses": 0, "begin_commit": 0}
 
         class _FakeKipyBoard:
-            def get_active_layer(self):
-                return "F.Cu"
-
             def get_enabled_layers(self):
                 counts["layers"] += 1
                 return ["F.Cu", "B.Cu"]

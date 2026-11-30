@@ -168,8 +168,8 @@ class GeminiRoutingTests(unittest.TestCase):
             cmd_event(bad_cmd, '{"ok": false, "status": "pad_entry"}', code=1, state="ERROR"),
             cmd_event(lay_cmd, '{"ok": true, "status": "laid"}', code=0),
             cmd_event(".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 list --net /MOTOR_A", '{"ok": true}'),
-            cmd_event(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
-                      "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: motor [Read Only] \u2014 PCB Editor); 1 px = 1.000 points."),
+            cmd_event(".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock",
+                      "/tmp/look-top.png\n/tmp/look-bottom.png"),
             cmd_event("python3 -c 'import kipy'", "ok"),
             *self.ok_events(),
         ]

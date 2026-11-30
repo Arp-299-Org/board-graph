@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Linux + Xvfb Mode: ipc runner support across kicad_install, editor_step_kicad, kicad_reload_board, mac, routing providers, and routing_run."""
+"""Unit tests for Linux headless Mode: ipc runner support across kicad_install, editor_step_kicad, routing providers, and routing_run."""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,6 @@ import json
 import os
 import pathlib
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,10 +25,6 @@ sys.modules.setdefault("kipy", SimpleNamespace(KiCad=object))
 
 import editor_step_kicad  # noqa: E402
 import kicad_install  # noqa: E402
-import kicad_reload_board  # noqa: E402
-import linux_screen  # noqa: E402
-import routing_codex  # noqa: E402
-import routing_gemini  # noqa: E402
 import routing_run  # noqa: E402
 
 
@@ -37,35 +32,28 @@ class KicadInstallLinuxTests(unittest.TestCase):
     def test_linux_paths_and_env_overrides(self):
         with mock.patch.object(sys, "platform", "linux"):
             with mock.patch.dict(os.environ, {}, clear=False):
-                for key in ("KICAD_CLI", "KICAD_PCBNEW", "KICAD_PYTHON"):
+                for key in ("KICAD_CLI", "KICAD_PYTHON"):
                     os.environ.pop(key, None)
                 with mock.patch("shutil.which", return_value=None):
                     reloaded = importlib.reload(kicad_install)
                     self.assertEqual(reloaded.KICAD_CLI.as_posix(), "/usr/bin/kicad-cli")
-                    self.assertEqual(reloaded.KICAD_PCBNEW.as_posix(), "/usr/bin/pcbnew")
                     self.assertEqual(reloaded.KICAD_PYTHON.as_posix(), "/usr/bin/python3")
                     self.assertEqual(reloaded.KICAD_SHARE.as_posix(), "/usr/share/kicad")
             with mock.patch.dict(
                 os.environ,
                 {
                     "KICAD_CLI": "/opt/kicad/bin/kicad-cli",
-                    "KICAD_PCBNEW": "/opt/kicad/bin/pcbnew",
                     "KICAD_PYTHON": "/opt/kicad/bin/python3",
                 },
                 clear=False,
             ):
                 reloaded = importlib.reload(kicad_install)
                 self.assertEqual(reloaded.KICAD_CLI.as_posix(), "/opt/kicad/bin/kicad-cli")
-                self.assertEqual(reloaded.KICAD_PCBNEW.as_posix(), "/opt/kicad/bin/pcbnew")
                 self.assertEqual(reloaded.KICAD_PYTHON.as_posix(), "/opt/kicad/bin/python3")
         importlib.reload(kicad_install)
 
 
 class EditorStepKicadLinuxTests(unittest.TestCase):
-    def test_screen_locked_returns_false_on_linux(self):
-        with mock.patch.object(editor_step_kicad.sys, "platform", "linux"):
-            self.assertFalse(editor_step_kicad.screen_locked())
-
     def test_lock_and_is_locked_toggle_write_bits_on_linux(self):
         with tempfile.TemporaryDirectory() as td:
             board = pathlib.Path(td) / "demo.kicad_pcb"
@@ -78,100 +66,8 @@ class EditorStepKicadLinuxTests(unittest.TestCase):
                 editor_step_kicad.lock(board, False)
                 self.assertFalse(editor_step_kicad.is_locked(board))
 
-    def test_picture_of_editor_linux_uses_import_and_checks_png(self):
-        with tempfile.TemporaryDirectory() as td:
-            out = pathlib.Path(td) / "editor.png"
-            calls = []
 
-            def fake_run(cmd, **_kwargs):
-                calls.append(cmd)
-                if cmd[0] == "import":
-                    out.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-            with (
-                mock.patch.object(editor_step_kicad.sys, "platform", "linux"),
-                mock.patch.object(editor_step_kicad.time, "sleep"),
-                mock.patch.object(editor_step_kicad.subprocess, "run", side_effect=fake_run),
-                mock.patch.object(
-                    linux_screen,
-                    "windows",
-                    return_value=[{"number": 42, "app": "pcbnew", "pid": 999, "title": "demo - PCB Editor", "bounds": [0, 0, 800, 600]}],
-                ),
-            ):
-                editor_step_kicad.picture_of_editor(999, out, "demo")
-            self.assertEqual(calls[0], ["xdotool", "windowactivate", "--sync", "42"])
-            self.assertEqual(calls[1], ["import", "-window", "42", str(out)])
-
-            def fake_bad_run(cmd, **_kwargs):
-                if cmd[0] == "import":
-                    out.write_bytes(b"not-a-png")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-            with (
-                mock.patch.object(editor_step_kicad.sys, "platform", "linux"),
-                mock.patch.object(editor_step_kicad.time, "sleep"),
-                mock.patch.object(editor_step_kicad.subprocess, "run", side_effect=fake_bad_run),
-                mock.patch.object(
-                    linux_screen,
-                    "windows",
-                    return_value=[{"number": 42, "app": "pcbnew", "pid": 999, "title": "demo — PCB Editor", "bounds": [0, 0, 800, 600]}],
-                ),
-                self.assertRaisesRegex(ValueError, "invalid editor capture"),
-            ):
-                editor_step_kicad.picture_of_editor(999, out, "demo")
-
-
-class ReloadBoardLinuxTests(unittest.TestCase):
-    def test_editor_titles_requires_display_and_parses_xdotool(self):
-        with mock.patch.object(kicad_reload_board.sys, "platform", "linux"):
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("DISPLAY", None)
-                with self.assertRaisesRegex(RuntimeError, "DISPLAY is not set"):
-                    kicad_reload_board.editor_titles(123)
-
-            def fake_xdotool(cmd, **_kwargs):
-                if cmd == ["xdotool", "search", "--onlyvisible", "--pid", "123"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="101\n102\n", stderr="")
-                if cmd == ["xdotool", "getwindowname", "101"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="demo - PCB Editor\n", stderr="")
-                if cmd == ["xdotool", "getwindowname", "102"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
-                raise AssertionError(cmd)
-
-            with (
-                mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False),
-                mock.patch.object(kicad_reload_board.shutil, "which", return_value="/usr/bin/xdotool"),
-                mock.patch.object(kicad_reload_board.subprocess, "run", side_effect=fake_xdotool),
-            ):
-                self.assertEqual(kicad_reload_board.editor_titles(123), ["demo - PCB Editor", ""])
-
-            with (
-                mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False),
-                mock.patch.object(kicad_reload_board.shutil, "which", return_value="/usr/bin/xdotool"),
-                mock.patch.object(
-                    kicad_reload_board.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess([], 1, stdout="", stderr=""),
-                ),
-            ):
-                self.assertEqual(kicad_reload_board.editor_titles(123), [])
-
-
-class ScreenAndRoutingLinuxTests(unittest.TestCase):
-    def test_pcb_window_title_accepts_emdash_and_hyphen_and_rejects_unsaved(self):
-        self.assertTrue(linux_screen.pcb_window_title("demo — PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("demo [Read Only] — PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("demo - PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("demo [Read Only] - PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("*demo - PCB Editor", "demo"))
-        self.assertFalse(linux_screen.pcb_window_title("other - PCB Editor", "demo"))
-
-    def test_operator_env_forwards_display_and_xauthority(self):
-        for mod in (routing_gemini, routing_codex):
-            self.assertIn("DISPLAY", mod.OPERATOR_ENV)
-            self.assertIn("XAUTHORITY", mod.OPERATOR_ENV)
-
+class RoutingLinuxTests(unittest.TestCase):
     def test_wrapper_and_prepare_host_support_linux_vm_and_kicad_ipc_python(self):
         args = argparse.Namespace(
             steps="~/steps",
@@ -202,32 +98,6 @@ class ScreenAndRoutingLinuxTests(unittest.TestCase):
             res = routing_run.prepare_host("abc123", "/tmp/tree")
         ensure_mock.assert_called_once()
         self.assertEqual(res["runner_commit"], "abc123")
-
-    def test_linux_screen_lists_windows_cleanly(self):
-        fake = [{"number": 42, "app": "PCB Editor", "pid": 999, "bounds": [0, 0, 1600, 900], "title": "demo — PCB Editor"}]
-        with mock.patch.object(linux_screen, "windows", return_value=fake):
-            self.assertEqual(linux_screen.main(["windows"]), 0)
-
-    def test_audit_commands_accepts_linux_hyphen_pcb_window_titles(self):
-        for title in (
-            "demo - PCB Editor",
-            "demo [Read Only] - PCB Editor",
-            "*demo - PCB Editor",
-            "demo — PCB Editor",
-            "demo [Read Only] — PCB Editor",
-        ):
-            with self.subTest(title=title):
-                out = f"/tmp/look.png\n1600 x 900 px of window #42 (PCB Editor: {title}); 1 px = 1.000 points.\n"
-                entries = [
-                    ("python3 scripts/kicad_lay.py route J1.1 J2.1 --layer F.Cu", '{"ok":true,"status":"laid"}', 0, "completed", 0.5),
-                    ('python3 scripts/linux_screen.py look "PCB Editor"', out, 0, "completed", 0.2),
-                ]
-                audited = routing_codex.audit_commands(entries, board_stem="demo")
-                self.assertEqual(audited["look"], 1)
-                self.assertTrue(audited["looked_after_edit"])
-        bad_out = "/tmp/look.png\n1600 x 900 px of window #42 (PCB Editor: other - PCB Editor); 1 px = 1.000 points.\n"
-        bad = routing_codex.audit_commands([('python3 scripts/linux_screen.py look "PCB Editor"', bad_out, 0, "completed", 0.2)], board_stem="demo")
-        self.assertEqual(bad["look"], 0)
 
     def test_default_claude_bin_and_poll_seconds_and_linux_vm_tools(self):
         import editor_step

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless visual inspection for KiCad 11+ IPC (`kicad-cli api-server`), replacing X11 `linux_screen.py look`."""
+"""Headless visual inspection for KiCad 11+ IPC (`kicad-cli api-server`)."""
 from __future__ import annotations
 
 import argparse

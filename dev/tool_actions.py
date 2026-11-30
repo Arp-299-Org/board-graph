@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -41,7 +42,6 @@ IPC_ROUTING_PREFIXES = (
 )
 IPC_ROUTING_EXACT = {
     "scripts/board_context.py",
-    "scripts/linux_screen.py",
     "scripts/pad_exits.py",
     "scripts/validate_board.py",
 }
@@ -371,12 +371,12 @@ def changed_ipc_routing_files(root: pathlib.Path, base_ref: str | None = None) -
 
 
 def check_linux_idle(host: str, key: pathlib.Path) -> tuple[bool, str]:
-    """Verify the configured Linux KiCad VM has zero active pcbnew, editor_step, or routing_run processes."""
+    """Verify the configured Linux KiCad VM has zero active api-server, editor_step, or routing_run processes."""
     if not host:
         return False, "BOARD_GRAPH_DEV_LINUX_HOST is not set"
     cmd = ["ssh", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no",
            "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
-           "pgrep -fl '[p]cbnew|[e]ditor_step|[r]outing_run' || echo NONE_RUNNING"]
+           "pgrep -fl '[a]pi-server|[e]ditor_step|[r]outing_run' || echo NONE_RUNNING"]
     done = subprocess.run(cmd, capture_output=True, text=True)
     text = (done.stdout or done.stderr or "").strip()
     return (done.returncode == 0 and text == "NONE_RUNNING"), text or f"exit {done.returncode}"
@@ -391,17 +391,17 @@ def _run_remote_linux_smoke(root: pathlib.Path, linux_host: str, linux_key: path
     unpack = subprocess.run([*ssh_base, f"mkdir -p {shlex.quote(smoke_dir)} && tar -xf - -C {shlex.quote(smoke_dir)}"], input=archive.stdout, capture_output=True)
     if unpack.returncode != 0:
         return {"outcome": "needs_lead", "findings": [f"Failed to stage Linux smoke bundle on {linux_host}: {unpack.stderr.decode('utf-8', errors='replace').strip()}"], "detail": {"linux_idle": True, "ipc_changed": True}}
-    smoke_cmd = f"trap 'rm -rf {shlex.quote(smoke_dir)}' EXIT; DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1 /opt/board-graph/.venv-kicad-ipc/bin/python - {shlex.quote(smoke_dir)}"
+    smoke_cmd = f"trap 'rm -rf {shlex.quote(smoke_dir)}' EXIT; /opt/board-graph/.venv-kicad-ipc/bin/python - {shlex.quote(smoke_dir)}"
     done = subprocess.run([*ssh_base, smoke_cmd], input=_LINUX_SMOKE_SCRIPT, capture_output=True, text=True, timeout=180)
     if done.returncode != 0:
         err_text = ((done.stdout or "") + "\n" + (done.stderr or "")).strip()
-        return {"outcome": "needs_lead", "findings": [f"Linux live KiCad 10 smoke failed (exit {done.returncode}): {_tail(err_text)}"], "detail": {"linux_idle": True, "ipc_changed": True, "changed_files": changed_ipc, "raw_output": err_text[-2000:]}}
+        return {"outcome": "needs_lead", "findings": [f"Linux live KiCad smoke failed (exit {done.returncode}): {_tail(err_text)}"], "detail": {"linux_idle": True, "ipc_changed": True, "changed_files": changed_ipc, "raw_output": err_text[-2000:]}}
     last_json = next((json.loads(line) for line in reversed(done.stdout.splitlines()) if line.strip().startswith("{")), {})
     return {"outcome": "pass", "findings": [], "detail": {"linux_idle": True, "ipc_changed": True, "base_ref": base_ref, "changed_files": changed_ipc, "smoke": last_json}}
 
 
 def _run_local_linux_smoke(root: pathlib.Path, changed_ipc: list[str], base_ref: str) -> dict:
-    local_busy = subprocess.run(["pgrep", "-fl", "pcbnew|editor_step|routing_run"], capture_output=True, text=True)
+    local_busy = subprocess.run(["pgrep", "-fl", "[a]pi-server|[e]ditor_step|[r]outing_run"], capture_output=True, text=True)
     if local_busy.returncode == 0 and local_busy.stdout.strip():
         return {"outcome": "needs_lead", "findings": [f"Local KiCad editor is busy ({_tail(local_busy.stdout)})"], "detail": {"linux_idle": False}}
     smoke_dir = pathlib.Path(f"/tmp/board-graph-smoke-{uuid.uuid4().hex[:10]}")
@@ -447,11 +447,10 @@ if drc.returncode != 0 or not drc_out.is_file():
     raise RuntimeError(f"kicad-cli drc failed ({drc.returncode}): {drc.stderr or drc.stdout}")
 drc_data = json.loads(drc_out.read_text(encoding="utf-8"))
 
-editor_step_kicad.refuse_if_editor_running()
 proc, socket = editor_step_kicad.open_editor(pcb_path)
 try:
     connected = kicad_ipc.connect_board(socket_path=socket, expected_project=pro_path)
-    route = kicad_ipc.KipyBoard(str(proc.pid))
+    route = kicad_ipc.KipyBoard(socket_path=socket)
     board = kicad_lay.KipyLayBoard.__new__(kicad_lay.KipyLayBoard)
     board.route = route
     board.board = route.board
@@ -492,7 +491,7 @@ def run_live_smoke(root: pathlib.Path) -> dict:
     root = pathlib.Path(root)
     linux_host = os.environ.get("BOARD_GRAPH_DEV_LINUX_HOST", "").strip()
     linux_key = pathlib.Path(os.environ.get("BOARD_GRAPH_DEV_LINUX_KEY", "~/.ssh/google_compute_engine")).expanduser()
-    if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and not linux_host:
+    if sys.platform.startswith("linux") and not linux_host and (shutil.which("kicad-cli-nightly") or shutil.which("kicad-cli")):
         base_ref, changed_ipc = changed_ipc_routing_files(root)
         if not changed_ipc:
             return {"outcome": "pass", "findings": [], "detail": {"linux_idle": True, "ipc_changed": False, "base_ref": base_ref, "skipped": "no production IPC or routing files changed"}}

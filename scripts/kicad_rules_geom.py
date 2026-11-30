@@ -5,6 +5,7 @@ Zero `kipy` or GUI imports; Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import collections
 import fnmatch
 import json
 import math
@@ -913,6 +914,20 @@ def canonicalize_guard_node(node, net_map: dict[str, str], parent_head: str = ""
 def guard_item_frozen(item, net_map: dict[str, str]):
     """Angle-normalize, canonicalize KiCad 8->10 diffs, and freeze one board S-expression item."""
     return frozen_sexp(canonicalize_guard_node(kicad_sexp.normalize_angles(item), net_map))
+
+
+def board_items(text: str) -> collections.Counter:
+    """The board's top-level items in KiCad's file format, order and harmless KiCad 8->10 normalizations ignored."""
+    root = kicad_sexp.parse(text)
+    if not isinstance(root, list) or not root or root[0] != "kicad_pcb":
+        raise ValueError("not a KiCad board")
+    net_map = board_net_map(root)
+    items: collections.Counter = collections.Counter()
+    for item in root[1:]:
+        if skip_guard_top_level(item):
+            continue
+        items[guard_item_frozen(item, net_map)] += 1
+    return items
 
 
 def purchasing_footprint_row(fp: list) -> list:

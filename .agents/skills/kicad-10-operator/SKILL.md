@@ -1,6 +1,6 @@
 ---
 name: kicad-10-operator
-description: "Use to inspect or operate KiCad 10 schematic and PCB editors, including placement, routing, vias, zones, ERC, DRC, and Mode: ipc workflows on Linux Xvfb VMs. Adapt the instructions and checks to the actual project. Does not decide circuit or product requirements."
+description: "Use to inspect or operate headless KiCad 11+ schematic and PCB workflows, including placement, routing, vias, zones, ERC, DRC, and Mode: ipc workflows on Linux VMs. Adapt the instructions and checks to the actual project. Does not decide circuit or product requirements."
 ---
 
 # KiCad 10 operator
@@ -26,7 +26,7 @@ Read the stage recipe needed for the work:
 
 For this project's checkouts, reloads, checks and the board graph tool's
 KiCad scripts, also read [project tools](references/project-tools.md). For
-the Linux VM controls (`linux_screen.py` and `kicad_runner.py`), read
+the headless Linux VM controls (`kicad_render_look.py` and `kicad_runner.py`), read
 [machine controls](references/machine-controls.md). Read
 [IPC operation](references/ipc-operation.md) when operating via IPC in
 Routing (`Mode: ipc`).

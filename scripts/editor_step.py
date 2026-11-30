@@ -122,15 +122,11 @@ from editor_step_kicad import (  # noqa: E402
     layer_pictures,
     lock,
     not_idle,
-    picture_of_editor,
     put_back,
-    refuse_if_editor_running,
-    running_editors,
     same_board,
     save_candidate,
     saved_connection,
     saved_connections,
-    screen_locked,
     sha,
 )
 from editor_step_kicad import open_editor as _kicad_open_editor  # noqa: E402
@@ -175,7 +171,7 @@ TOOL_ROOT = tool_paths.TOOL_ROOT
 SCRIPTS_PREFIX = str(TOOL_ROOT / "scripts") if tool_paths.is_external() else "scripts"
 
 sys.path.insert(0, str(TOOL_ROOT / "tools" / "kicad"))
-from kicad_install import KICAD_CLI, KICAD_PCBNEW as PCBNEW  # noqa: E402
+from kicad_install import KICAD_CLI  # noqa: E402
 
 HANDOFF_GRACE_SECONDS = 60
 MAX_PROGRESS_EXTENSIONS = 3
@@ -194,8 +190,7 @@ DENIED = ["Write", "Edit", "NotebookEdit", "Agent", "WebFetch", "WebSearch", f"R
 ALLOWED = ["Read", "Glob", "Grep", "Skill", "Bash(date:*)",
            f"Bash({PYTHON} {SCRIPTS_PREFIX}/kicad_lay.py:*)",
            f"Bash({PYTHON} {SCRIPTS_PREFIX}/kicad_edit.py:*)",
-           f"Bash({PYTHON} {SCRIPTS_PREFIX}/linux_screen.py look:*)",
-           f"Bash({PYTHON} {SCRIPTS_PREFIX}/linux_screen.py windows:*)"]
+           f"Bash({PYTHON} {SCRIPTS_PREFIX}/kicad_render_look.py:*)"]
 
 
 def open_editor(path: pathlib.Path) -> tuple:
@@ -592,7 +587,7 @@ def _audit_managed_calls(args, transcript: pathlib.Path, path_stem: str, mode: s
     looked = bool(found_calls.get("looked_after_edit"))
     if not looked:
         result.update(passed=False, why="missing_visual_look",
-                      detail="Operator did not run linux_screen.py look on the assigned PCB Editor after its last edit")
+                      detail="Operator did not run kicad_render_look.py after its last edit")
         return False, False
     return False, candidate
 
@@ -655,20 +650,20 @@ def _run_review_phase(args, state: dict, round_num: int, path: pathlib.Path, pro
         return False, review_open, rev_elapsed, next_operator_images
 
 
-def _round_feedback_text(args, result: dict, start_check: dict, review_open: list) -> str:
+def _round_feedback_text(args, result: dict, start_check: dict, review_open: list, socket: str = "") -> str:
     if review_open:
         return ("A different agent reviewed the saved PCB. Correct these open findings:\n" + "\n".join(review_open)
                 + "\nFix each one, or say in your last message why you will not.")
     why = result.get("why")
     if why == "missing_visual_look":
         inspect_tool = "read_file" if args.provider == "gemini" else "view_image"
-        return (f'You did not inspect the board visually after your last edit. Run `{SCRIPTS_PREFIX}/linux_screen.py look "PCB Editor"`, '
-                f'call `{inspect_tool}` on the captured PNG, fix anything that looks '
-                'wrong, confirm KiCad is idle, and describe what you saw before handing off.')
+        sock_arg = f" --socket {socket}" if socket else ""
+        return (f"You did not inspect the board visually after your last edit. Run `{SCRIPTS_PREFIX}/kicad_render_look.py{sock_arg}`, "
+                f"call `{inspect_tool}` on the rendered PNGs, fix anything that looks "
+                "wrong, confirm KiCad is idle, and describe what you saw before handing off.")
     if why == "editor_busy":
-        return ("KiCad reported that it is busy (an armed tool or modal dialog is still open), so the runner "
-                f"could not save. Check {SCRIPTS_PREFIX}/kicad_ipc_status.py or {SCRIPTS_PREFIX}/linux_screen.py look, close any open "
-                "dialog and press Escape until KiCad is idle, then hand off again.")
+        return ("KiCad IPC reported busy, so the runner could not save. "
+                "Wait briefly for the headless api-server to become idle, then hand off again.")
     if why == "pad_exit_failed":
         return "Fix the saved pad exits before handoff. " + result["detail"]
     if why == "connection_open":
@@ -810,8 +805,6 @@ def _finalize_step_result(args, state: dict, path: pathlib.Path, proc, socket: s
                   tokens=used, tokens_total=NO_AGENT if args.agent else known_total(used),
                   calls=NO_AGENT if args.agent else ran, folder=str(folder))
     (folder / "reviews.txt").write_text("\n\n".join(reviews))
-    if args.provider not in MANAGED_PROVIDERS:
-        picture_of_editor(proc.pid, folder / "end.png")
     return result, end_audits
 
 
@@ -888,7 +881,7 @@ def step_rounds(args, task, path, proc, socket, start_check, start_audits, folde
                 break
             reviewed = result["reviewed_sha256"]
             move = next_move(result, reviewing, review_open, sent_back, warning_candidate=warning_candidate)
-        what = _round_feedback_text(args, result, start_check, review_open if move == "back" and result.get("review_receipt") else [])
+        what = _round_feedback_text(args, result, start_check, review_open if move == "back" and result.get("review_receipt") else [], socket=socket)
         if move != "back" or args.agent or args.once:
             break
         if not _maybe_grant_extension(args, state, rounds, start_check, result):
@@ -914,12 +907,12 @@ def step_rounds(args, task, path, proc, socket, start_check, start_audits, folde
         seconds = max(1, int(state["deadline"] - time.time()))
         if managed:
             if result["why"] == "missing_visual_look":
-                state["round_prompt"] = LOOK_ONLY_RETRY_PROMPT.format(path=path, pid=proc.pid, what=what)
+                state["round_prompt"] = LOOK_ONLY_RETRY_PROMPT.format(path=path, socket=socket, what=what)
             else:
                 state["round_prompt"] = f"{state['prompt']}\n\nThe editor still holds the previous round's work.\n{what}"
         else:
             state["argv"] = agent_argv(
-                BACK.format(what=what, now=state["clock"](time.time()), deadline=state["clock"](state["deadline"]), seconds=seconds),
+                BACK.format(what=what, now=state["clock"](time.time()), deadline=state["clock"](state["deadline"]), seconds=seconds, socket=socket),
                 args.model, args.effort, state["session"], resume=True, allowed=allowed_tools(state["mode"]),
             )
     return _finalize_step_result(
@@ -998,9 +991,6 @@ def main() -> int:
     if repo in path.parents:
         raise SystemExit("run this on a throwaway copy outside the checkout")
     tasks = tasks_of(args)
-    if screen_locked():
-        raise SystemExit("the display is locked: nothing ran")
-    refuse_if_editor_running()
 
     proc, socket = open_editor(path)
     pids = [proc.pid]
@@ -1013,9 +1003,6 @@ def main() -> int:
         for number, (name, task) in enumerate(tasks):
             if batch_seconds(1) < 1:
                 stopped = "Routing card deadline reached"
-                break
-            if screen_locked():
-                stopped = "the display is locked"
                 break
             why = not_idle(proc, socket, path)
             if why:

@@ -44,7 +44,7 @@ with the saved file compared; "source" is read from the library.
 
 "KiCad is busy" (`AS_BUSY`), or no answer while a chooser is open, means a
 dialog or an armed tool in the editor, not a hung API: diagnose with
-`scripts/kicad_ipc_status.py`. `run_action` is documented as unstable: leave it.
+headless `kicad-cli api-server`. `run_action` is documented as unstable: leave it.
 
 ## Guarded schematic edits
 

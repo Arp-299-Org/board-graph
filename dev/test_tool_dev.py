@@ -126,7 +126,7 @@ class ToolDevWorkflowTests(unittest.TestCase):
             self.assertNotEqual(fp0["digest"], fp_code["digest"])
 
     def test_live_smoke_refuses_busy_linux_host_and_skips_when_no_ipc_changed(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"BOARD_GRAPH_DEV_LINUX_HOST": "bench@example"}, clear=False):
             root = pathlib.Path(td)
             with mock.patch.object(tool_actions, "check_linux_idle", return_value=(False, "4321 pcbnew demo-board")):
                 res = tool_actions.run_live_smoke(root)

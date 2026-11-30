@@ -29,7 +29,6 @@ import kicad_ipc  # noqa: E402
 import kicad_ipc as kr  # noqa: E402
 import kicad_lay_plan as _plan  # noqa: E402
 import kicad_rules_geom as rg  # noqa: E402
-import linux_screen  # noqa: E402
 import pad_exits  # noqa: E402
 from kicad_lay_plan import (  # noqa: E402
     DEFAULT_ESCAPE_MM,
@@ -99,24 +98,13 @@ TOOL_ROOT = kicad_ipc.TOOL_ROOT
 class KipyLayBoard(kicad_ipc.KipyBoardCacheMixin):
     """Live KiCad IPC adapter reusing kicad_ipc.KipyBoard."""
 
-    def __init__(self, pid: str | None = None, *, socket_path: str | None = None):
+    def __init__(self, *, socket_path: str | None = None):
         explicit = kr.resolve_explicit_socket(socket_path)
-        if explicit:
-            self.route = kr.KipyBoard(socket_path=explicit)
-            self.board = self.route.board
-            self.wait_ready() or self._init_caches()
-            return
-        window = kr.pick_editor(pid)
-        own = pathlib.Path(f"/tmp/kicad/api-{window['pid']}.sock")
-        if not own.exists():
-            editors = [w for w in linux_screen.windows(every=True) if w["app"] == "PCB Editor"]
-            if len({w["pid"] for w in editors}) > 1:
-                raise LayFailure("which_editor", f"pid {window['pid']} has no unique IPC socket beside other PCB Editors")
-        self.route = kr.KipyBoard(str(window["pid"]))
+        if not explicit:
+            raise LayFailure("which_editor", "no KiCad IPC socket specified: pass --socket or set KICAD_API_SOCKET")
+        self.route = kr.KipyBoard(socket_path=explicit)
         self.board = self.route.board
         self.wait_ready()
-        if not window["title"].lstrip("*").startswith(f"{self.route.name} "):
-            raise LayFailure("which_editor", f'IPC answers for {self.route.name}, but window is "{window["title"]}"')
         self._init_caches()
 
     def _init_caches(self) -> None:
@@ -1243,7 +1231,6 @@ class _OrderedStepAction(argparse.Action):
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Lay checked atomic copper in the open PCB Editor over IPC.")
-    parser.add_argument("--pid", help="the PCB Editor pid to use when several are open")
     parser.add_argument("--socket", help="explicit KiCad IPC socket path (headless api-server)")
     verbs = parser.add_subparsers(dest="verb", required=True)
 
@@ -1405,7 +1392,7 @@ def main(argv: list[str] | None = None, board=None) -> int:
 
         if board is None and not sys.platform.startswith("linux"):
             raise LayFailure("bad_request", "run this on the Linux KiCad VM with .venv-kicad-ipc/bin/python where the editor is open")
-        board = board or KipyLayBoard(args.pid, socket_path=args.socket)
+        board = board or KipyLayBoard(socket_path=args.socket)
         if args.verb == "pads":
             result = execute_pads(board, args.pads, args.facing)
         elif args.verb == "zones":
@@ -1425,8 +1412,6 @@ def main(argv: list[str] | None = None, board=None) -> int:
         result = {"ok": False, "verb": args.verb, "status": failure.status, "reason": failure.reason, **failure.extra}
     except LayFailure as failure:
         result = {"ok": False, "verb": args.verb, "status": failure.status, "reason": failure.reason, **failure.extra}
-    except linux_screen.ScreenError as error:
-        result = {"ok": False, "verb": args.verb, "status": "screen_failed", "reason": str(error)}
     except Exception as error:
         result = {"ok": False, "verb": args.verb, "status": "operation_failed", "reason": f"{type(error).__name__}: {error}"}
     if board is not None and "board" not in result:
@@ -1442,4 +1427,4 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     finally:
-        linux_screen.report_routing_handoff()
+        kr.report_routing_handoff()

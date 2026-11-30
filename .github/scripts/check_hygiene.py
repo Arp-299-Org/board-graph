@@ -153,17 +153,17 @@ def _check_file(
 
 def _check_shell_and_workflows() -> list[str]:
     violations: list[str] = []
-    target = REPO_ROOT / "docker/entrypoint.sh"
-    if target.is_file():
+    for target in sorted((REPO_ROOT / "docker").glob("*.sh")):
+        rel = target.relative_to(REPO_ROOT).as_posix()
         raw = target.read_bytes()
         if b"\r\n" in raw:
-            violations.append("docker/entrypoint.sh:1: CRLF line endings forbidden in POSIX shell script")
+            violations.append(f"{rel}:1: CRLF line endings forbidden in POSIX shell script")
         text = raw.decode("utf-8")
         for idx, snippet in enumerate(HEREDOC_PY_RE.findall(text), 1):
             try:
-                compile(snippet, f"docker/entrypoint.sh#{idx}", "exec")
+                compile(snippet, f"{rel}#{idx}", "exec")
             except SyntaxError as exc:
-                violations.append(f"docker/entrypoint.sh: inline Python #{idx} SyntaxError: {exc.msg}")
+                violations.append(f"{rel}: inline Python #{idx} SyntaxError: {exc.msg}")
     for wf in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
         rel = wf.relative_to(REPO_ROOT).as_posix()
         for idx, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):

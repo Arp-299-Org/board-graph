@@ -82,8 +82,8 @@ class Parsing(unittest.TestCase):
         args = ke.parse_args(["list", "--net", "/ENC_A", "--box", "1", "2", "3", "4"])
         self.assertEqual((args.verb, args.net, args.box), ("list", "/ENC_A", [1.0, 2.0, 3.0, 4.0]))
         self.assertEqual(ke.parse_args(["delete", "a", "b"]).ids, ["a", "b"])
-        args = ke.parse_args(["--pid", "42", "move-via", "v1", "117.6", "105.7"])
-        self.assertEqual((args.pid, args.id, args.x, args.y), ("42", "v1", 117.6, 105.7))
+        args = ke.parse_args(["--socket", "ipc:///tmp/h.sock", "move-via", "v1", "117.6", "105.7"])
+        self.assertEqual((args.socket, args.id, args.x, args.y), ("ipc:///tmp/h.sock", "v1", 117.6, 105.7))
         args = ke.parse_args(["move-text", "t1", "10", "20"])
         self.assertEqual((args.id, args.ref, args.x, args.y), ("t1", None, 10.0, 20.0))
         args = ke.parse_args(["move-text", "--ref", "R44", "10", "20"])
@@ -264,20 +264,11 @@ class WhichEditor(unittest.TestCase):
             board.copper()
         self.assertEqual(caught.exception.status, "busy")
 
-    def test_no_single_editor(self):
-        import kicad_ipc as kr
-        with patch.object(kr, "pick_editor", side_effect=kr.RouteFailure("bad_request", "2 PCB Editor windows")):
+    def test_missing_socket_refuses_cleanly(self):
+        import os
+        with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ke.EditFailure) as caught:
                 ke.connect(None)
-        self.assertEqual(caught.exception.status, "which_editor")
-
-    def test_shared_socket_with_several_editors(self):
-        import kicad_ipc as kr
-        window = {"pid": 999999, "number": 1, "title": "demo PCB Editor", "app": "PCB Editor"}
-        other = dict(window, pid=999998, number=2)
-        with patch.object(kr, "pick_editor", return_value=window), patch.object(ke.linux_screen, "windows", return_value=[window, other]):
-            with self.assertRaises(ke.EditFailure) as caught:
-                ke.connect("999999")
         self.assertEqual(caught.exception.status, "which_editor")
         self.assertIn("socket", caught.exception.reason)
 

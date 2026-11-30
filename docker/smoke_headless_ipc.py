@@ -67,7 +67,7 @@ MINIMAL_PRO = json.dumps({"meta": {"filename": "smoke.kicad_pro", "version": 1}}
 
 def _probe_cli() -> None:
     cli = str(kicad_install.KICAD_CLI)
-    print(f"KICAD_CLI={cli} headless={kicad_install.headless_ipc_enabled()}", flush=True)
+    print(f"KICAD_CLI={cli}", flush=True)
     for args in (["--version"], ["api-server", "--help"]):
         res = subprocess.run([cli, *args], capture_output=True, text=True, check=False)
         print(f"$ {cli} {' '.join(args)} (rc={res.returncode})\n{res.stdout}{res.stderr}", flush=True)
@@ -78,7 +78,6 @@ def _probe_cli() -> None:
 
 
 def main() -> int:
-    os.environ["BOARD_GRAPH_HEADLESS_IPC"] = "1"
     _probe_cli()
     with tempfile.TemporaryDirectory(prefix="bg-headless-smoke-") as tmp:
         root = pathlib.Path(tmp)
@@ -178,14 +177,11 @@ def main() -> int:
         finally:
             editor_step_kicad.close_editor(proc)
 
-        import board_placement_snapshot  # noqa: E402
         import board_sync_models  # noqa: E402
         import render_board_views  # noqa: E402
         stripped = out_dir / "stripped.kicad_pcb"
         if not render_board_views.strip_zones(pcb, stripped) or not stripped.is_file():
             raise SystemExit("render_board_views.strip_zones failed")
-        if not board_placement_snapshot.normalize_pcb(pcb):
-            raise SystemExit("board_placement_snapshot.normalize_pcb headless failed")
         board_sync_models.apply_models_pure_python(stripped, [{"ref": "R1", "model_path": "${KIPRJMOD}/models/R0603.step"}])
         if "R0603.step" not in stripped.read_text(encoding="utf-8"):
             raise SystemExit("board_sync_models.apply_models_pure_python did not attach model")

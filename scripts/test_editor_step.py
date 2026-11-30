@@ -84,7 +84,7 @@ TRANSCRIPT = [
     used_bash("e", f"{EDIT} list --net /LED2_K"), answered("e", '{"ok": true, "verb": "list", "status": "done"}'),
     used_bash("f", f"{EDIT} delete 593be3cf"), answered("f", '{"ok": true, "verb": "delete", "status": "done"}'),
     used_bash("g", ROUTE), answered("g", '{"ok": true, "status": "laid"}'),
-    used_bash("h", ".venv-kicad-ipc/bin/python scripts/linux_screen.py look"), answered("h", "/tmp/look.png"),
+    used_bash("h", ".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock"), answered("h", "/tmp/look.png"),
     used_bash("i", "date"), answered("i", "Tue Nov 10 18:00:52 MST 2026"),
     used_bash("j", "date"), answered("j", "Tue Nov 10 18:01:52 MST 2026"),
     json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "k", "name": "Read", "input": {"file_path": "/tmp/x.png"}}]}}),
@@ -441,7 +441,7 @@ class CodexStep(unittest.TestCase):
         self.assertEqual(result["rounds"], 2)
         self.assertEqual(result["reviews"], 1)
         self.assertFalse(result["stalled"])
-        self.assertIn("linux_screen.py look", self.events[1][4])
+        self.assertIn("kicad_render_look.py", self.events[1][4])
         self.assertIn("view_image", self.events[1][4])
 
     def test_operator_that_never_looks_is_rejected_without_review(self):
@@ -475,7 +475,7 @@ class CodexStep(unittest.TestCase):
         self.assertEqual(result["rounds"], 2)
         self.assertEqual(result["reviews"], 1)
         self.assertFalse(result["stalled"])
-        self.assertIn("KiCad reported that it is busy", self.events[1][4])
+        self.assertIn("KiCad IPC reported busy", self.events[1][4])
 
     def test_persistent_editor_busy_stops_after_retry_cap(self):
         self.args.once = False
@@ -520,7 +520,7 @@ class CodexStep(unittest.TestCase):
 
         self.decide.side_effect = save_and_check
         self.resources.enter_context(mock.patch.object(editor_step, "ROUTING", {}))
-        for name, returned in {"screen_locked": False, "refuse_if_editor_running": None, "open_editor": (proc, "socket"),
+        for name, returned in {"open_editor": (proc, "socket"),
                                "not_idle": "", "close_editor": None, "editor_board": None, "design_check": START,
                                "audits": []}.items():
             self.resources.enter_context(mock.patch.object(editor_step, name, return_value=returned))
@@ -959,21 +959,6 @@ class WhichBoard(unittest.TestCase):
                                                 pathlib.Path("/a/run/board/demo.kicad_pcb")))
 
 
-class RunningEditors(unittest.TestCase):
-    def test_the_editor_program_counts(self):
-        lines = ("40210 /Applications/KiCad/KiCad.app/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew /Users/x/run1/board/demo.kicad_pcb\n"
-                 "40300 pcbnew\n")
-        self.assertEqual(editor_step.running_editors(lines), [40210, 40300])
-
-    def test_a_command_that_only_names_the_editor_does_not(self):
-        lines = ("512 /bin/sh -c pkill -f pcbnew\n"
-                 "513 /usr/bin/python3 scripts/editor_step.py /tmp/x/pcbnew-copy/demo.kicad_pcb\n")
-        self.assertEqual(editor_step.running_editors(lines), [])
-
-    def test_none_running(self):
-        self.assertEqual(editor_step.running_editors(""), [])
-
-
 class GeminiAndCrossProviderStep(unittest.TestCase):
     def setUp(self):
         self.resources = ExitStack()
@@ -1128,7 +1113,7 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
         self.assertIn("0.02 mm", g)
         self.assertIn('"steps"', g)
 
-        # Prompt tells Codex & Gemini not to probe kicad_ipc_status.py at startup, writes board-context.txt,
+        # Prompt uses headless KiCad IPC, writes board-context.txt,
         # inlines routing_agent.plan for operator & reviewer, and includes plan in Gemini review read_paths.
         pcb_with_pads = """(kicad_pcb
   (version 20260206)
@@ -1158,7 +1143,7 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
         self.assertTrue(res["passed"])
         op_prompt = self.events[0][5]
         rev_prompt = self.events[1][5]
-        self.assertIn("do not call kicad_ipc_status.py at startup", op_prompt)
+        self.assertIn("headless KiCad IPC", op_prompt)
         self.assertIn("Auto-generated board geometry brief", op_prompt)
         self.assertIn("Board routing plan (plan.md)", op_prompt)
         self.assertIn("Route /SIG on F.Cu straight down.", op_prompt)
@@ -1175,7 +1160,7 @@ class GeminiAndCrossProviderStep(unittest.TestCase):
                                      "sock", START, [], self.folder, self.folder)[0]
         self.assertTrue(res_codex["passed"])
         codex_prompt = self.events[0][5]
-        self.assertIn("do not call kicad_ipc_status.py at startup", codex_prompt)
+        self.assertIn("headless KiCad IPC", codex_prompt)
         self.assertIn("Auto-generated board geometry brief", codex_prompt)
         self.assertIn("Board routing plan (plan.md)", codex_prompt)
 
@@ -2236,8 +2221,6 @@ class V281FixesTests(unittest.TestCase):
             proc = SimpleNamespace(pid=4242)
             with (
                 mock.patch.object(sys, "argv", ["editor_step.py", str(pcb), "--task", "Connection: J1.1 J2.1 /SIG1", "--agent", "true"]),
-                mock.patch.object(editor_step, "screen_locked", return_value=False),
-                mock.patch.object(editor_step, "refuse_if_editor_running"),
                 mock.patch.object(editor_step, "open_editor", return_value=(proc, "ipc://sock")),
                 mock.patch.object(editor_step, "editor_board"),
                 mock.patch.object(editor_step, "design_check", side_effect=RuntimeError("drc boom")),

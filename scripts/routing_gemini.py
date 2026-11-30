@@ -20,7 +20,6 @@ DEFAULT_REVIEW_MODEL = "gemini-4-neon-low"
 KINDS = ("input", "output", "thinking", "cache_read", "cache_write")
 OPERATOR_ENV = (
     "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR",
-    "DISPLAY", "XAUTHORITY",
     "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
     "SYSTEMROOT", "TEMP", "TMP",
     "BOARD", "SOCKET", "KICAD_API_SOCKET", "ROUTING_HANDOFF_AT",
@@ -353,7 +352,7 @@ def _step_summary(event: dict) -> str:
         return ""
     if tool == "run_command":
         cmd = str(((step.get("tool_info") or {}).get("parameters") or {}).get("CommandLine") or "").strip()
-        for name in ("kicad_lay.py", "kicad_edit.py", "linux_screen.py", "kicad_render_look.py"):
+        for name in ("kicad_lay.py", "kicad_edit.py", "kicad_render_look.py"):
             if name in cmd:
                 return name
         return cmd.split()[0] if cmd else "run_command"

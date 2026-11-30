@@ -17,7 +17,7 @@ OPERATOR_DISABLED = ("multi_agent", "code_mode", "plugins", "remote_plugin", "ap
                      "browser_use", "computer_use", "artifact", "image_generation", "goals")
 DISABLED = ("shell_tool", "unified_exec", "view_image", *OPERATOR_DISABLED)
 KINDS = ("input", "output", "thinking", "cache_read", "cache_write")
-OPERATOR_ENV = ("HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "DISPLAY", "XAUTHORITY", "CODEX_HOME", "OPENAI_API_KEY",
+OPERATOR_ENV = ("HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME", "OPENAI_API_KEY",
                 "SYSTEMROOT", "TEMP", "TMP", "BOARD", "SOCKET", "KICAD_API_SOCKET", "ROUTING_HANDOFF_AT",
                 "BOARD_GRAPH_PROJECT", "BOARD_GRAPH_BOARD", "BOARD_GRAPH_SITE", "BOARD_GRAPH_BOARDS",
                 "KICAD_PYTHON", "KICAD_IPC_PYTHON")
@@ -399,45 +399,6 @@ def _command_parts(command: str) -> list[list[str]]:
     return [part for part in parts if part]
 
 
-def _valid_editor_look(after: list[str], output: str, exit_code, status: str, board_stem: str | None = None) -> bool:
-    """True only when linux_screen.py look exited 0, targeted the assigned PCB Editor (or whole screen), and wrote a PNG."""
-    if exit_code != 0 or status == "failed":
-        return False
-    args = after[1:]
-    target = None
-    idx = 0
-    while idx < len(args):
-        word = args[idx]
-        if word in ("--width", "--out"):
-            idx += 2
-            continue
-        if word.startswith("-"):
-            idx += 1
-            continue
-        target = word
-        break
-    if target is not None and not (target.startswith("#") or "pcb" in target.lower() or "kicad" in target.lower()):
-        return False
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not any(line.lower().endswith(".png") for line in lines):
-        return False
-    for line in lines:
-        match = re.search(r"px of window #\d+ \(([^:]+):\s*(.+)\);\s*1 px =", line)
-        if match:
-            app, title = match[1].strip(), match[2].strip()
-            if app != "PCB Editor":
-                return False
-            if board_stem and title.removeprefix("*") not in (
-                    f"{board_stem} \u2014 PCB Editor",
-                    f"{board_stem} [Read Only] \u2014 PCB Editor",
-                    f"{board_stem} - PCB Editor",
-                    f"{board_stem} [Read Only] - PCB Editor"):
-                return False
-        elif "px of window #" in line and "(PCB Editor:" not in line:
-            return False
-    return True
-
-
 _WRAPPER_RE = re.compile(
     r"(?:\b(?:import|from)\s+(?:kicad_edit|kicad_lay|kicad_ipc|kipy|pcbnew)\b|(?:\bpython[0-9.]*\b|\bpy\b)[^\n]*?/tmp/[^\s\"']+\.py\b)"
 )
@@ -446,7 +407,7 @@ _WRAPPER_RE = re.compile(
 def _is_wrapper_command(command: str, parts: list[list[str]]) -> bool:
     """Detect ad-hoc inline or /tmp Python wrappers importing KiCad IPC internals instead of repo scripts."""
     if any(_script_index(words, name) is not None
-           for words in parts for name in ("kicad_edit.py", "kicad_lay.py", "kicad_ipc_status.py", "linux_screen.py")):
+           for words in parts for name in ("kicad_edit.py", "kicad_lay.py", "kicad_render_look.py")):
         return False
     return bool(_WRAPPER_RE.search(command))
 
@@ -514,16 +475,6 @@ def audit_commands(entries, board_stem: str | None = None):
                             cmd_refusal_keys.append(f"kicad_edit: {st}: {reason}" if reason else f"kicad_edit: {st}")
                     else:
                         edited, looked_after_edit = True, False
-            elif (idx := _script_index(words, "linux_screen.py")) is not None:
-                matched = True
-                after = words[idx + 1:]
-                if after[:1] == ["look"]:
-                    if _valid_editor_look(after, output, exit_code, item_status, board_stem=board_stem):
-                        looks += 1
-                        if edited:
-                            looked_after_edit = True
-                else:
-                    mac_calls += 1
             elif _script_index(words, "kicad_render_look.py") is not None:
                 matched = True
                 if exit_code == 0 and item_status != "failed" and any(
@@ -532,9 +483,6 @@ def audit_commands(entries, board_stem: str | None = None):
                     looks += 1
                     if edited:
                         looked_after_edit = True
-            elif _script_index(words, "kicad_ipc_status.py") is not None:
-                matched = True
-                mac_calls += 1
         if cmd_refusal_keys:
             refusal_seconds += dur
             each_dur = dur / len(cmd_refusal_keys)

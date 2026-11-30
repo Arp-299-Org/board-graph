@@ -36,8 +36,6 @@ if ! command -v "$BG_BIN" >/dev/null 2>&1; then
   BG_BIN="${TOOL_ROOT}/scripts/board_graph_cli.py"
 fi
 
-export DISPLAY="${DISPLAY:-:99}"
-export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
 export KICAD_IPC_PYTHON="${KICAD_IPC_PYTHON:-/opt/board-graph/.venv-kicad-ipc/bin/python}"
 if [[ "$PROVIDER" == "claude" ]]; then
   # Prevent Claude Code non-interactive print mode from killing long subagents at 10m.

@@ -404,7 +404,7 @@ def calls(lines) -> dict:
         elif (idx := _find_script(words, "kicad_edit.py")) is not None:
             verb = _edit_verb(words[idx + 1:])
             edit[verb] += 1
-        elif (idx := _find_script(words, "linux_screen.py")) is not None and words[idx + 1:][:1] == ["look"]:
+        elif _find_script(words, "kicad_render_look.py") is not None:
             looks += 1
         else:
             other += 1

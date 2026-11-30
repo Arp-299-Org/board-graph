@@ -32,7 +32,6 @@ SUBCOMMANDS = {
     "view": "scripts/board_graph_view.py",
     "serve": "scripts/board_graph_serve.py",
     "hub": "scripts/board_graph_hub.py",
-    "screen": "scripts/linux_screen.py",
     "tidy": "scripts/tidy.py",
     "boards": "scripts/boards.py",
     "tool": "scripts/board_graph_tool.py",
@@ -92,7 +91,6 @@ def usage(out=None) -> None:
         "  view ...               scripts/board_graph_view.py\n"
         "  serve ...              scripts/board_graph_serve.py\n"
         "  hub ...                scripts/board_graph_hub.py (multi-run flat 2D dashboard)\n"
-        "  screen ...             scripts/linux_screen.py (X11/Xvfb windows and screenshots)\n"
         "  tidy ...               scripts/tidy.py\n"
         "  boards ...             scripts/boards.py\n"
         "  tool ...               scripts/board_graph_tool.py (auto-adds --root DIR)\n"
@@ -109,7 +107,7 @@ def usage(out=None) -> None:
         "  sync-pcb ...           scripts/board_sync_pcb.py (sync schematic netlist/fields into PCB offline)\n"
         "  make-step ...          scripts/board_make_step.py (parametric STEP 3D model generator)\n"
         "  sync-models ...        scripts/board_sync_models.py (attach STEP models & sync .pretty/ offline)\n"
-        "  placement-snapshot ... scripts/board_placement_snapshot.py (normalize, check silkscreen, snapshot & render)\n"
+        "  placement-snapshot ... scripts/board_placement_snapshot.py (check silkscreen, snapshot & render)\n"
         "  verify-prepare ...     scripts/board_verify_prepare.py (run checks & stamp reports + exclusions)\n"
         "  quote-package ...      scripts/board_quote_package.py (Gerbers, IPC netlist, BOM/CPL, checksums)\n"
         "  heal ...               scripts/board_heal.py (6-card tool self-healing workflow & gate)\n"

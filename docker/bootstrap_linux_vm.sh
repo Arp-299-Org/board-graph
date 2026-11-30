@@ -5,7 +5,6 @@ PROVIDER=""
 REPO_URL="https://github.com/Arp-299-Org/board-graph.git"
 BRANCH=""
 INSTALL_DIR="/opt/board-graph"
-DISPLAY_NUM="${DISPLAY:-:99}"
 
 usage() {
   cat <<'EOF'
@@ -39,15 +38,13 @@ if [ "$(id -u)" -ne 0 ]; then
   SUDO="sudo"
 fi
 
-echo "==> Installing Ubuntu 24.04 + KiCad 10 + headless Xvfb dependencies..."
+echo "==> Installing Ubuntu 24.04 + KiCad 11 nightly headless dependencies..."
 $SUDO apt-get update
 $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  ca-certificates curl dbus-x11 git gnupg imagemagick libgl1-mesa-dri \
-  openbox python3 python3-pip python3-venv rsync software-properties-common \
-  xdotool xvfb
+  ca-certificates curl git gnupg python3 python3-pip python3-venv rsync software-properties-common
 
-if ! apt-cache policy kicad | grep -q "kicad-10.0-releases"; then
-  $SUDO add-apt-repository -y ppa:kicad/kicad-10.0-releases
+if ! apt-cache policy kicad-nightly | grep -q "kicad-dev-nightly"; then
+  $SUDO add-apt-repository -y ppa:kicad/kicad-dev-nightly
 fi
 
 if ! command -v gh >/dev/null 2>&1; then
@@ -60,8 +57,11 @@ if ! command -v gh >/dev/null 2>&1; then
 fi
 
 $SUDO apt-get update
+EXTRA_LIBS=""
+if apt-cache show kicad-nightly-symbols >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-symbols"; fi
+if apt-cache show kicad-nightly-footprints >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-footprints"; fi
 $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  kicad kicad-symbols kicad-footprints gh
+  kicad-nightly $EXTRA_LIBS gh
 
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed -E 's/^v([0-9]+).*/\1/')" -lt 20 ]; then
   echo "==> Installing Node.js 22 LTS..."
@@ -94,15 +94,15 @@ if [ ! -x "${INSTALL_DIR}/.venv-kicad-ipc/bin/python" ]; then
   /usr/bin/python3 -m venv "${INSTALL_DIR}/.venv-kicad-ipc"
 fi
 "${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install --upgrade pip setuptools wheel
-"${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install -r "${INSTALL_DIR}/scripts/kicad-ipc-requirements.txt"
+"${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install pymupdf "kicad-python>=0.8.0" pynng protobuf
 "${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install --no-cache-dir --no-deps --no-build-isolation -e "$INSTALL_DIR"
 
-echo "==> Configuring KiCad 10 headless IPC settings..."
+echo "==> Configuring KiCad 11 nightly headless IPC settings..."
 python3 - <<'PY'
 import json, pathlib, shutil
-cfg_dir = pathlib.Path.home() / ".config" / "kicad" / "10.0"
+cfg_dir = pathlib.Path.home() / ".config" / "kicad" / "10.99"
 cfg_dir.mkdir(parents=True, exist_ok=True)
-template_dir = pathlib.Path("/usr/share/kicad/template")
+template_dir = pathlib.Path("/usr/share/kicad-nightly/template")
 fallbacks = {
     "sym-lib-table": "(sym_lib_table\n  (version 7)\n)\n",
     "fp-lib-table": "(fp_lib_table\n  (version 7)\n)\n",
@@ -121,44 +121,16 @@ cfg_file = cfg_dir / "kicad_common.json"
 data = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.is_file() else {}
 data.setdefault("meta", {})["version"] = 6
 data.setdefault("api", {})["enable_server"] = True
-prompts = data.setdefault("do_not_show_again", {})
-prompts["data_collection_prompt"] = True
-prompts["update_check_prompt"] = True
-data.setdefault("graphics", {})["canvas_type"] = 2
 cfg_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-
-for fname, ver in (
-    ("kicad.json", 0), ("pcbnew.json", 5), ("eeschema.json", 0), ("fpedit.json", 0),
-    ("symbol_editor.json", 0), ("gerbview.json", 0), ("pl_editor.json", 0),
-    ("cvpcb.json", 0), ("3d_viewer.json", 0), ("kipython.json", 0),
-):
-    target = cfg_dir / fname
-    if not target.exists():
-        payload = {"meta": {"version": ver}, "system": {"first_run_shown": True}}
-        if fname == "kicad.json":
-            payload["system"]["check_for_kicad_updates"] = False
-        target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 PY
 
 mkdir -p /tmp/kicad "${HOME}/steps"
-export DISPLAY="${DISPLAY_NUM}"
-export LIBGL_ALWAYS_SOFTWARE=1
-export NO_AT_BRIDGE=1
 export PATH="${INSTALL_DIR}/.venv-kicad-ipc/bin:${PATH}"
-
-if ! pgrep -f "Xvfb ${DISPLAY_NUM}" >/dev/null 2>&1; then
-  nohup Xvfb "${DISPLAY_NUM}" -screen 0 1920x1080x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
-  sleep 1
-fi
-if ! pgrep -x openbox >/dev/null 2>&1; then
-  nohup openbox >/tmp/openbox.log 2>&1 &
-  sleep 1
-fi
 
 echo ""
 echo "==> Bootstrap complete for provider: ${PROVIDER} (branch: ${BRANCH})"
 echo "1. Verify headless KiCad IPC smoke test:"
-echo "   DISPLAY=${DISPLAY_NUM} LIBGL_ALWAYS_SOFTWARE=1 ${INSTALL_DIR}/.venv-kicad-ipc/bin/python ${INSTALL_DIR}/docker/smoke_linux_ipc.py"
+echo "   ${INSTALL_DIR}/.venv-kicad-ipc/bin/python ${INSTALL_DIR}/docker/smoke_headless_ipc.py"
 echo "2. Authenticate your subscription:"
 case "$PROVIDER" in
   claude)

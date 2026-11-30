@@ -25,7 +25,6 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import kicad_rules_geom as rg  # noqa: E402
-import linux_screen  # noqa: E402
 import tool_paths  # noqa: E402
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
@@ -304,7 +303,7 @@ class KipyBoardCacheMixin:
         self._raw_zones = {}
 
     def _wait_ready_if_present(self) -> None:
-        if not hasattr(self.board, "get_active_layer"):
+        if not hasattr(self.board, "get_enabled_layers"):
             return
         wait_fn = getattr(self, "wait_ready", None)
         if callable(wait_fn):
@@ -519,30 +518,28 @@ def resolve_explicit_socket(socket_path: str | None = None) -> str | None:
     return None
 
 
-def pick_editor(pid: str | None) -> dict:
-    """Return the single matching PCB Editor X11 window dict."""
-    editors = [w for w in linux_screen.windows() if w["app"] == "PCB Editor"]
-    if pid:
-        editors = [w for w in editors if str(w["pid"]) == pid]
-    if len(editors) != 1:
-        listing = "; ".join(f'pid {w["pid"]}: {w["title"]}' for w in editors) or "none"
-        raise RouteFailure("bad_request", f"{len(editors)} PCB Editor windows to choose from ({listing}): name one with --pid")
-    return editors[0]
+def report_routing_handoff() -> None:
+    """Emit a soft handoff notice on stderr when ROUTING_HANDOFF_AT has elapsed."""
+    deadline = os.environ.get("ROUTING_HANDOFF_AT")
+    if deadline and time.time() >= float(deadline):
+        print(
+            "Routing handoff requested. Finish or cancel the current gesture, leave KiCad idle "
+            "and return now for inspection.",
+            file=sys.stderr,
+        )
 
 
 class KipyBoard(KipyBoardCacheMixin):
-    """Live open KiCad board over IPC, bound to an explicit socket or `pid`'s socket."""
+    """Live headless KiCad board over IPC, bound to an explicit socket."""
 
-    def __init__(self, pid: str | None = None, *, socket_path: str | None = None):
+    def __init__(self, socket_path: str | None = None):
         from kipy import KiCad
         from kipy.util.board_layer import canonical_name, is_copper_layer, layer_from_canonical_name
 
         self.canonical_name, self.layer_id, self.is_copper = canonical_name, layer_from_canonical_name, is_copper_layer
-        if socket_path:
-            uri = normalize_socket_uri(socket_path)
-        else:
-            own = f"/tmp/kicad/api-{pid}.sock"
-            uri = f"ipc://{own}" if pid and os.path.exists(own) else None
+        uri = resolve_explicit_socket(socket_path)
+        if not uri:
+            raise RouteFailure("bad_request", "no KiCad IPC socket specified: pass --socket or set KICAD_API_SOCKET")
         self.kicad = KiCad(socket_path=uri, timeout_ms=60000)
         self.board = self.kicad.get_board()
         self.name = pathlib.PurePosixPath(self.board.document.board_filename).stem
@@ -613,13 +610,6 @@ class KipyBoard(KipyBoardCacheMixin):
 
     def net_names(self) -> list[str]:
         return list(self.net_map())
-
-    def active_layer(self) -> str:
-        return self.canonical_name(self.board.get_active_layer())
-
-    def set_active_layer(self, name: str) -> None:
-        self.wait_ready()
-        self.board.set_active_layer(self.layer_id(name))
 
     def items(self) -> list[Item]:
         self.wait_ready()

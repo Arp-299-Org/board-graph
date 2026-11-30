@@ -15,7 +15,7 @@ DRC against that project's baseline.
 | Lay checked 45-degree copper chunks | `scripts/kicad_lay.py --pid PID batch --json '...'` or `--stdin` (or `route START TARGET ...`) | Pad centers snapped, 45-degree geometry, centered pad exits, live route quality, connectivity, and `kicad-cli` DRC diff pass; auto-rolls back on any failure |
 | Lay copper pours and stitching vias | `kicad_lay.py zones`, `pour --net GND --layer In1.Cu --board-outline ...`, or `batch` `"pours"` / `"vias"` | Refilled planes, thermal spokes, no isolated islands or broken return paths |
 | Exact edits on existing copper | `scripts/kicad_edit.py --pid PID` (`list`, `delete`, `move-via`, `move-text`) | Atomic single-commit edit with JSON before/after read-back |
-| Visual inspection (required) | `python3 scripts/linux_screen.py look "PCB Editor"` and inspect the PNG | Clean pad entries, no needless detours, crowded neighbors, or fragmented pours |
+| Visual inspection (required) | `python3 scripts/kicad_render_look.py --socket $KICAD_API_SOCKET` and inspect the PNGs | Clean pad entries, no needless detours, crowded neighbors, or fragmented pours |
 
 ## When a route is blocked
 

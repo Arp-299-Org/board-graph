@@ -206,9 +206,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--board", type=str, required=True)
     ap.add_argument("--out", type=pathlib.Path, required=True)
-    default_quality = "basic" if os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1" else "high"
-    ap.add_argument("--quality", choices=("basic", "high"), default=default_quality,
-                    help="KiCad 3D render quality. Defaults to basic when LIBGL_ALWAYS_SOFTWARE=1.")
+    ap.add_argument("--quality", choices=("basic", "high"), default="basic",
+                    help="KiCad 3D render quality (default: basic).")
     args = ap.parse_args()
     board = resolve_board_arg(args.board)
     if not board.is_file():
@@ -218,7 +217,7 @@ def main() -> None:
     render_snapshot(board, out, quality=args.quality)
 
 
-def render_snapshot(board, out, root=None, *, quality="high"):
+def render_snapshot(board, out, root=None, *, quality="basic"):
     # Keep the source beside its models, with a private filename throughout this render.
     with tempfile.TemporaryDirectory(prefix="board-views-") as folder:
         stage = pathlib.Path(folder)
