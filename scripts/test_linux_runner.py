@@ -32,9 +32,9 @@ class KicadInstallLinuxTests(unittest.TestCase):
     def test_linux_paths_and_env_overrides(self):
         with mock.patch.object(sys, "platform", "linux"):
             with mock.patch.dict(os.environ, {}, clear=False):
-                for key in ("KICAD_CLI", "KICAD_PYTHON"):
+                for key in ("KICAD_CLI", "KICAD_PYTHON", "KICAD_SHARE"):
                     os.environ.pop(key, None)
-                with mock.patch("shutil.which", return_value=None):
+                with mock.patch("shutil.which", return_value=None), mock.patch.object(pathlib.Path, "is_dir", return_value=False):
                     reloaded = importlib.reload(kicad_install)
                     self.assertEqual(reloaded.KICAD_CLI.as_posix(), "/usr/bin/kicad-cli")
                     self.assertEqual(reloaded.KICAD_PYTHON.as_posix(), "/usr/bin/python3")

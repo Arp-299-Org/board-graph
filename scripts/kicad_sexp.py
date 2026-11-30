@@ -85,6 +85,9 @@ def child(node, tag: str):
             if trans and len(trans[0]) >= 3:
                 rot = children(tr[0], "rotate")
                 if rot and len(rot[0]) >= 2:
+                    angle = _canonical_angle(rot[0][1])
+                    if angle is not None:
+                        return ["at", trans[0][1], trans[0][2]] if angle == "0" else ["at", trans[0][1], trans[0][2], angle]
                     return ["at", trans[0][1], trans[0][2], rot[0][1]]
                 return ["at", trans[0][1], trans[0][2]]
     return None

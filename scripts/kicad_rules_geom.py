@@ -24,11 +24,12 @@ ENDPOINT_EPS_MM = 1e-4
 TOP_LEVEL_HEADERS = ("version", "generator", "generator_version")
 FOOTPRINT_HEADER = {"version", "generator", "generator_version"}
 _NUMERIC_SEXP_HEADS = frozenset({
-    "at", "start", "mid", "end", "center", "size", "drill", "width", "thickness",
+    "at", "translate", "rotate", "scale", "start", "mid", "end", "center", "size", "drill", "width", "thickness",
     "roundrect_rratio", "clearance", "solder_mask_margin", "solder_paste_margin",
     "solder_paste_ratio", "thermal_gap", "thermal_bridge_width", "xyz", "xy",
 })
 _KICAD10_SETUP_DEFAULTS = (
+    ["allow_soldermask_bridges_in_footprints", "no"],
     ["tenting", ["front", "yes"], ["back", "yes"]],
     ["covering", ["front", "no"], ["back", "no"]],
     ["plugging", ["front", "no"], ["back", "no"]],
@@ -861,19 +862,57 @@ def _is_hidden_property(prop_node: list) -> bool:
     return any(part == "hide" or part == ["hide", "yes"] for part in prop_node[3:])
 
 
+def _canonicalize_footprint_transform(node: list):
+    """Convert KiCad 11 unit-scale `(transform (translate x y) (rotate r) (scale 1 1))` to canonical `(at ...)`."""
+    tx = ty = None
+    rot = "0"
+    for part in node[1:]:
+        if not isinstance(part, list) or not part:
+            return None
+        tag = part[0]
+        if tag == "translate" and len(part) == 3:
+            tx, ty = canonical_num_token(part[1]), canonical_num_token(part[2])
+        elif tag == "rotate" and len(part) == 2:
+            rot = canonical_num_token(part[1])
+        elif tag == "scale" and len(part) == 3:
+            if canonical_num_token(part[1]) != "1" or canonical_num_token(part[2]) != "1":
+                return None
+        else:
+            return None
+    if tx is None or ty is None:
+        return None
+    at_node = kicad_sexp.normalize_angles(["at", tx, ty, rot])
+    return [at_node[0], *(canonical_num_token(tok) for tok in at_node[1:])]
+
+
 def canonicalize_guard_node(node, net_map: dict[str, str], parent_head: str = "", fp_lib: str = ""):
-    """Normalize KiCad 8/9 vs KiCad 10 harmless serialization diffs after angle normalization."""
+    """Normalize KiCad 8/9 vs KiCad 10/11 harmless serialization diffs after angle normalization."""
     if not isinstance(node, list) or not node:
         return canonical_num_token(node) if parent_head in _NUMERIC_SEXP_HEADS else node
     if _legacy_unfilled_graphic(node, parent_head):
         return ["fill", "no"]
     head = node[0]
+    if head == "transform" and parent_head == "footprint":
+        as_at = _canonicalize_footprint_transform(node)
+        if as_at is not None:
+            return as_at
     if head == "net" and len(node) >= 3:
         return ["net", str(node[2])]
     if head == "net" and len(node) == 2 and parent_head in ("zone", "segment", "arc", "via"):
         tok = str(node[1])
         if tok in net_map:
             return ["net", net_map[tok]]
+    if head == "layers":
+        entries = []
+        for part in node[1:]:
+            if isinstance(part, list) and len(part) >= 3:
+                entry = part[1:]
+                if entry == ["Margin", "user"]:
+                    continue
+                entries.append(entry)
+            else:
+                entries.append(part)
+        return [head] + sorted(entries, key=repr)
     cur_lib = node[1] if head == "footprint" and len(node) > 1 and isinstance(node[1], str) else fp_lib
     out = [head]
     hidden = head == "property" and _is_hidden_property(node)
@@ -886,6 +925,8 @@ def canonicalize_guard_node(node, net_map: dict[str, str], parent_head: str = ""
             continue
         if isinstance(part, list) and part:
             if part[0] in ("uuid", "tstamp"):
+                continue
+            if head == "general" and part == ["legacy_teardrops", "no"]:
                 continue
             if head == "footprint":
                 if (part[0] in FOOTPRINT_HEADER or part == ["embedded_fonts", "no"]
