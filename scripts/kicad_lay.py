@@ -99,7 +99,13 @@ TOOL_ROOT = kicad_ipc.TOOL_ROOT
 class KipyLayBoard(kicad_ipc.KipyBoardCacheMixin):
     """Live KiCad IPC adapter reusing kicad_ipc.KipyBoard."""
 
-    def __init__(self, pid: str | None = None):
+    def __init__(self, pid: str | None = None, *, socket_path: str | None = None):
+        explicit = kr.resolve_explicit_socket(socket_path)
+        if explicit:
+            self.route = kr.KipyBoard(socket_path=explicit)
+            self.board = self.route.board
+            self.wait_ready() or self._init_caches()
+            return
         window = kr.pick_editor(pid)
         own = pathlib.Path(f"/tmp/kicad/api-{window['pid']}.sock")
         if not own.exists():
@@ -1238,6 +1244,7 @@ class _OrderedStepAction(argparse.Action):
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Lay checked atomic copper in the open PCB Editor over IPC.")
     parser.add_argument("--pid", help="the PCB Editor pid to use when several are open")
+    parser.add_argument("--socket", help="explicit KiCad IPC socket path (headless api-server)")
     verbs = parser.add_subparsers(dest="verb", required=True)
 
     p_pads = verbs.add_parser("pads", help="inspect pad centers, shapes, layers, netclasses and facing short edges")
@@ -1398,7 +1405,7 @@ def main(argv: list[str] | None = None, board=None) -> int:
 
         if board is None and not sys.platform.startswith("linux"):
             raise LayFailure("bad_request", "run this on the Linux KiCad VM with .venv-kicad-ipc/bin/python where the editor is open")
-        board = board or KipyLayBoard(args.pid)
+        board = board or KipyLayBoard(args.pid, socket_path=args.socket)
         if args.verb == "pads":
             result = execute_pads(board, args.pads, args.facing)
         elif args.verb == "zones":

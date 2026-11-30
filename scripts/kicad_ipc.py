@@ -503,6 +503,23 @@ def connected(start: PadInfo, target: PadInfo, items: list[Item]) -> bool:
     return False
 
 
+def normalize_socket_uri(socket_path: str) -> str:
+    """Ensure a KiCad IPC socket path has an `ipc://` scheme prefix."""
+    raw = str(socket_path).strip()
+    return raw if raw.startswith("ipc://") else f"ipc://{raw}"
+
+
+def resolve_explicit_socket(socket_path: str | None = None) -> str | None:
+    """Return an explicit IPC socket URI from `--socket` or headless `KICAD_API_SOCKET`."""
+    if socket_path:
+        return normalize_socket_uri(socket_path)
+    if os.environ.get("BOARD_GRAPH_HEADLESS_IPC", "").strip().lower() in ("1", "true", "yes"):
+        env_sock = os.environ.get("KICAD_API_SOCKET", "").strip()
+        if env_sock:
+            return normalize_socket_uri(env_sock)
+    return None
+
+
 def pick_editor(pid: str | None) -> dict:
     """Return the single matching PCB Editor X11 window dict."""
     editors = [w for w in linux_screen.windows() if w["app"] == "PCB Editor"]
@@ -515,15 +532,19 @@ def pick_editor(pid: str | None) -> dict:
 
 
 class KipyBoard(KipyBoardCacheMixin):
-    """Live open KiCad board over IPC, bound to `pid`'s socket when present."""
+    """Live open KiCad board over IPC, bound to an explicit socket or `pid`'s socket."""
 
-    def __init__(self, pid: str):
+    def __init__(self, pid: str | None = None, *, socket_path: str | None = None):
         from kipy import KiCad
         from kipy.util.board_layer import canonical_name, is_copper_layer, layer_from_canonical_name
 
         self.canonical_name, self.layer_id, self.is_copper = canonical_name, layer_from_canonical_name, is_copper_layer
-        own = f"/tmp/kicad/api-{pid}.sock"
-        self.kicad = KiCad(socket_path=f"ipc://{own}" if os.path.exists(own) else None, timeout_ms=60000)
+        if socket_path:
+            uri = normalize_socket_uri(socket_path)
+        else:
+            own = f"/tmp/kicad/api-{pid}.sock"
+            uri = f"ipc://{own}" if pid and os.path.exists(own) else None
+        self.kicad = KiCad(socket_path=uri, timeout_ms=60000)
         self.board = self.kicad.get_board()
         self.name = pathlib.PurePosixPath(self.board.document.board_filename).stem
         self.project = self.board.document.project.path

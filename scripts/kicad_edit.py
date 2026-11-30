@@ -263,12 +263,12 @@ class Edit:
 class KipyEditBoard:
     """The open board, through the IPC connection: its own socket, and a wait while KiCad is busy."""
 
-    def __init__(self, pid: str):
+    def __init__(self, pid: str | None = None, *, socket_path: str | None = None):
         import kicad_ipc as kr
         from kipy.geometry import Vector2
         from kipy.util.board_layer import canonical_name, is_copper_layer
         self.Vector2, self.name_of, self.is_copper = Vector2, canonical_name, is_copper_layer
-        self.route = kr.KipyBoard(pid)
+        self.route = kr.KipyBoard(pid, socket_path=socket_path)
         self.board = self.route.board
         self.raw: dict = {}
         self.enabled = None  # the board's layers, read once
@@ -363,9 +363,17 @@ class KipyEditBoard:
         self._commit(lambda: self.board.update_items(item), message)
 
 
-def connect(pid: str | None):
-    """The board of exactly one PCB Editor, refusing when which one is unclear."""
+def connect(pid: str | None, *, socket_path: str | None = None):
+    """The board of exactly one PCB Editor (or explicit headless IPC socket), refusing when unclear."""
     import kicad_ipc as kr
+    explicit = kr.resolve_explicit_socket(socket_path)
+    if explicit:
+        try:
+            board = KipyEditBoard(socket_path=explicit)
+        except Exception as error:
+            raise EditFailure("ipc_failed", f"{type(error).__name__}: {error}") from error
+        board.wait_ready()
+        return board
     try:
         window = kr.pick_editor(pid)
     except kr.RouteFailure as failure:
@@ -389,6 +397,7 @@ def connect(pid: str | None):
 def parse_args(argv: list) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Exact edits in the open PCB Editor on the Linux VM, over IPC.")
     parser.add_argument("--pid", help="the PCB Editor to use, when several are open")
+    parser.add_argument("--socket", help="explicit KiCad IPC socket path (headless api-server)")
     verbs = parser.add_subparsers(dest="verb", required=True)
     p = verbs.add_parser("list", help="a net's tracks, arcs and vias, or the board's texts and reference fields")
     what = p.add_mutually_exclusive_group(required=True)
@@ -435,7 +444,7 @@ def main(argv: list | None = None, board=None) -> int:
     try:
         if board is None and not sys.platform.startswith("linux"):
             raise EditFailure("bad_request", "run this on the Linux KiCad VM, with .venv-kicad-ipc/bin/python, where the editor is")
-        board = board or connect(args.pid)
+        board = board or connect(args.pid, socket_path=args.socket)
         result = run(args, board)
     except EditFailure as failure:
         result = {"ok": False, "verb": args.verb, "status": failure.status, "reason": failure.reason}

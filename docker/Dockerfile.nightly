@@ -1,0 +1,39 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    BOARD_GRAPH_HEADLESS_IPC=1 \
+    KICAD_CLI=/usr/bin/kicad-cli-nightly \
+    KICAD_SHARE=/usr/share/kicad-nightly \
+    KICAD_CONFIG_VERSION=10.99 \
+    KICAD_PYTHON=/usr/bin/python3 \
+    KICAD_IPC_PYTHON=/opt/board-graph/.venv-kicad-ipc/bin/python \
+    PATH="/opt/board-graph/.venv-kicad-ipc/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    gnupg \
+    python3 \
+    python3-pip \
+    python3-venv \
+    rsync \
+    software-properties-common \
+    && add-apt-repository -y ppa:kicad/kicad-dev-nightly \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends kicad-nightly \
+    && if [ ! -x /usr/bin/kicad-cli-nightly ] && [ -x /usr/bin/kicad-cli ]; then \
+         ln -s /usr/bin/kicad-cli /usr/bin/kicad-cli-nightly; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/board-graph
+RUN /usr/bin/python3 -m venv /opt/board-graph/.venv-kicad-ipc \
+    && /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir \
+       setuptools wheel pymupdf "kicad-python>=0.8.0" pynng protobuf
+
+COPY . /opt/board-graph
+
+RUN /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/board-graph
+
+CMD ["/opt/board-graph/.venv-kicad-ipc/bin/python", "/opt/board-graph/docker/smoke_headless_ipc.py"]

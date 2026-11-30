@@ -23,7 +23,7 @@ from routing_evidence import parse_task_connections, saved_pours, step_connectio
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
 sys.path.insert(0, str(TOOL_ROOT / "tools" / "kicad"))
-from kicad_install import KICAD_PCBNEW as PCBNEW  # noqa: E402
+from kicad_install import KICAD_CLI, KICAD_PCBNEW as PCBNEW, headless_ipc_enabled  # noqa: E402
 
 
 def _facade():
@@ -65,8 +65,54 @@ def picture_of_editor(pid: int, out: pathlib.Path, board_name=None) -> None:
     f.subprocess.run(["import", "-window", "root", str(out)], check=False)
 
 
+def _cli_layer_pictures(socket: str, folder: pathlib.Path, tag: str, extra_layers=()) -> list:
+    """Render top, bottom, and any extra copper layers headlessly via kicad-cli PDF + pymupdf."""
+    import tempfile
+    from kipy import KiCad
+    import render_board_views
+
+    f = _facade()
+    board = KiCad(socket_path=socket, timeout_ms=60000).get_board()
+    held = f.held_board(board)
+    pcb_text = board.get_as_string()
+    cli_launcher = TOOL_ROOT / "tools" / "kicad" / "invoke_kicad_cli.py"
+    targets = [
+        ("top", "F.Cu,F.Mask,Edge.Cuts,F.Fab,F.SilkS"),
+        ("bottom", "B.Cu,B.Mask,Edge.Cuts,B.SilkS"),
+    ]
+    seen = {"F.Cu", "B.Cu"}
+    for layer_name in extra_layers:
+        if layer_name not in seen:
+            seen.add(layer_name)
+            targets.append((layer_name.replace(".", "_"), f"{layer_name},Edge.Cuts"))
+    pictures = []
+    with tempfile.TemporaryDirectory(prefix="bg-cli-pics-") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        for suffix in (".kicad_pro", ".kicad_dru"):
+            src = held.with_suffix(suffix)
+            if src.is_file():
+                shutil.copy2(src, tmp_dir / src.name)
+        tmp_pcb = tmp_dir / held.name
+        tmp_pcb.write_text(pcb_text, encoding="utf-8")
+        for name, layers in targets:
+            pdf = tmp_dir / f"{name}.pdf"
+            done = f.subprocess.run(
+                [sys.executable, str(cli_launcher), "pcb", "export", "pdf",
+                 "--layers", layers, "--mode-single", "--output", str(pdf), str(tmp_pcb)],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+            if done.returncode or not pdf.is_file():
+                raise RuntimeError(f"kicad-cli layer render failed ({name}): {(done.stderr or done.stdout)[-300:]}")
+            png = folder / f"{tag}-{name}.png"
+            render_board_views.pdf_to_png(pdf, png, dpi=300)
+            pictures.append(png)
+    return pictures
+
+
 def layer_pictures(socket: str, pid: int, folder: pathlib.Path, tag: str, board_name=None, extra_layers=()) -> list:
     """One picture with each outer copper layer (and any requested inner copper layers) in front."""
+    if headless_ipc_enabled() or os.environ.get("BOARD_GRAPH_CLI_RENDERS", "").strip().lower() in ("1", "true", "yes"):
+        return _cli_layer_pictures(socket, folder, tag, extra_layers=extra_layers)
     from kipy import KiCad
     from kipy.proto.board.board_types_pb2 import BoardLayer
     from kipy.util.board_layer import layer_from_canonical_name
@@ -140,7 +186,9 @@ def running_editors(pgrep_lines: str) -> list:
 
 
 def refuse_if_editor_running() -> None:
-    """One PCB Editor per VM session at a time: never open a second beside an active session."""
+    """One PCB Editor per VM session at a time (skipped in headless api-server mode)."""
+    if headless_ipc_enabled():
+        return
     f = _facade()
     found = f.running_editors(f.subprocess.run(["pgrep", "-lf", "pcbnew"], capture_output=True, text=True).stdout)
     if found:
@@ -149,8 +197,30 @@ def refuse_if_editor_running() -> None:
 
 
 def open_editor(path: pathlib.Path) -> tuple:
-    """Start the editor on the board and wait until it answers about that file, by its full path."""
+    """Start KiCad (headless `kicad-cli api-server` or GUI `pcbnew`) and wait until IPC answers about `path`."""
     f = _facade()
+    if headless_ipc_enabled():
+        import tempfile
+        sock_dir = pathlib.Path(tempfile.gettempdir()) / "kicad"
+        sock_dir.mkdir(parents=True, exist_ok=True)
+        own = sock_dir / f"headless-{os.getpid()}-{int(time.time() * 1000)}.sock"
+        cli = getattr(f, "KICAD_CLI", KICAD_CLI)
+        proc = f.subprocess.Popen(
+            [str(cli), "api-server", "--socket", str(own), str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        socket = f"ipc://{own}"
+        for _ in range(90):
+            f.time.sleep(1)
+            if proc.poll() is not None:
+                break
+            try:
+                if f.same_board(f.editor_board(socket), path):
+                    return proc, socket
+            except Exception:
+                continue
+        close_editor(proc)
+        raise SystemExit(f"headless kicad-cli api-server did not answer about {path} in 90 seconds")
     proc = f.subprocess.Popen([getattr(f, "PCBNEW", PCBNEW), str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True)
     own = pathlib.Path(f"/tmp/kicad/api-{proc.pid}.sock")
@@ -245,6 +315,8 @@ def not_idle(proc, socket: str, path: pathlib.Path) -> str:
         if "busy" in str(error).lower():
             return "KiCad is busy: a tool is armed or a dialog is open"
         return f"the editor does not answer: {str(error)[-200:]}"
+    if headless_ipc_enabled():
+        return ""
     try:
         titles = [title for title in kicad_reload_board.editor_titles(proc.pid) if title]
     except RuntimeError as error:

@@ -2,7 +2,7 @@ name: linux-kicad-smoke
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/kicad-nightly-headless-ipc"]
     paths:
       - "docker/**"
       - "tools/kicad/kicad_install.py"
@@ -50,3 +50,26 @@ jobs:
 
       - name: Run live Xvfb + KiCad 10 IPC smoke
         run: docker run --rm board-graph-linux /opt/board-graph/.venv-kicad-ipc/bin/python /opt/board-graph/docker/smoke_linux_ipc.py
+
+  linux-nightly-headless-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build KiCad nightly headless IPC image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.nightly
+          load: true
+          tags: board-graph-linux-nightly
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run headless KiCad nightly IPC smoke
+        run: docker run --rm board-graph-linux-nightly

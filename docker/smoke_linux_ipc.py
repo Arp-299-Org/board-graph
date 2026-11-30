@@ -56,8 +56,8 @@ def _dump_failure_diagnostics(pcb_path: pathlib.Path, pcbnew_bin: pathlib.Path) 
             wname = subprocess.run(["xdotool", "getwindowname", wid], capture_output=True, text=True, check=False)
             print(f"  wid={wid} title={wname.stdout.strip()!r}", file=sys.stderr, flush=True)
 
-        mscreen = subprocess.run([str(SCRIPTS_DIR / "mac_screen.sh"), "list-json"], capture_output=True, text=True, check=False)
-        print(f"$ mac_screen.sh list-json (rc={mscreen.returncode})\n{mscreen.stdout}{mscreen.stderr}", file=sys.stderr, flush=True)
+        lscreen = subprocess.run([sys.executable, str(SCRIPTS_DIR / "linux_screen.py"), "windows"], capture_output=True, text=True, check=False)
+        print(f"$ linux_screen.py windows (rc={lscreen.returncode})\n{lscreen.stdout}{lscreen.stderr}", file=sys.stderr, flush=True)
 
         for sock_file in sorted(pathlib.Path("/tmp/kicad").glob("api*.sock")):
             uri = f"ipc://{sock_file}"
