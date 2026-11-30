@@ -104,7 +104,7 @@
     "scripts/test_board_graph.py": "60748170beb705a5d60b4d529c307746be0cf8cf34a98d9b04dcbb56ebaa3385",
     "scripts/test_board_graph_codex.py": "1b1fd24d26159e341c30a025d5c9ecd2c1e19cce561d335e762e5940d676138a",
     "scripts/test_board_graph_e2e.py": "033cbbea822f8c3c606184e7447af8dc872d89087db0c583c9170b37e0732d5d",
-    "scripts/test_board_graph_hub.py": "56a9e05c6f3c828e1ce8781e589ca7c0bbd8db8a36b365b2793264edfe4463c8",
+    "scripts/test_board_graph_hub.py": "8002139d52d60a821b6318caaf1ae49e42f8e86549c52d7980a169fe9a05c27e",
     "scripts/test_board_graph_project_actions.py": "4262280fbff448d24b5705f741a49c0f0612ffaa6076c5ca784852bf5451d7e5",
     "scripts/test_board_graph_serve.py": "900ccddae8649f7b2acfc7b0483ecc1438b7d2d6d6200d86b1f89d7e636f56a9",
     "scripts/test_board_graph_tool.py": "cfa9ffdbcb766ebbe8cc0fc4d6a29a95713f68a8ea522384920b9c57f3747035",

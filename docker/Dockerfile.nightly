@@ -21,7 +21,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     software-properties-common \
     && add-apt-repository -y ppa:kicad/kicad-dev-nightly \
     && apt-get update \
-    && apt-get install -y --no-install-recommends kicad-nightly \
+    && EXTRA_LIBS="" \
+    && if apt-cache show kicad-nightly-symbols >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-symbols"; fi \
+    && if apt-cache show kicad-nightly-footprints >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-footprints"; fi \
+    && if [ -z "$EXTRA_LIBS" ] && apt-cache show kicad-nightly-libraries >/dev/null 2>&1; then EXTRA_LIBS="kicad-nightly-libraries"; fi \
+    && apt-get install -y --no-install-recommends kicad-nightly $EXTRA_LIBS \
+    && mkdir -p /usr/share/kicad-nightly/template \
+    && for tbl in sym-lib-table fp-lib-table; do \
+         if [ ! -f "/usr/share/kicad-nightly/template/$tbl" ]; then \
+           found="$(find /usr/share/kicad* -name "$tbl" -type f 2>/dev/null | head -n 1)"; \
+           if [ -n "$found" ]; then cp "$found" "/usr/share/kicad-nightly/template/$tbl"; fi; \
+         fi; \
+         test -f "/usr/share/kicad-nightly/template/$tbl" || { find /usr/share/kicad* -name '*-lib-table' 2>/dev/null; exit 1; }; \
+       done \
     && if [ ! -x /usr/bin/kicad-cli-nightly ] && [ -x /usr/bin/kicad-cli ]; then \
          ln -s /usr/bin/kicad-cli /usr/bin/kicad-cli-nightly; \
        fi \

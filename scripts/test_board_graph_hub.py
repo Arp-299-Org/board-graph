@@ -185,8 +185,7 @@ class BoardGraphHubTests(unittest.TestCase):
             self.assertEqual(resp.read(), png_bytes)
         with _open(f"{hub_url}/api/source/alpha/files/board/reports/front.png", timeout=5) as resp:
             self.assertEqual(resp.read(), png_bytes)
-        (proj / "board" / "DECISIONS.md").write_text("# Board decisions\n\n- Keep 32 x 35 mm.\n",
-                                                    encoding="utf-8", newline="\n")
+        (proj / "board" / "DECISIONS.md").write_bytes(b"# Board decisions\n\n- Keep 32 x 35 mm.\n")
         with _open(f"{hub_url}/api/source/alpha/files/board/DECISIONS.md?raw=1", timeout=5) as resp:
             self.assertEqual(resp.read().decode("utf-8"), "# Board decisions\n\n- Keep 32 x 35 mm.\n")
 
