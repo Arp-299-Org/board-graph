@@ -152,7 +152,7 @@ def main() -> int:
                 raise SystemExit(f"kicad_check_connection.py failed: {conn.stdout}{conn.stderr}")
 
             for label, cmd in (
-                ("kicad_route_quality.py", [sys.executable, str(SCRIPTS_DIR / "kicad_route_quality.py"), "--offline", str(pcb)]),
+                ("kicad_route_quality.py", [sys.executable, str(SCRIPTS_DIR / "kicad_route_quality.py"), "--board", str(pcb)]),
                 ("kicad_route_elegance.py", [sys.executable, str(SCRIPTS_DIR / "kicad_route_elegance.py"), "--board", str(pcb)]),
                 ("kicad_report_pad_mask.py", [sys.executable, str(SCRIPTS_DIR / "kicad_report_pad_mask.py"), "--board", str(pcb), "--json", str(out_dir / "mask.json")]),
                 ("kicad_report_thermal_relief.py", [sys.executable, str(SCRIPTS_DIR / "kicad_report_thermal_relief.py"), "--board", str(pcb), "--json", str(out_dir / "thermal.json")]),
