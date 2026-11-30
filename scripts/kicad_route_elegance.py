@@ -70,22 +70,20 @@ def ideal_path(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, i
 
 def load_chains(board_path: pathlib.Path):
     root = sexp.parse(board_path.read_text(encoding="utf-8"))
-    nets = {int(c[1]): str(c[2]) for c in sexp.children(root, "net") if len(c) >= 3}
+    net_map = geom.board_net_map(root)
     segments, arcs = [], []
     for item in sexp.children(root, "arc"):
-        net_id = int(_float_child(item, "net", 0))
         arcs.append({
-            "net": nets.get(net_id, ""),
+            "net": geom.resolve_item_net(item, net_map),
             "layer": _str_child(item, "layer"),
             "from_mm": list(_xy(item, "start")),
             "to_mm": list(_xy(item, "end")),
             "width_mm": round(_float_child(item, "width"), 6),
         })
     for item in sexp.children(root, "segment"):
-        net_id = int(_float_child(item, "net", 0))
         layer_name = _str_child(item, "layer")
         segments.append({
-            "net": nets.get(net_id, ""),
+            "net": geom.resolve_item_net(item, net_map),
             "layer": layer_name,
             "layer_name": layer_name,
             "a": _xy(item, "start"),
@@ -101,12 +99,9 @@ def load_chains(board_path: pathlib.Path):
             pat = sexp.child(pad, "at") or ["at", "0", "0"]
             px, py = float(pat[1]), float(pat[2])
             wx, wy = geom.local_to_world(fx, fy, frot, px, py)
-            net_node = sexp.child(pad, "net")
-            net_name = str(net_node[2]) if net_node and len(net_node) >= 3 else ""
-            anchors[net_name].add(point(wx, wy))
+            anchors[geom.resolve_item_net(pad, net_map)].add(point(wx, wy))
     for via in sexp.children(root, "via"):
-        net_id = int(_float_child(via, "net", 0))
-        anchors[nets.get(net_id, "")].add(_xy(via, "at"))
+        anchors[geom.resolve_item_net(via, net_map)].add(_xy(via, "at"))
 
     incident = defaultdict(list)
     for index, s in enumerate(segments):

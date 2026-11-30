@@ -77,7 +77,7 @@
     "scripts/kicad_report_freshness.py": "92ceaf787bf6ed8e6994b6ee0b682a6edf750a0d0e8d75adb7e1d6b54ab75e28",
     "scripts/kicad_report_pad_mask.py": "7248858683bceeae521922ee6a95eddc62c093d1c6a66b549e7f083d04b60a91",
     "scripts/kicad_report_thermal_relief.py": "c6dee649452b9c1fda7a35bb1deb2a24756dc75c4d793beaf530d4ec4522c598",
-    "scripts/kicad_route_elegance.py": "1edfd58f2ab3ec91b1738d8c5ff44241007786efc0d78b8dbee7a88d85cecbc0",
+    "scripts/kicad_route_elegance.py": "62e31a19596c626a03115fb705d86b09a5b7f46e65e6e9ba76247dd1f6f3a2c5",
     "scripts/kicad_route_quality.py": "69154fb3092e0b629db4f9cb18ed99a94a17f237be9be9771457773ae4fbe65b",
     "scripts/kicad_rules_geom.py": "bd134e8e7ef340e45bf67dbad29b20cf090d66aa256504ed3c636beb5c84d867",
     "scripts/kicad_runner.py": "f0997175e9966672d5c7c92a17187248bda73c42a7d793f251d86de37eb49ea2",
