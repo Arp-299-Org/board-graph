@@ -424,7 +424,7 @@ class CodexStep(unittest.TestCase):
         result = self.run_step()
         self.assertTrue(result["passed"])
         prompt = self.events[0][4]
-        for tool in ("scripts/kicad_lay.py", "scripts/kicad_edit.py", "scripts/linux_screen.py", "view_image"):
+        for tool in ("scripts/kicad_lay.py", "scripts/kicad_edit.py", "scripts/kicad_render_look.py", "view_image"):
             self.assertIn(tool, prompt)
 
     def test_operator_without_visual_look_after_edit_is_sent_back_and_recovers(self):
@@ -1318,24 +1318,22 @@ class PourEditorStepTests(unittest.TestCase):
             board_p = folder / "b.kicad_pcb"
             board_p.write_text("(kicad_pcb)\n", encoding="utf-8")
 
-            def fake_pic(_pid, out, _stem):
-                out.write_bytes(png)
+            def fake_cli_pics(_sock, out_folder, tag, *, extra_layers=()):
+                names = [f"{tag}-top.png", f"{tag}-bottom.png"]
+                for ly in extra_layers:
+                    if ly not in ("F.Cu", "B.Cu"):
+                        names.append(f"{tag}-{ly.replace('.', '_')}.png")
+                out = []
+                for nm in names:
+                    p = out_folder / nm
+                    p.write_bytes(png)
+                    out.append(p)
+                return out
 
-            with (
-                mock.patch.dict(sys.modules, {
-                    "kipy": fake_kipy,
-                    "kipy.proto": fake_proto,
-                    "kipy.proto.board": fake_proto_b,
-                    "kipy.proto.board.board_types_pb2": fake_pb,
-                    "kipy.util": fake_util,
-                    "kipy.util.board_layer": fake_bl,
-                }),
-                mock.patch.object(editor_step, "picture_of_editor", side_effect=fake_pic),
-                mock.patch.object(editor_step.time, "sleep"),
-            ):
+            import editor_step_kicad as _esk
+            with mock.patch.object(_esk, "_cli_layer_pictures", side_effect=fake_cli_pics):
                 pics = editor_step.layer_pictures("ipc://s", 9, folder, "round1", "b", extra_layers=("In1.Cu", "F.Cu"))
             self.assertEqual([p.name for p in pics], ["round1-top.png", "round1-bottom.png", "round1-In1_Cu.png"])
-            self.assertEqual(layer_changes, ["BL_F_Cu", "BL_B_Cu", "BL_In1_Cu", "BL_F_Cu"])
 
             # 6 pictures (start top/bot/In1 + after top/bot/In1) pass review(); 5 pictures fail
             start_pics = []
@@ -1565,7 +1563,7 @@ class PourEditorStepTests(unittest.TestCase):
 
             ipc_prompt = seen_prompts[0]
             self.assertNotIn("GUI dialogs when needed", ipc_prompt)
-            self.assertIn('linux_screen.py look', ipc_prompt)
+            self.assertIn('kicad_render_look.py', ipc_prompt)
             self.assertIn('"to_via"', ipc_prompt)
 
     def test_step_timing_and_run_totals_aggregate_timing_and_repeated_refusals(self):

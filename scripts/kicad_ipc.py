@@ -510,13 +510,12 @@ def normalize_socket_uri(socket_path: str) -> str:
 
 
 def resolve_explicit_socket(socket_path: str | None = None) -> str | None:
-    """Return an explicit IPC socket URI from `--socket` or headless `KICAD_API_SOCKET`."""
+    """Return an explicit IPC socket URI from `--socket` or `KICAD_API_SOCKET`."""
     if socket_path:
         return normalize_socket_uri(socket_path)
-    if os.environ.get("BOARD_GRAPH_HEADLESS_IPC", "").strip().lower() in ("1", "true", "yes"):
-        env_sock = os.environ.get("KICAD_API_SOCKET", "").strip()
-        if env_sock:
-            return normalize_socket_uri(env_sock)
+    env_sock = os.environ.get("KICAD_API_SOCKET", "").strip()
+    if env_sock:
+        return normalize_socket_uri(env_sock)
     return None
 
 
@@ -643,20 +642,12 @@ class KipyBoard(KipyBoardCacheMixin):
         return out
 
     def wait_ready(self) -> None:
-        headless = os.environ.get("BOARD_GRAPH_HEADLESS_IPC", "").strip().lower() in ("1", "true", "yes")
         for _ in range(30):
             try:
-                if headless:
-                    self.board.get_enabled_layers()
-                else:
-                    self.board.get_active_layer()
+                self.board.get_enabled_layers()
                 return
             except Exception as error:
-                low = str(error).lower()
-                if not headless and "headless" in low:
-                    self.board.get_enabled_layers()
-                    return
-                if "busy" not in low:
+                if "busy" not in str(error).lower():
                     raise RouteFailure("ipc_failed", f"IPC failed: {error}") from error
                 time.sleep(0.1)
         raise RouteFailure("ipc_failed", "KiCad stayed busy: a tool or dialog is holding it")

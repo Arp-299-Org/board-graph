@@ -146,8 +146,7 @@ def allowed_tools(mode: str, *, python: str | None = None, scripts_prefix: str |
 
 
 def _is_headless(socket: str | None) -> bool:
-    import os
-    return bool(socket) and os.environ.get("BOARD_GRAPH_HEADLESS_IPC", "").strip().lower() in ("1", "true", "yes")
+    return bool(socket)
 
 
 def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bool = False, socket: str | None = None) -> str:

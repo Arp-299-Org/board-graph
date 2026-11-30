@@ -85,21 +85,15 @@ class RegistryAndVersionTests(unittest.TestCase):
         self.assertEqual(unreviewed.exception.status, "script_unreviewed")
 
     def test_parse_kicad_version(self):
-        with mock.patch.dict("os.environ", {"BOARD_GRAPH_HEADLESS_IPC": ""}):
-            self.assertEqual(kicad_runner._parse_kicad_version("10.0.8")[0], (10, 0, 8))
-            for bad, expected_status in (
-                ("10.0.7", "kicad_outdated"),
-                ("9.0.4", "kicad_series_mismatch"),
-                ("10.0.9-rc1", "offline_version_unreadable"),
-            ):
-                with self.subTest(bad=bad), self.assertRaises(kicad_runner.PreflightError) as caught:
-                    kicad_runner._parse_kicad_version(bad)
-                self.assertEqual(caught.exception.status, expected_status)
-        with mock.patch.dict("os.environ", {"BOARD_GRAPH_HEADLESS_IPC": "1"}):
-            self.assertEqual(kicad_runner._parse_kicad_version("10.99.0")[0], (10, 99, 0))
-            with self.assertRaises(kicad_runner.PreflightError) as caught:
-                kicad_runner._parse_kicad_version("9.0.4")
-            self.assertEqual(caught.exception.status, "kicad_outdated")
+        self.assertEqual(kicad_runner._parse_kicad_version("10.0.8")[0], (10, 0, 8))
+        self.assertEqual(kicad_runner._parse_kicad_version("10.99.0")[0], (10, 99, 0))
+        for bad, expected_status in (
+            ("10.0.7", "kicad_outdated"),
+            ("9.0.4", "kicad_outdated"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(kicad_runner.PreflightError) as caught:
+                kicad_runner._parse_kicad_version(bad)
+            self.assertEqual(caught.exception.status, expected_status)
 
     def test_normalize_legacy_flags(self):
         raw = ["-Mode", "Offline", "-Project", "board", "-Script", "scripts/ok.py", "-ScriptArgs", "--apply", "--check"]

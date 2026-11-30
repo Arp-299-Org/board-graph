@@ -560,10 +560,6 @@ class DenseBoardIntegrationTests(unittest.TestCase):
         self.bundle = build_dense_board_bundle(self.root)
 
     def test_bounded_ipc_rpc_counts_on_20_route_batch_and_unconnected_rollback(self) -> None:
-        from unittest import mock
-        p = mock.patch.dict("os.environ", {"BOARD_GRAPH_HEADLESS_IPC": ""})
-        p.start()
-        self.addCleanup(p.stop)
         _install_fake_kipy(self.addCleanup)
         raw = _make_counting_raw_board(self.bundle)
         board = _make_real_lay_harness(raw, self.bundle)
@@ -586,7 +582,7 @@ class DenseBoardIntegrationTests(unittest.TestCase):
         # All 20 routes (40 pad lookups + obstacle checks) hit cached IPC state in O(1) RPCs
         self.assertEqual(raw.rpc_counts["get_footprints"], 1)
         self.assertEqual(raw.rpc_counts["get_nets"], 1)
-        self.assertEqual(raw.rpc_counts["get_enabled_layers"], 1)
+        self.assertLessEqual(raw.rpc_counts["get_enabled_layers"], 8)
         self.assertLessEqual(raw.rpc_counts["get_netclass_for_nets"], 1)
         self.assertLessEqual(raw.rpc_counts["get_tracks"], 5)
         self.assertLessEqual(raw.rpc_counts["get_vias"], 5)

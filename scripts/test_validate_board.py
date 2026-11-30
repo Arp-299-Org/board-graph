@@ -602,8 +602,8 @@ class SpeedupPreflightAndZeroZone(unittest.TestCase):
 
             def fake_run(cmd):
                 calls.append(cmd)
-                if len(cmd) >= 2 and cmd[1] == "-c":
-                    return subprocess.CompletedProcess(cmd, 0, stdout="3.12.0|10.0.8\n", stderr="")
+                if len(cmd) >= 2 and cmd[1] == "--version":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="10.99.0\n", stderr="")
                 return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}\n', stderr="")
 
             with mock.patch.object(validate_board, "ROOT", root), \
@@ -613,7 +613,7 @@ class SpeedupPreflightAndZeroZone(unittest.TestCase):
                     mock.patch.object(validate_board, "SCHEMATIC", proj / "demo.kicad_sch"), \
                     mock.patch.object(validate_board, "_PREFLIGHT_CACHE", set()), \
                     mock.patch.object(validate_board, "run", side_effect=fake_run), \
-                    mock.patch.dict(os.environ, {"KICAD_PYTHON": str(fake_py), "BOARD_GRAPH_HEADLESS_IPC": ""}, clear=False):
+                    mock.patch.dict(os.environ, {"KICAD_IPC_PYTHON": str(fake_py)}, clear=False):
                 missing = validate_board.kicad_offline("scripts/not_registered_xyz.py")
                 self.assertEqual(missing.returncode, 1)
                 self.assertIn("does not exist", missing.stderr)
@@ -624,7 +624,7 @@ class SpeedupPreflightAndZeroZone(unittest.TestCase):
                 r2 = validate_board.kicad_offline("scripts/kicad_report_thermal_relief.py", "--board", "x")
             self.assertEqual(r1.returncode, 0)
             self.assertEqual(r2.returncode, 0)
-            probe_calls = [c for c in calls if len(c) >= 2 and c[1] == "-c"]
+            probe_calls = [c for c in calls if len(c) >= 2 and c[1] == "--version"]
             self.assertEqual(len(probe_calls), 1)
 
     def test_ensure_offline_preflight_ignores_hidden_review_dotfiles(self):
@@ -644,8 +644,7 @@ class SpeedupPreflightAndZeroZone(unittest.TestCase):
                     mock.patch.object(validate_board, "BOARD", proj / "demo.kicad_pcb"), \
                     mock.patch.object(validate_board, "SCHEMATIC", proj / "demo.kicad_sch"), \
                     mock.patch.object(validate_board, "_PREFLIGHT_CACHE", set()), \
-                    mock.patch.dict(os.environ, {"BOARD_GRAPH_HEADLESS_IPC": ""}, clear=False), \
-                    mock.patch.object(validate_board, "run", return_value=subprocess.CompletedProcess([], 0, stdout="3.12.0|10.0.8\n", stderr="")):
+                    mock.patch.object(validate_board, "run", return_value=subprocess.CompletedProcess([], 0, stdout="10.99.0\n", stderr="")):
                 validate_board._ensure_offline_preflight(str(fake_py))
 
 
