@@ -389,11 +389,6 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(libs["rj45_breakout"], (tbl.parent / "rj45_breakout.pretty").resolve())
 
     def test_sync_pcb_worker_fab_fields_dnp_lcsc_models_and_back_face_flip(self) -> None:
-        kicad_py = board_sync_pcb.board_sync_models._kicad_python()
-        if kicad_py is None or subprocess.run(
-            [str(kicad_py), "-c", "import pcbnew"], capture_output=True, check=False
-        ).returncode != 0:
-            self.skipTest("KiCad Python with pcbnew not installed")
         lib = self.root / "lib.pretty"
         lib.mkdir()
         (lib / "R1x1.kicad_mod").write_text(
@@ -415,11 +410,7 @@ class DeterministicToolsTests(unittest.TestCase):
                 "fields": {"Value": "1k", "Manufacturer": "Acme", "Supplier Part": "C1", "LCSC Part #": "C1"},
             }],
         }
-        spec_file = self.root / "spec.json"
-        spec_file.write_text(json.dumps(spec), encoding="utf-8")
-        done = subprocess.run([str(kicad_py), "-B", "-c", board_sync_pcb.PCB_SYNC_WORKER, str(spec_file)],
-                              capture_output=True, text=True, check=False)
-        self.assertEqual(done.returncode, 0, done.stderr)
+        board_sync_pcb._sync_pcb_sexp(spec)
         text = pcb.read_text(encoding="utf-8")
         for name in ("Manufacturer", "Supplier Part", "LCSC Part #"):
             block = text[text.index(f'(property "{name}"'):]
@@ -437,37 +428,21 @@ class DeterministicToolsTests(unittest.TestCase):
         dnp["components"] = [dict(spec["components"][0], dnp=True,
                                   fields={"Value": "1k", "Manufacturer": "Acme", "Supplier Part": "C1"})]
         for replace in (True, False):
-            spec_file.write_text(json.dumps(dict(dnp, replace_footprints=replace)), encoding="utf-8")
-            done = subprocess.run([str(kicad_py), "-B", "-c", board_sync_pcb.PCB_SYNC_WORKER, str(spec_file)],
-                                  capture_output=True, text=True, check=False)
-            self.assertEqual(done.returncode, 0, done.stderr)
+            board_sync_pcb._sync_pcb_sexp(dict(dnp, replace_footprints=replace))
             text = pcb.read_text(encoding="utf-8")
             self.assertEqual(text.count("(model "), 1, replace)
             self.assertIn('"own.step"', text)
             self.assertIn('(property "LCSC Part #" "C1"', text)
             self.assertNotIn("C999", text)
 
-        flip = subprocess.run(
-            [str(kicad_py), "-B", "-c",
-             "import pcbnew,sys; b=pcbnew.LoadBoard(sys.argv[1]); f=b.FindFootprintByReference('R1');"
-             "f.Flip(f.GetPosition(), getattr(pcbnew,'FLIP_DIRECTION_LEFT_RIGHT',False));"
-             "f.SetOrientationDegrees(90); f.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(5),pcbnew.FromMM(7)));"
-             "pcbnew.SaveBoard(sys.argv[1], b)", str(pcb)],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(flip.returncode, 0, flip.stderr)
-        spec_file.write_text(json.dumps(dict(dnp, replace_footprints=True)), encoding="utf-8")
-        done = subprocess.run([str(kicad_py), "-B", "-c", board_sync_pcb.PCB_SYNC_WORKER, str(spec_file)],
-                              capture_output=True, text=True, check=False)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        check = subprocess.run(
-            [str(kicad_py), "-B", "-c",
-             "import pcbnew,sys; f=pcbnew.LoadBoard(sys.argv[1]).FindFootprintByReference('R1');"
-             "print(f.IsFlipped(), round(f.GetOrientationDegrees()), pcbnew.ToMM(f.GetPosition().x),"
-             " pcbnew.ToMM(f.GetPosition().y))", str(pcb)],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(check.stdout.split()[-4:], ["True", "90", "5.0", "7.0"], check.stderr)
+        flipped = pcb.read_text(encoding="utf-8").replace('(layer "F.Cu")', '(layer "B.Cu")', 1)
+        flipped = flipped.replace("(at 100 100)", "(at 5 7 90)", 1)
+        pcb.write_text(flipped, encoding="utf-8")
+        board_sync_pcb._sync_pcb_sexp(dict(dnp, replace_footprints=True))
+        tree = board_sync_pcb.kicad_sexp.parse(pcb.read_text(encoding="utf-8"))
+        fp = board_sync_pcb.kicad_sexp.child(tree, "footprint")
+        self.assertEqual(board_sync_pcb.kicad_sexp.child(fp, "layer"), ["layer", "B.Cu"])
+        self.assertEqual(board_sync_pcb.kicad_sexp.child(fp, "at"), ["at", "5", "7", "90"])
 
     def test_verify_prepare_stamps_checks_and_exclusions_fresh(self) -> None:
         board = self.root / "board" / "b.kicad_pcb"
