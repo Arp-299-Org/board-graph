@@ -180,27 +180,56 @@ def _fp_ref(fp) -> str:
     return ""
 
 
+def _pad_copper_layers(pad, all_copper: set[str]) -> set[str]:
+    node = sexp.child(pad, "layers")
+    if not node:
+        return set(all_copper)
+    out: set[str] = set()
+    for raw in node[1:]:
+        nm = str(raw)
+        if nm == "*.Cu":
+            out.update(all_copper)
+        elif nm == "F&B.Cu":
+            out.update(("F.Cu", "B.Cu"))
+        elif nm.endswith(".Cu"):
+            out.add(nm)
+    return out
+
+
+def _pad_drill_size(pad) -> tuple[float, float] | None:
+    dr = sexp.child(pad, "drill")
+    if not dr or len(dr) < 2:
+        return None
+    try:
+        if str(dr[1]) == "oval" and len(dr) >= 4:
+            return float(dr[2]), float(dr[3])
+        d = float(dr[1])
+        return d, d
+    except ValueError:
+        return None
+
+
 def thermal_report(board_path: str | pathlib.Path) -> dict:
     path = pathlib.Path(board_path)
     root = sexp.parse(path.read_text(encoding="utf-8"))
+    net_map = geom.board_net_map(root)
     labels = _layer_labels(root)
-    copper = set(sexp.copper_layers(root))
-    zones_by_net: dict[int, list[dict]] = {}
+    copper = set(sexp.copper_layers(root)) or {"F.Cu", "B.Cu"}
+    zones_by_net: dict[str, list[dict]] = {}
     for zone in sexp.children(root, "zone"):
         if sexp.child(zone, "keepout") is not None or sexp.child(zone, "teardrop") is not None:
             continue
         polys = _zone_filled_polys(zone)
         if not polys:
             continue
-        net_node = sexp.child(zone, "net")
-        net_id = int(net_node[1]) if net_node and len(net_node) >= 2 else 0
-        if net_id <= 0:
+        znet = geom.resolve_item_net(zone, net_map)
+        if not znet:
             continue
         name_node = sexp.child(zone, "name")
         uuid_node = sexp.child(zone, "uuid") or sexp.child(zone, "tstamp")
         zname = (str(name_node[1]) if name_node and len(name_node) >= 2 and name_node[1] else
                  (str(uuid_node[1]) if uuid_node and len(uuid_node) >= 2 else ""))
-        zones_by_net.setdefault(net_id, []).append({
+        zones_by_net.setdefault(znet, []).append({
             "name": zname,
             "connection": _zone_pad_connection(zone),
             "polys": polys,
@@ -227,10 +256,8 @@ def thermal_report(board_path: str | pathlib.Path) -> dict:
             if raw_type != "thru_hole":
                 counts["other_pads"] += 1
                 continue
-            net_node = sexp.child(pad, "net")
-            net_id = int(net_node[1]) if net_node and len(net_node) >= 2 else 0
-            net_name = str(net_node[2]) if net_node and len(net_node) >= 3 else ""
-            zones = zones_by_net.get(net_id, []) if net_id > 0 else []
+            net_name = geom.resolve_item_net(pad, net_map)
+            zones = zones_by_net.get(net_name, []) if net_name else []
             if not zones:
                 counts["through_hole_pads_net_without_zone"] += 1
                 continue
@@ -242,13 +269,19 @@ def thermal_report(board_path: str | pathlib.Path) -> dict:
             size_node = sexp.child(pad, "size") or ["size", "1", "1"]
             sx, sy = float(size_node[1]), float(size_node[2])
             shape = str(pad[3]) if len(pad) >= 4 else "circle"
+            pad_layers = _pad_copper_layers(pad, copper)
+            rm_unused = sexp.child(pad, "remove_unused_layers")
+            drill_sz = _pad_drill_size(pad)
             pad_conn = _local_zone_conn(pad)
             pad_num = str(pad[1]) if len(pad) >= 2 else ""
             for zone in zones:
                 for layer, polys in zone["polys"].items():
-                    if layer not in copper:
+                    if layer not in copper or layer not in pad_layers:
                         continue
-                    reaches, touches, share = _measure_band(wx, wy, shape, sx, sy, prot, polys)
+                    use_shape, use_sx, use_sy = shape, sx, sy
+                    if layer not in ("F.Cu", "B.Cu") and rm_unused is not None and drill_sz is not None:
+                        use_shape, use_sx, use_sy = "circle", drill_sz[0], drill_sz[1]
+                    reaches, touches, share = _measure_band(wx, wy, use_shape, use_sx, use_sy, prot, polys)
                     if not reaches:
                         continue
                     if pad_conn is not None:

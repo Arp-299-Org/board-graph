@@ -78,16 +78,74 @@ def _format_sexp(node, indent: int = 0) -> str:
     return "\n".join(lines) + f"\n{pad})"
 
 
-def _normalize_pad(pad: list) -> list:
+def _fmt_num(val: float) -> str:
+    if abs(val) < 1e-9:
+        return "0"
+    return f"{round(val, 6):.6f}".rstrip("0").rstrip(".")
+
+
+def _swap_fb_layer(name: str) -> str:
+    if name.startswith("B."):
+        return "F." + name[2:]
+    if name.startswith("F."):
+        return "B." + name[2:]
+    return name
+
+
+def _unflip_node(node, *, fp_rot: float = 0.0, flipped: bool = False):
+    """Mirror a B.Cu footprint node back to canonical front-side library space and normalize pad rotations."""
+    if not isinstance(node, list) or not node:
+        return node
+    tag = node[0]
+    if tag in ("uuid", "tstamp"):
+        return None
+    if flipped and tag == "layer" and len(node) >= 2:
+        return ["layer", _swap_fb_layer(str(node[1]))]
+    if flipped and tag == "layers":
+        return ["layers", *(_swap_fb_layer(str(x)) for x in node[1:])]
+    if flipped and tag == "justify":
+        kept = [x for x in node[1:] if str(x) != "mirror"]
+        return ["justify", *kept] if kept else None
+    if tag in ("start", "end", "mid", "center", "xy") and len(node) >= 3:
+        x, y = float(node[1]), float(node[2])
+        return [tag, _fmt_num(x), _fmt_num(-y if flipped else y)]
+    if tag == "at" and len(node) >= 3:
+        x, y = float(node[1]), float(node[2])
+        if len(node) >= 4:
+            rot = (float(node[3]) - fp_rot) % 360.0
+            if flipped:
+                rot = (-rot) % 360.0
+            if abs(rot) < 1e-6 or abs(rot - 360.0) < 1e-6:
+                return ["at", _fmt_num(x), _fmt_num(-y if flipped else y)]
+            return ["at", _fmt_num(x), _fmt_num(-y if flipped else y), _fmt_num(rot)]
+        return ["at", _fmt_num(x), _fmt_num(-y if flipped else y)]
+    out = [tag]
+    for child in node[1:]:
+        if isinstance(child, list):
+            mapped = _unflip_node(child, fp_rot=fp_rot, flipped=flipped)
+            if mapped is not None:
+                out.append(mapped)
+        else:
+            out.append(child)
+    return out
+
+
+def _normalize_pad(pad: list, *, fp_rot: float = 0.0, flipped: bool = False) -> list:
     out = [pad[0], pad[1], pad[2], pad[3]]
     for item in pad[4:]:
         if isinstance(item, list) and item and item[0] in _PAD_INSTANCE_TAGS:
             continue
-        out.append(item)
+        mapped = _unflip_node(item, fp_rot=fp_rot, flipped=flipped)
+        if mapped is not None:
+            out.append(mapped)
     return out
 
 
 def _normalize_for_library(fp: list, name: str) -> list:
+    at_node = sexp.child(fp, "at")
+    fp_rot = float(at_node[3]) if at_node and len(at_node) >= 4 else 0.0
+    layer_node = sexp.child(fp, "layer")
+    flipped = bool(layer_node and len(layer_node) >= 2 and str(layer_node[1]) == "B.Cu")
     out: list = ["footprint", name, ["version", "20241229"], ["generator", "board-graph"]]
     for item in fp[2:]:
         if not isinstance(item, list) or not item:
@@ -96,19 +154,23 @@ def _normalize_for_library(fp: list, name: str) -> list:
         if tag in _FP_INSTANCE_TAGS or tag in ("version", "generator", "generator_version"):
             continue
         if tag == "property" and len(item) >= 3 and item[1] == "Reference":
-            copied = [c for c in item if not (isinstance(c, list) and c and c[0] in ("uuid", "tstamp"))]
-            copied[2] = "REF**"
-            out.append(copied)
+            mapped = _unflip_node(item, fp_rot=fp_rot, flipped=flipped)
+            if mapped is not None:
+                mapped[2] = "REF**"
+                out.append(mapped)
             continue
         if tag == "fp_text" and len(item) >= 3 and item[1] == "reference":
-            copied = [c for c in item if not (isinstance(c, list) and c and c[0] in ("uuid", "tstamp"))]
-            copied[2] = "REF**"
-            out.append(copied)
+            mapped = _unflip_node(item, fp_rot=fp_rot, flipped=flipped)
+            if mapped is not None:
+                mapped[2] = "REF**"
+                out.append(mapped)
             continue
         if tag == "pad":
-            out.append(_normalize_pad(item))
+            out.append(_normalize_pad(item, fp_rot=fp_rot, flipped=flipped))
             continue
-        out.append([c for c in item if not (isinstance(c, list) and c and c[0] in ("uuid", "tstamp"))])
+        mapped = _unflip_node(item, fp_rot=fp_rot, flipped=flipped)
+        if mapped is not None:
+            out.append(mapped)
     return out
 
 

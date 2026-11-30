@@ -259,6 +259,90 @@ def named_pads(board, start: str, end: str, net: str) -> dict:
     return {start: groups[start][0], end: groups[end][0]}
 
 
+def _sample_arc(a: tuple[float, float], mid: tuple[float, float], b: tuple[float, float], steps: int = 8) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Approximate circular arc through (a, mid, b) as `steps` consecutive chords."""
+    ax, ay = a
+    mx, my = mid
+    bx, by = b
+    d = 2.0 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my))
+    if abs(d) < 1e-9:
+        return [(a, mid), (mid, b)]
+    ux = ((ax * ax + ay * ay) * (my - by) + (mx * mx + my * my) * (by - ay) + (bx * bx + by * by) * (ay - my)) / d
+    uy = ((ax * ax + ay * ay) * (bx - mx) + (mx * mx + my * my) * (ax - bx) + (bx * bx + by * by) * (mx - ax)) / d
+    r = math.hypot(ax - ux, ay - uy)
+    if r <= 1e-9 or r > 1e5:
+        return [(a, mid), (mid, b)]
+    t0 = math.atan2(ay - uy, ax - ux)
+    tm = math.atan2(my - uy, mx - ux)
+    t1 = math.atan2(by - uy, bx - ux)
+    def norm(delta: float) -> float:
+        return (delta + 2.0 * math.pi) % (2.0 * math.pi)
+    ccw_m, ccw_1 = norm(tm - t0), norm(t1 - t0)
+    sweep = ccw_1 if ccw_m <= ccw_1 else -(2.0 * math.pi - ccw_1)
+    pts = [(ux + r * math.cos(t0 + sweep * k / steps), uy + r * math.sin(t0 + sweep * k / steps)) for k in range(steps + 1)]
+    pts[0], pts[-1] = a, b
+    return list(zip(pts, pts[1:]))
+
+
+def _zone_touches_pt(z: dict, x: float, y: float) -> bool:
+    minx, miny, maxx, maxy = z["bbox"]
+    return minx <= x <= maxx and miny <= y <= maxy and _point_in_poly(x, y, z["pts"])
+
+
+def _zone_touches_pad(z: dict, pad: dict) -> bool:
+    if z["layer"] not in pad["layers"]:
+        return False
+    cx, cy = pad["center"]
+    if _zone_touches_pt(z, cx, cy):
+        return True
+    hx, hy = pad["size"][0] * 0.5, pad["size"][1] * 0.5
+    ang = pad["angle_deg"]
+    for lx, ly in ((hx, 0.0), (-hx, 0.0), (0.0, hy), (0.0, -hy), (hx, hy), (-hx, hy), (hx, -hy), (-hx, -hy)):
+        wx, wy = rg.local_to_world(cx, cy, ang, lx, ly)
+        if _zone_touches_pt(z, wx, wy):
+            return True
+    for vx, vy in z["pts"]:
+        if _pad_touches_pt(pad, vx, vy, _CONNECT_TOL):
+            return True
+    return False
+
+
+def _zone_touches_via(z: dict, via: dict) -> bool:
+    if z["layer"] not in via["layers"]:
+        return False
+    cx, cy = via["center"]
+    if _zone_touches_pt(z, cx, cy):
+        return True
+    r = via["size"] * 0.5
+    for k in range(8):
+        th = k * math.pi / 4.0
+        if _zone_touches_pt(z, cx + r * math.cos(th), cy + r * math.sin(th)):
+            return True
+    return False
+
+
+def _zone_touches_seg(z: dict, seg: dict) -> bool:
+    if z["layer"] != seg["layer"]:
+        return False
+    ax, ay = seg["a"]
+    bx, by = seg["b"]
+    minx, miny, maxx, maxy = z["bbox"]
+    tol = seg["width"] * 0.5 + _CONNECT_TOL
+    if max(ax, bx) + tol < minx or min(ax, bx) - tol > maxx or max(ay, by) + tol < miny or min(ay, by) - tol > maxy:
+        return False
+    for t in (0.0, 0.25, 0.5, 0.75, 1.0):
+        px, py = ax + t * (bx - ax), ay + t * (by - ay)
+        if _zone_touches_pt(z, px, py):
+            return True
+    pts = z["pts"]
+    p1 = pts[-1]
+    for p2 in pts:
+        if _dist_seg_seg(seg["a"], seg["b"], p1, p2) <= tol:
+            return True
+        p1 = p2
+    return False
+
+
 def connected(board, start: str, end: str, net: str, *, build_connectivity: bool = True) -> bool:
     groups = named_pad_groups(board, start, end, net)
     if not isinstance(board, dict):
@@ -272,8 +356,8 @@ def connected(board, start: str, end: str, net: str, *, build_connectivity: bool
     net_segs = [s for s in board["segments"] if s["net"] == net]
     for arc in board["arcs"]:
         if arc["net"] == net:
-            net_segs.append({"a": arc["a"], "b": arc["mid"], "width": arc["width"], "layer": arc["layer"], "net": net})
-            net_segs.append({"a": arc["mid"], "b": arc["b"], "width": arc["width"], "layer": arc["layer"], "net": net})
+            for ca, cb in _sample_arc(arc["a"], arc["mid"], arc["b"]):
+                net_segs.append({"a": ca, "b": cb, "width": arc["width"], "layer": arc["layer"], "net": net})
     net_vias = [v for v in board["vias"] if v["net"] == net]
     net_zones = [z for z in board["zones"] if z["net"] == net]
 
@@ -318,22 +402,15 @@ def connected(board, start: str, end: str, net: str, *, build_connectivity: bool
             if via["layers"] & pad["layers"] and _pad_touches_pt(pad, via["center"][0], via["center"][1], via["size"] * 0.5 + _CONNECT_TOL):
                 union(off_v + i, j)
     for i, z in enumerate(net_zones):
-        minx, miny, maxx, maxy = z["bbox"]
-        zlayer, zpts = z["layer"], z["pts"]
         for j, pad in enumerate(net_pads):
-            cx, cy = pad["center"]
-            if zlayer in pad["layers"] and minx <= cx <= maxx and miny <= cy <= maxy and _point_in_poly(cx, cy, zpts):
+            if _zone_touches_pad(z, pad):
                 union(off_z + i, j)
         for j, via in enumerate(net_vias):
-            cx, cy = via["center"]
-            if zlayer in via["layers"] and minx <= cx <= maxx and miny <= cy <= maxy and _point_in_poly(cx, cy, zpts):
+            if _zone_touches_via(z, via):
                 union(off_z + i, off_v + j)
         for j, seg in enumerate(net_segs):
-            if zlayer == seg["layer"]:
-                for px, py in (seg["a"], seg["b"]):
-                    if minx <= px <= maxx and miny <= py <= maxy and _point_in_poly(px, py, zpts):
-                        union(off_z + i, off_s + j)
-                        break
+            if _zone_touches_seg(z, seg):
+                union(off_z + i, off_s + j)
 
     pad_idx = {p["id"]: idx for idx, p in enumerate(net_pads)}
     root_anchor = find(pad_idx[groups[start][0]["id"]])

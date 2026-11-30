@@ -170,6 +170,107 @@ class HeadlessIpcTests(unittest.TestCase):
         self.assertNotIn("--pid 999", prompt)
         self.assertNotIn("linux_screen.py look", prompt)
 
+    def test_track_craft_parses_copper_drawings_fp_graphics_and_blind_via_layers(self):
+        import importlib.util
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("check_track_craft_direct", repo_root / "tools" / "kicad" / "check_track_craft.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sample = (
+            '(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "GND")\n'
+            '  (gr_poly (pts (xy 0 0) (xy 4 0) (xy 4 4) (xy 0 4)) (layer "F.Cu") (net "GND"))\n'
+            '  (via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "In1.Cu") (net "GND"))\n'
+            '  (footprint "Lib:FP" (layer "F.Cu") (at 20 20)\n'
+            '    (property "Reference" "U1")\n'
+            '    (fp_poly (pts (xy -1 -1) (xy 1 -1) (xy 1 1) (xy -1 1)) (layer "F.Cu"))\n'
+            '  )\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb = pathlib.Path(tmp) / "b.kicad_pcb"
+            pcb.write_text(sample, encoding="utf-8")
+            board = mod.load(pcb)
+            drawings = board.GetDrawings()
+            self.assertEqual(len(drawings), 1)
+            self.assertTrue(drawings[0].HitTest(mod.pcbnew.VECTOR2I(mod.pcbnew.FromMM(2), mod.pcbnew.FromMM(2)), 0))
+            self.assertFalse(drawings[0].HitTest(mod.pcbnew.VECTOR2I(mod.pcbnew.FromMM(6), mod.pcbnew.FromMM(2)), 0))
+            via = board.Tracks()[0]
+            self.assertTrue(via.IsOnLayer(0))
+            self.assertTrue(via.IsOnLayer(1))
+            self.assertFalse(via.IsOnLayer(31))
+            fp_gfx = board.GetFootprints()[0].GraphicalItems()
+            self.assertEqual(len(fp_gfx), 1)
+            self.assertTrue(fp_gfx[0].HitTest(mod.pcbnew.VECTOR2I(mod.pcbnew.FromMM(20), mod.pcbnew.FromMM(20)), 0))
+
+    def test_thermal_relief_string_net_and_inner_drill_fallback(self):
+        import kicad_report_thermal_relief as tr
+        sample = (
+            '(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "GND")\n'
+            '  (footprint "Lib:J1" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "J1")\n'
+            '    (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu") (remove_unused_layers yes) (net "GND"))\n'
+            '  )\n'
+            '  (zone (net "GND") (layer "In1.Cu") (connect_pads yes (clearance 0.2))\n'
+            '    (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))\n'
+            '  )\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb = pathlib.Path(tmp) / "b.kicad_pcb"
+            pcb.write_text(sample, encoding="utf-8")
+            rep = tr.thermal_report(pcb)
+            self.assertEqual(rep["through_hole_pads_checked"], 1)
+            self.assertEqual(len(rep["findings"]), 1)
+
+    def test_check_connection_zone_rim_segment_crossing_and_arc(self):
+        import kicad_check_connection as kc
+        sample = (
+            '(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "GND") (net 2 "SIG")\n'
+            '  (footprint "Lib:R1" (layer "F.Cu") (at 0 0)\n'
+            '    (property "Reference" "R1")\n'
+            '    (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net "GND"))\n'
+            '    (pad "2" smd rect (at 0 10) (size 1 1) (layers "F.Cu") (net "SIG"))\n'
+            '  )\n'
+            '  (footprint "Lib:R2" (layer "F.Cu") (at 10 0)\n'
+            '    (property "Reference" "R2")\n'
+            '    (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu") (net "GND"))\n'
+            '    (pad "2" smd rect (at 0 10) (size 1 1) (layers "F.Cu") (net "SIG"))\n'
+            '  )\n'
+            '  (zone (net "GND") (layer "F.Cu")\n'
+            '    (filled_polygon (layer "F.Cu") (pts (xy 0.9 -0.2) (xy 9.1 -0.2) (xy 9.1 0.2) (xy 0.9 0.2)))\n'
+            '  )\n'
+            '  (arc (start 0 10) (mid 5 15) (end 10 10) (width 0.25) (layer "F.Cu") (net "SIG"))\n'
+            ')\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pcb = pathlib.Path(tmp) / "b.kicad_pcb"
+            pcb.write_text(sample, encoding="utf-8")
+            board = kc.load_board(pcb)
+            self.assertTrue(kc.connected(board, "R1.1", "R2.1", "GND"))
+            self.assertTrue(kc.connected(board, "R1.2", "R2.2", "SIG"))
+
+    def test_footprints_to_library_normalizes_rotated_and_back_side_footprints(self):
+        import kicad_footprints_to_library as fl
+        import kicad_sexp as sexp
+        lib_fp = sexp.parse(
+            '(footprint "R_0603" (version 20241229) (generator "board-graph") (layer "F.Cu")\n'
+            '  (property "Reference" "REF**" (at 0 -1) (layer "F.SilkS") (effects (font (size 1 1))))\n'
+            '  (pad "1" smd rect (at -0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            '  (pad "2" smd rect (at 0.8 0) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask"))\n'
+            ')\n'
+        )
+        back_fp = sexp.parse(
+            '(footprint "Lib:R_0603" (layer "B.Cu") (at 50 40 90)\n'
+            '  (property "Reference" "R1" (at 0 1 90) (layer "B.SilkS") (effects (font (size 1 1)) (justify mirror)))\n'
+            '  (pad "1" smd rect (at -0.8 0 90) (size 0.8 0.9) (layers "B.Cu" "B.Paste" "B.Mask") (net 1 "GND"))\n'
+            '  (pad "2" smd rect (at 0.8 0 90) (size 0.8 0.9) (layers "B.Cu" "B.Paste" "B.Mask") (net 2 "SIG"))\n'
+            ')\n'
+        )
+        self.assertEqual(fl._normalize_for_library(back_fp, "R_0603"), fl._normalize_for_library(lib_fp, "R_0603"))
+
 
 if __name__ == "__main__":
     unittest.main()

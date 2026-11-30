@@ -43,60 +43,34 @@ import kicad_sexp as _sexp  # noqa: E402
 
 
 class _Uuid:
-    def __init__(self, value: str) -> None:
-        self._v = value
-
-    def AsString(self) -> str:
-        return self._v
+    def __init__(self, value: str) -> None: self._v = value
+    def AsString(self) -> str: return self._v
 
 
 class _Vec2:
-    def __init__(self, x: int, y: int) -> None:
-        self.x, self.y = int(x), int(y)
+    def __init__(self, x: int, y: int) -> None: self.x, self.y = int(x), int(y)
 
 
 class _Box2:
     def __init__(self, origin: _Vec2, size: _Vec2) -> None:
-        self._l, self._t = origin.x, origin.y
-        self._r, self._b = origin.x + size.x, origin.y + size.y
-
-    def GetLeft(self) -> int:
-        return self._l
-
-    def GetTop(self) -> int:
-        return self._t
-
-    def GetRight(self) -> int:
-        return self._r
-
-    def GetBottom(self) -> int:
-        return self._b
-
+        self._l, self._t, self._r, self._b = origin.x, origin.y, origin.x + size.x, origin.y + size.y
+    def GetLeft(self) -> int: return self._l
+    def GetTop(self) -> int: return self._t
+    def GetRight(self) -> int: return self._r
+    def GetBottom(self) -> int: return self._b
     def Intersects(self, other: _Box2) -> bool:
         return not (self._r < other._l or other._r < self._l or self._b < other._t or other._b < self._t)
 
 
 class _PcbnewCompat:
-    F_Cu = 0
-    B_Cu = 31
-    PAD_SHAPE_CIRCLE = 0
-    PAD_SHAPE_RECTANGLE = 1
-    PAD_SHAPE_OVAL = 2
-    PAD_SHAPE_ROUNDRECT = 4
-    PAD_ATTRIB_PTH = 0
-    PAD_ATTRIB_SMD = 1
-    PAD_ATTRIB_NPTH = 2
-    SHAPE_T_POLY = 5
-    VECTOR2I = _Vec2
-    BOX2I = _Box2
-
+    F_Cu, B_Cu = 0, 31
+    PAD_SHAPE_CIRCLE, PAD_SHAPE_RECTANGLE, PAD_SHAPE_OVAL, PAD_SHAPE_ROUNDRECT = 0, 1, 2, 4
+    PAD_ATTRIB_PTH, PAD_ATTRIB_SMD, PAD_ATTRIB_NPTH, SHAPE_T_POLY = 0, 1, 2, 5
+    VECTOR2I, BOX2I = _Vec2, _Box2
     @staticmethod
-    def ToMM(val: int) -> float:
-        return float(val) / 1_000_000.0
-
+    def ToMM(val: int) -> float: return float(val) / 1_000_000.0
     @staticmethod
-    def FromMM(val: float) -> int:
-        return int(round(float(val) * 1_000_000.0))
+    def FromMM(val: float) -> int: return int(round(float(val) * 1_000_000.0))
 
 
 try:
@@ -151,68 +125,93 @@ class _Pad:
     def __init__(self, data: dict) -> None:
         self._d = data
         self.m_Uuid = _Uuid(data["uuid"])
-
-    def GetNumber(self) -> str:
-        return self._d["number"]
-
-    def GetNetname(self) -> str:
-        return self._d["net"]
-
-    def GetShape(self, _layer=None) -> int:
-        return self._d["shape"]
-
-    def GetAttribute(self) -> int:
-        return self._d["attr"]
-
-    def GetPosition(self) -> _Vec2:
-        return _Vec2(pcbnew.FromMM(self._d["cx"]), pcbnew.FromMM(self._d["cy"]))
-
-    def ShapePos(self, _layer=None) -> _Vec2:
-        return self.GetPosition()
-
-    def GetSize(self, _layer=None) -> _Vec2:
-        return _Vec2(pcbnew.FromMM(self._d["sx"]), pcbnew.FromMM(self._d["sy"]))
-
-    def GetOrientationDegrees(self) -> float:
-        return self._d["angle"]
-
-    def GetRoundRectRadiusRatio(self, _layer=None) -> float:
-        return self._d["rr"]
-
-    def IsOnLayer(self, layer: int) -> bool:
-        return int(layer) in self._d["layers"]
-
+    def GetNumber(self) -> str: return self._d["number"]
+    def GetNetname(self) -> str: return self._d["net"]
+    def GetShape(self, _layer=None) -> int: return self._d["shape"]
+    def GetAttribute(self) -> int: return self._d["attr"]
+    def GetPosition(self) -> _Vec2: return _Vec2(pcbnew.FromMM(self._d["cx"]), pcbnew.FromMM(self._d["cy"]))
+    def ShapePos(self, _layer=None) -> _Vec2: return self.GetPosition()
+    def GetSize(self, _layer=None) -> _Vec2: return _Vec2(pcbnew.FromMM(self._d["sx"]), pcbnew.FromMM(self._d["sy"]))
+    def GetOrientationDegrees(self) -> float: return self._d["angle"]
+    def GetRoundRectRadiusRatio(self, _layer=None) -> float: return self._d["rr"]
+    def IsOnLayer(self, layer: int) -> bool: return int(layer) in self._d["layers"]
+    def GetEffectiveShape(self, layer: int) -> _EffShape: return _EffShape(self, layer)
     def GetBoundingBox(self) -> _Box2:
         hx, hy = _rg.rotated_pad_aabb_half(self._d["sx"], self._d["sy"], self._d["angle"])
         cx, cy = self._d["cx"], self._d["cy"]
-        return _Box2(_Vec2(pcbnew.FromMM(cx - hx), pcbnew.FromMM(cy - hy)),
-                     _Vec2(pcbnew.FromMM(2 * hx), pcbnew.FromMM(2 * hy)))
-
+        return _Box2(_Vec2(pcbnew.FromMM(cx - hx), pcbnew.FromMM(cy - hy)), _Vec2(pcbnew.FromMM(2 * hx), pcbnew.FromMM(2 * hy)))
     def HitTest(self, pt: _Vec2, _acc: int = 0, layer: int = 0) -> bool:
         if not self.IsOnLayer(layer):
             return False
         depth = pad_boundary_depth(self, layer, mm(pt.x), mm(pt.y))
         return depth is not None and depth >= -1e-6
 
-    def GetEffectiveShape(self, layer: int) -> _EffShape:
-        return _EffShape(self, layer)
-
 
 class _Footprint:
-    def __init__(self, ref: str, fpid: str, pads: list[_Pad]) -> None:
-        self._ref, self._fpid, self._pads = ref, fpid, pads
+    def __init__(self, ref: str, fpid: str, pads: list[_Pad], graphics: list | None = None) -> None:
+        self._ref, self._fpid, self._pads, self._graphics = ref, fpid, pads, list(graphics or [])
+    def GetReference(self) -> str: return self._ref
+    def GetFPIDAsString(self) -> str: return self._fpid
+    def Pads(self) -> list[_Pad]: return self._pads
+    def GraphicalItems(self) -> list: return self._graphics
 
-    def GetReference(self) -> str:
-        return self._ref
 
-    def GetFPIDAsString(self) -> str:
-        return self._fpid
+class _CopperShape:
+    def __init__(
+        self,
+        shape_kind: int,
+        net: str,
+        layer: int,
+        pts: list[tuple[float, float]],
+        *,
+        width: float = 0.0,
+        radius: float = 0.0,
+        uuid: str = "",
+    ) -> None:
+        self._shape_kind, self._net, self._layer = shape_kind, net, layer
+        self._pts, self._w, self._r = pts, width, radius
+        self.m_Uuid = _Uuid(uuid)
 
-    def Pads(self) -> list[_Pad]:
-        return self._pads
+    def GetClass(self) -> str:
+        return "PCB_SHAPE"
 
-    def GraphicalItems(self) -> list:
-        return []
+    def GetShape(self) -> int:
+        return self._shape_kind
+
+    def GetNetname(self) -> str:
+        return self._net
+
+    def GetLayer(self) -> int:
+        return self._layer
+
+    def IsOnCopperLayer(self) -> bool:
+        return True
+
+    def IsOnLayer(self, layer: int) -> bool:
+        return int(layer) == self._layer
+
+    def GetBoundingBox(self) -> _Box2:
+        if self._r > 0 and self._pts:
+            cx, cy = self._pts[0]
+            pad = self._r + self._w * 0.5
+            return _Box2(_Vec2(pcbnew.FromMM(cx - pad), pcbnew.FromMM(cy - pad)),
+                         _Vec2(pcbnew.FromMM(2 * pad), pcbnew.FromMM(2 * pad)))
+        xs = [p[0] for p in self._pts] or [0.0]
+        ys = [p[1] for p in self._pts] or [0.0]
+        pad = self._w * 0.5
+        l, t, r, b = min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad
+        return _Box2(_Vec2(pcbnew.FromMM(l), pcbnew.FromMM(t)), _Vec2(pcbnew.FromMM(r - l), pcbnew.FromMM(b - t)))
+
+    def HitTest(self, pt: _Vec2, _acc: int = 0) -> bool:
+        x, y = mm(pt.x), mm(pt.y)
+        if self._shape_kind == _PcbnewCompat.SHAPE_T_POLY:
+            return _pt_in_poly(x, y, self._pts)
+        if self._r > 0 and self._pts:
+            cx, cy = self._pts[0]
+            return math.hypot(x - cx, y - cy) <= self._r + self._w * 0.5 + 1e-6
+        if len(self._pts) >= 2:
+            return _dist_pt_seg(x, y, self._pts[0][0], self._pts[0][1], self._pts[1][0], self._pts[1][1]) <= self._w * 0.5 + 1e-6
+        return False
 
 
 class _Track:
@@ -297,8 +296,10 @@ class _Zone:
 
 
 class _SexpBoard:
-    def __init__(self, fps: list[_Footprint], tracks: list, zones: list[_Zone], id_to_name: dict[int, str]) -> None:
+    def __init__(self, fps: list[_Footprint], tracks: list, zones: list[_Zone], id_to_name: dict[int, str],
+                 drawings: list[_CopperShape] | None = None) -> None:
         self._fps, self._tracks, self._zones, self._id_to_name = fps, tracks, zones, id_to_name
+        self._drawings = list(drawings or [])
 
     def GetFootprints(self) -> list[_Footprint]:
         return self._fps
@@ -310,7 +311,7 @@ class _SexpBoard:
         return self._zones
 
     def GetDrawings(self) -> list:
-        return []
+        return self._drawings
 
     def GetStandardLayerName(self, layer: int) -> str:
         return self._id_to_name.get(int(layer), str(layer))
@@ -377,6 +378,72 @@ def pad_via_gap(pad, via, layer):
     return max(0.0, distance - mm(via.GetWidth(layer)) / 2)
 
 
+def _parse_via_layers(via, copper_order: list[str], name_to_id: dict[str, int], all_cu: set[int]) -> set[int]:
+    ly = _sexp.child(via, "layers")
+    if ly and len(ly) >= 3:
+        l0, l1 = str(ly[1]), str(ly[2])
+        if l0 in copper_order and l1 in copper_order:
+            i0, i1 = copper_order.index(l0), copper_order.index(l1)
+            return {name_to_id[n] for n in copper_order[min(i0, i1):max(i0, i1) + 1] if n in name_to_id}
+    return set(all_cu)
+
+
+def _parse_copper_shapes(
+    nodes: list,
+    name_to_id: dict[str, int],
+    all_cu: set[int],
+    net_map: dict,
+    *,
+    transform=None,
+) -> list[_CopperShape]:
+    out: list[_CopperShape] = []
+    for item in nodes:
+        if not isinstance(item, list) or not item:
+            continue
+        tag = str(item[0])
+        if tag not in ("gr_poly", "gr_line", "gr_rect", "gr_circle", "fp_poly", "fp_line", "fp_rect", "fp_circle"):
+            continue
+        ly = _sexp.child(item, "layer")
+        if not ly or len(ly) < 2:
+            continue
+        lid = name_to_id.get(str(ly[1]), -1)
+        if lid not in all_cu:
+            continue
+        uu = _sexp.child(item, "uuid") or _sexp.child(item, "tstamp")
+        uid = str(uu[1]) if uu and len(uu) >= 2 else ""
+        net = _rg.resolve_item_net(item, net_map)
+        w_node = _sexp.child(item, "width") or _sexp.child(item, "stroke")
+        width = 0.0
+        if w_node and w_node[0] == "width" and len(w_node) >= 2:
+            width = float(w_node[1])
+        elif w_node and w_node[0] == "stroke":
+            sw = _sexp.child(w_node, "width")
+            width = float(sw[1]) if sw and len(sw) >= 2 else 0.0
+        xform = transform or (lambda x, y: (x, y))
+        if tag in ("gr_poly", "fp_poly"):
+            pts_node = _sexp.child(item, "pts") or []
+            pts = [xform(float(p[1]), float(p[2])) for p in pts_node[1:] if isinstance(p, list) and len(p) >= 3 and p[0] == "xy"]
+            if len(pts) >= 3:
+                out.append(_CopperShape(_PcbnewCompat.SHAPE_T_POLY, net, lid, pts, width=width, uuid=uid))
+        elif tag in ("gr_rect", "fp_rect"):
+            st, en = _sexp.child(item, "start"), _sexp.child(item, "end")
+            if st and en:
+                x1, y1, x2, y2 = float(st[1]), float(st[2]), float(en[1]), float(en[2])
+                pts = [xform(x1, y1), xform(x2, y1), xform(x2, y2), xform(x1, y2)]
+                out.append(_CopperShape(_PcbnewCompat.SHAPE_T_POLY, net, lid, pts, width=width, uuid=uid))
+        elif tag in ("gr_line", "fp_line"):
+            st, en = _sexp.child(item, "start"), _sexp.child(item, "end")
+            if st and en:
+                out.append(_CopperShape(0, net, lid, [xform(float(st[1]), float(st[2])), xform(float(en[1]), float(en[2]))], width=width, uuid=uid))
+        elif tag in ("gr_circle", "fp_circle"):
+            ct, en = _sexp.child(item, "center"), _sexp.child(item, "end")
+            if ct and en:
+                cx, cy = xform(float(ct[1]), float(ct[2]))
+                ex, ey = xform(float(en[1]), float(en[2]))
+                out.append(_CopperShape(3, net, lid, [(cx, cy)], width=width, radius=math.hypot(ex - cx, ey - cy), uuid=uid))
+    return out
+
+
 def load(path):
     target = pathlib.Path(path)
     if not target.is_file():
@@ -394,7 +461,8 @@ def load(path):
                 id_to_name[lid] = lname
             except ValueError:
                 pass
-    all_cu = {name_to_id[n] for n in (_sexp.copper_layers(root) or ["F.Cu", "B.Cu"]) if n in name_to_id}
+    copper_order = _sexp.copper_layers(root) or ["F.Cu", "B.Cu"]
+    all_cu = {name_to_id[n] for n in copper_order if n in name_to_id}
     fps: list[_Footprint] = []
     for fp in _sexp.children(root, "footprint"):
         ref = _sexp.prop(fp, "Reference") or ""
@@ -442,7 +510,9 @@ def load(path):
                 "angle": prot, "rr": ratio, "layers": pl,
                 "uuid": str(uu[1]) if uu and len(uu) >= 2 else "",
             }))
-        fps.append(_Footprint(ref, fpid, pads))
+        fp_gfx = _parse_copper_shapes(fp[1:], name_to_id, all_cu, net_map,
+                                      transform=lambda lx, ly, fx=fx, fy=fy, frot=frot: _rg.local_to_world(fx, fy, frot, lx, ly))
+        fps.append(_Footprint(ref, fpid, pads, fp_gfx))
     tracks: list = []
     for seg in _sexp.children(root, "segment"):
         st, en, ly, w = _sexp.child(seg, "start"), _sexp.child(seg, "end"), _sexp.child(seg, "layer"), _sexp.child(seg, "width")
@@ -455,12 +525,13 @@ def load(path):
                 str(uu[1]) if uu and len(uu) >= 2 else "",
             ))
     for via in _sexp.children(root, "via"):
-        at, sz, ly = _sexp.child(via, "at"), _sexp.child(via, "size"), _sexp.child(via, "layers")
+        at, sz = _sexp.child(via, "at"), _sexp.child(via, "size")
         if at:
             uu = _sexp.child(via, "uuid") or _sexp.child(via, "tstamp")
             tracks.append(_Via(
                 _rg.resolve_item_net(via, net_map), float(at[1]), float(at[2]),
-                float(sz[1]) if sz and len(sz) >= 2 else 0.6, set(all_cu),
+                float(sz[1]) if sz and len(sz) >= 2 else 0.6,
+                _parse_via_layers(via, copper_order, name_to_id, all_cu),
                 str(uu[1]) if uu and len(uu) >= 2 else "",
             ))
     zones: list[_Zone] = []
@@ -475,7 +546,8 @@ def load(path):
         uu = _sexp.child(z, "uuid") or _sexp.child(z, "tstamp")
         zones.append(_Zone(_rg.resolve_item_net(z, net_map), _sexp.child(z, "keepout") is not None,
                            dict(polys), str(uu[1]) if uu and len(uu) >= 2 else ""))
-    return _SexpBoard(fps, tracks, zones, id_to_name)
+    drawings = _parse_copper_shapes(root[1:], name_to_id, all_cu, net_map)
+    return _SexpBoard(fps, tracks, zones, id_to_name, drawings=drawings)
 
 
 def analyse(board) -> dict:
