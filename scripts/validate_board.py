@@ -174,9 +174,22 @@ def _ensure_offline_preflight(kicad_python: str) -> None:
     if not pathlib.Path(kicad_python).is_file():
         raise ValueError(f"KiCad Python not found at '{kicad_python}'. Set KICAD_PYTHON explicitly.")
 
-    cache_key = (str(project_file), kicad_python)
+    cache_key = (str(project_file), kicad_python, kicad_install.headless_ipc_enabled())
     with _PREFLIGHT_LOCK:
         if cache_key in _PREFLIGHT_CACHE:
+            return
+        if kicad_install.headless_ipc_enabled():
+            cli = str(kicad_install.KICAD_CLI)
+            probe = run([cli, "--version"])
+            if probe.returncode != 0:
+                raise ValueError(f"kicad-cli failed --version: {(probe.stdout + probe.stderr).strip()}")
+            match = re.match(r"^(\d+\.\d+\.\d+)", probe.stdout.strip())
+            if not match:
+                raise ValueError(f"Unreadable kicad-cli version: '{probe.stdout.strip()}'.")
+            ver = tuple(int(p) for p in match.group(1).split("."))
+            if ver < _MIN_KICAD:
+                raise ValueError(f"KiCad {match.group(1)} does not satisfy minimum {_MIN_KICAD}.")
+            _PREFLIGHT_CACHE.add(cache_key)
             return
         probe = run([
             kicad_python, "-c",
@@ -196,10 +209,13 @@ def _ensure_offline_preflight(kicad_python: str) -> None:
 
 
 def kicad_offline(script: str, *script_args: object) -> subprocess.CompletedProcess[str]:
-    """Run a registered Offline pcbnew script directly on KiCad's Python after once-per-process preflight."""
+    """Run a registered Offline script on KiCad's Python (or IPC Python in headless mode) after preflight."""
     try:
         script_path = _resolve_offline_script(script)
-        kicad_python = os.environ.get("KICAD_PYTHON") or str(kicad_install.KICAD_PYTHON)
+        if kicad_install.headless_ipc_enabled():
+            kicad_python = os.environ.get("KICAD_IPC_PYTHON") or os.environ.get("KICAD_PYTHON") or sys.executable
+        else:
+            kicad_python = os.environ.get("KICAD_PYTHON") or str(kicad_install.KICAD_PYTHON)
         _ensure_offline_preflight(kicad_python)
     except (OSError, ValueError) as error:
         return subprocess.CompletedProcess([], 1, stdout="", stderr=str(error))

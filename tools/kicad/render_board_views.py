@@ -120,15 +120,66 @@ def export_layer_view(board: pathlib.Path, layers: str, png: pathlib.Path) -> No
 
 
 def strip_zones(board: pathlib.Path, out: pathlib.Path) -> bool:
-    code = (
-        "import pcbnew,sys\n"
-        f"b=pcbnew.LoadBoard(r'{board}')\n"
-        "for z in list(b.Zones()):\n"
-        "    if not z.GetIsRuleArea(): b.Remove(z)\n"
-        f"pcbnew.SaveBoard(r'{out}', b)\n"
-    )
-    r = subprocess.run([str(KICAD_PY), "-c", code], capture_output=True, text=True, **HIDDEN)
-    return r.returncode == 0
+    """Write a copy of `board` to `out` with copper pour `(zone ...)` blocks removed, preserving rule areas."""
+    text = board.read_text(encoding="utf-8")
+    out_parts: list[str] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out_parts.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                out_parts.append(text[i])
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out_parts.append(ch)
+            i += 1
+            continue
+        if ch == "(" and depth == 1 and text[i : i + 6] in ("(zone ", "(zone\n", "(zone\r", "(zone\t"):
+            start = i
+            zdepth = 0
+            zin_str = False
+            j = i
+            while j < n:
+                c = text[j]
+                if zin_str:
+                    if c == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == '"':
+                        zin_str = False
+                else:
+                    if c == '"':
+                        zin_str = True
+                    elif c == "(":
+                        zdepth += 1
+                    elif c == ")":
+                        zdepth -= 1
+                        if zdepth == 0:
+                            j += 1
+                            break
+                j += 1
+            block = text[start:j]
+            if "(keepout" in block:
+                out_parts.append(block)
+            i = j
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        out_parts.append(ch)
+        i += 1
+    out.write_text("".join(out_parts), encoding="utf-8")
+    return True
 
 
 def resolve_board_arg(raw: str, root: pathlib.Path = ROOT) -> pathlib.Path:

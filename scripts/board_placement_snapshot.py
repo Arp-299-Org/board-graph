@@ -62,11 +62,20 @@ def extract_placement(board_text: str) -> dict:
 
 
 def normalize_pcb(board_path: pathlib.Path) -> bool:
-    """Save `board_path` once via offline pcbnew so KiCad 10 boilerplate/setup blocks are settled."""
+    """Save `board_path` once via KiCad (headless IPC or offline pcbnew) so boilerplate/setup blocks are settled."""
     tools_dir = TOOL_ROOT / "tools" / "kicad"
     if str(tools_dir) not in sys.path:
         sys.path.insert(0, str(tools_dir))
     import kicad_install  # noqa: E402
+
+    if kicad_install.headless_ipc_enabled():
+        import editor_step_kicad  # noqa: E402
+        proc, socket = editor_step_kicad.open_editor(board_path)
+        try:
+            editor_step_kicad.editor_board(socket, save=True)
+        finally:
+            editor_step_kicad.close_editor(proc)
+        return True
 
     kicad_py = getattr(kicad_install, "KICAD_PYTHON", None)
     if not isinstance(kicad_py, pathlib.Path) or not kicad_py.is_file():

@@ -371,7 +371,7 @@ def _edit_verb(words: list[str]) -> str:
     idx = 0
     while idx < len(words):
         word = words[idx]
-        if word == "--pid":
+        if word in ("--pid", "--socket"):
             idx += 2
             continue
         if word.startswith("-"):
@@ -524,6 +524,14 @@ def audit_commands(entries, board_stem: str | None = None):
                             looked_after_edit = True
                 else:
                     mac_calls += 1
+            elif _script_index(words, "kicad_render_look.py") is not None:
+                matched = True
+                if exit_code == 0 and item_status != "failed" and any(
+                    ln.strip().lower().endswith(".png") for ln in output.splitlines() if ln.strip()
+                ):
+                    looks += 1
+                    if edited:
+                        looked_after_edit = True
             elif _script_index(words, "kicad_ipc_status.py") is not None:
                 matched = True
                 mac_calls += 1

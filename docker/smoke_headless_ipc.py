@@ -122,6 +122,23 @@ def main() -> int:
                     raise SystemExit(f"invalid headless render PNG: {pic}")
             print(f"rendered {len(pics)} headless PNGs: {[p.name for p in pics]}", flush=True)
 
+            look = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "kicad_render_look.py"), "--socket", socket, "--out", str(out_dir / "look")],
+                capture_output=True, text=True, check=False,
+            )
+            print(f"$ kicad_render_look.py (rc={look.returncode})\n{look.stdout}{look.stderr}", flush=True)
+            look_lines = [ln.strip() for ln in look.stdout.splitlines() if ln.strip()]
+            if look.returncode != 0 or not look_lines or not all(pathlib.Path(p).is_file() for p in look_lines):
+                raise SystemExit("kicad_render_look.py failed")
+
+            refill = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "kicad_refill_zones.py"), "--project", str(root), "--socket", socket],
+                capture_output=True, text=True, check=False,
+            )
+            print(f"$ kicad_refill_zones.py (rc={refill.returncode})\n{refill.stdout}{refill.stderr}", flush=True)
+            if refill.returncode != 0 or "status=refilled" not in refill.stdout:
+                raise SystemExit("kicad_refill_zones.py headless refill failed")
+
             editor_step_kicad.editor_board(socket, save=True)
             done, proc, socket = editor_step_kicad.put_back(pcb, before_copy, proc, socket)
             print(f"put_back result: {done}", flush=True)
@@ -129,6 +146,14 @@ def main() -> int:
                 raise SystemExit("put_back did not restore headless board")
         finally:
             editor_step_kicad.close_editor(proc)
+
+        import board_placement_snapshot  # noqa: E402
+        import render_board_views  # noqa: E402
+        stripped = root / "stripped.kicad_pcb"
+        if not render_board_views.strip_zones(pcb, stripped) or not stripped.is_file():
+            raise SystemExit("render_board_views.strip_zones failed")
+        if not board_placement_snapshot.normalize_pcb(pcb):
+            raise SystemExit("board_placement_snapshot.normalize_pcb headless failed")
     print("HEADLESS_IPC_SMOKE_OK", flush=True)
     return 0
 

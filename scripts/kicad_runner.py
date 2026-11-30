@@ -163,6 +163,11 @@ def _parse_kicad_version(raw: str) -> tuple[tuple[int, int, int], str]:
         )
     base_str = match.group(1)
     ver = tuple(int(part) for part in base_str.split("."))
+    if kicad_install.headless_ipc_enabled():
+        if ver < MIN_KICAD:
+            min_text = ".".join(map(str, MIN_KICAD))
+            raise PreflightError("kicad_outdated", f"KiCad {base_str} is older than minimum {min_text}.")
+        return ver, base_str
     if ver[:2] != MIN_KICAD[:2]:
         raise PreflightError(
             "kicad_series_mismatch",
@@ -233,7 +238,7 @@ def _check_live_ipc(
         raise PreflightError("live_environment_invalid", f"IPC env failed import probe: {(probe.stdout + probe.stderr).strip()}")
     parts = probe.stdout.strip().split("|")
     expected = [py_ver, *EXPECTED_IPC_PACKAGES]
-    if parts != expected:
+    if not kicad_install.headless_ipc_enabled() and parts != expected:
         raise PreflightError("live_version_mismatch", f"Expected '{'|'.join(expected)}', got '{probe.stdout.strip()}'.")
 
     status_script = HERE / "kicad_ipc_status.py"
@@ -273,22 +278,31 @@ def preflight(
     kicad_py = pathlib.Path(os.environ.get("KICAD_PYTHON") or kicad_install.KICAD_PYTHON)
     if not kicad_py.is_file():
         raise PreflightError("offline_python_missing", f"KiCad Python not found at '{kicad_py}'.")
-    probe = subprocess.run(
-        [
-            str(kicad_py),
-            "-c",
-            "import pcbnew,sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}|{pcbnew.GetBuildVersion()}')",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode != 0:
-        raise PreflightError("offline_python_invalid", f"KiCad Python could not import pcbnew: {(probe.stdout + probe.stderr).strip()}")
-    parts = probe.stdout.strip().split("|")
-    if len(parts) != 2:
-        raise PreflightError("offline_version_unreadable", f"Unexpected probe output: {probe.stdout.strip()}")
-    _, offline_base = _parse_kicad_version(parts[1])
+    if kicad_install.headless_ipc_enabled():
+        cli_probe = subprocess.run([str(kicad_install.KICAD_CLI), "--version"], capture_output=True, text=True, check=False)
+        if cli_probe.returncode != 0:
+            raise PreflightError("offline_python_invalid", f"kicad-cli --version failed: {(cli_probe.stdout + cli_probe.stderr).strip()}")
+        raw_ver = cli_probe.stdout.strip()
+        _, offline_base = _parse_kicad_version(raw_ver)
+        py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+        parts = [py_ver, raw_ver]
+    else:
+        probe = subprocess.run(
+            [
+                str(kicad_py),
+                "-c",
+                "import pcbnew,sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}|{pcbnew.GetBuildVersion()}')",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0:
+            raise PreflightError("offline_python_invalid", f"KiCad Python could not import pcbnew: {(probe.stdout + probe.stderr).strip()}")
+        parts = probe.stdout.strip().split("|")
+        if len(parts) != 2:
+            raise PreflightError("offline_version_unreadable", f"Unexpected probe output: {probe.stdout.strip()}")
+        _, offline_base = _parse_kicad_version(parts[1])
     info = {
         "status": "ready",
         "mode": mode,

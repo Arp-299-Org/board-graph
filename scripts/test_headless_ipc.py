@@ -110,6 +110,66 @@ class HeadlessIpcTests(unittest.TestCase):
             self.assertIs(got, fake_edit_board)
             keb_mock.assert_called_once_with(socket_path="ipc:///tmp/kicad/h.sock")
 
+    def test_strip_zones_pure_python_preserves_keepout(self):
+        import render_board_views
+        sample = (
+            "(kicad_pcb\n"
+            "  (segment (start 1 2) (end 3 4))\n"
+            "  (zone (net 1) (net_name \"GND\") (layer \"F.Cu\") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10))))\n"
+            "  (zone (net 0) (net_name \"\") (layer \"F.Cu\") (keepout (tracks not_allowed)) (polygon (pts (xy 1 1))))\n"
+            ")\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "in.kicad_pcb"
+            dst = pathlib.Path(tmp) / "out.kicad_pcb"
+            src.write_text(sample, encoding="utf-8")
+            self.assertTrue(render_board_views.strip_zones(src, dst))
+            out = dst.read_text(encoding="utf-8")
+            self.assertIn("(segment (start 1 2) (end 3 4))", out)
+            self.assertNotIn('(net_name "GND")', out)
+            self.assertIn("(keepout (tracks not_allowed))", out)
+
+    def test_routing_codex_recognizes_kicad_render_look(self):
+        import json
+        import routing_codex
+        with tempfile.TemporaryDirectory() as tmp:
+            log = pathlib.Path(tmp) / "transcript.jsonl"
+            events = [
+                {"type": "item.completed", "item": {
+                    "type": "command_execution",
+                    "command": "python3 scripts/kicad_lay.py --socket ipc:///tmp/h.sock route R1.1 R2.1",
+                    "output": json.dumps({"ok": True, "verb": "route", "status": "laid"}),
+                    "exit_code": 0, "status": "completed",
+                }},
+                {"type": "item.completed", "item": {
+                    "type": "command_execution",
+                    "command": "python3 scripts/kicad_render_look.py --socket ipc:///tmp/h.sock",
+                    "output": "/tmp/bg-look-1/look-top.png\n/tmp/bg-look-1/look-bottom.png\n",
+                    "exit_code": 0, "status": "completed",
+                }},
+            ]
+            log.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+            counts = routing_codex.calls(log)
+            self.assertEqual(counts["look"], 1)
+            self.assertTrue(counts["looked_after_edit"])
+
+    def test_headless_operator_prompt_uses_socket_and_render_look(self):
+        import editor_step_prompts
+        sock = "ipc:///tmp/kicad/headless-1.sock"
+        with mock.patch.dict(os.environ, {"BOARD_GRAPH_HEADLESS_IPC": "1"}, clear=False):
+            tools = editor_step_prompts.mode_guidance("ipc", "python3", "scripts", 999, socket=sock)
+            gui_line, leg_line = editor_step_prompts._screen_prompt_lines("ipc", "python3", "scripts", socket=sock)
+            prompt = editor_step_prompts.format_operator_prompt(
+                "codex", board=pathlib.Path("/tmp/b.kicad_pcb"), pid=999, python="python3", scripts_prefix="scripts",
+                copper_tools=tools, screen_gui_line=gui_line, screen_legacy_line=leg_line,
+                task="Route R1.1 R2.1", now_str="00:00:00", deadline_str="00:05:00", minutes=5,
+                board_ctx_block="", start_pictures=[], recipe_str="", socket=sock,
+            )
+        self.assertIn(f"--socket {sock}", prompt)
+        self.assertIn(f"kicad_render_look.py --socket {sock}", prompt)
+        self.assertNotIn("--pid 999", prompt)
+        self.assertNotIn("linux_screen.py look", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

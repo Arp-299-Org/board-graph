@@ -465,8 +465,8 @@ def _prepare_step_inputs(args, task: str, path: pathlib.Path, proc, socket: str,
     op_docs = operator_docs_text(repo)
     ctx_parts = [part for part in (inline_ctx, op_docs) if part]
     board_ctx_block = ("\n\n" + "\n\n".join(ctx_parts)) if ctx_parts else ""
-    copper_tools = mode_guidance(mode, PYTHON, SCRIPTS_PREFIX, proc.pid, centered=centered)
-    screen_gui_line, screen_legacy_line = _screen_prompt_lines(mode, PYTHON, SCRIPTS_PREFIX)
+    copper_tools = mode_guidance(mode, PYTHON, SCRIPTS_PREFIX, proc.pid, centered=centered, socket=socket)
+    screen_gui_line, screen_legacy_line = _screen_prompt_lines(mode, PYTHON, SCRIPTS_PREFIX, socket=socket)
     prompt, argv, round_prompt = "", None, ""
     if args.agent:
         argv = ["/bin/sh", "-c", args.agent]
@@ -475,7 +475,7 @@ def _prepare_step_inputs(args, task: str, path: pathlib.Path, proc, socket: str,
             args.provider, board=path, pid=proc.pid, python=PYTHON, scripts_prefix=SCRIPTS_PREFIX,
             copper_tools=copper_tools, screen_gui_line=screen_gui_line, screen_legacy_line=screen_legacy_line,
             task=task, now_str=clock(started), deadline_str=clock(deadline), minutes=int(args.minutes),
-            board_ctx_block=board_ctx_block, start_pictures=start_pictures, recipe_str=recipe_text(PYTHON),
+            board_ctx_block=board_ctx_block, start_pictures=start_pictures, recipe_str=recipe_text(PYTHON), socket=socket,
         )
         (folder / "prompt.md").write_text(prompt, encoding="utf-8")
         if args.provider in MANAGED_PROVIDERS:

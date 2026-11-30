@@ -19,9 +19,11 @@ project_identity = kicad_ipc.project_identity
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project", type=pathlib.Path, required=True)
+    parser.add_argument("--socket", help="explicit KiCad IPC socket path (headless api-server)")
     args = parser.parse_args()
 
-    board = kicad_ipc.connect_board(timeout_ms=180_000, expected_project=args.project)
+    socket_path = kicad_ipc.resolve_explicit_socket(args.socket)
+    board = kicad_ipc.connect_board(timeout_ms=180_000, expected_project=args.project, socket_path=socket_path)
     board.refill_zones()
     board.save()
     print(f"status=refilled board={board.document.board_filename}")

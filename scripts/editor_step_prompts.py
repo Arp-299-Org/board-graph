@@ -139,16 +139,23 @@ def allowed_tools(mode: str, *, python: str | None = None, scripts_prefix: str |
         "Bash(date:*)",
         f"Bash({py} {sp}/kicad_edit.py:*)",
         f"Bash({py} {sp}/kicad_lay.py:*)",
+        f"Bash({py} {sp}/kicad_render_look.py:*)",
         f"Bash({py} {sp}/linux_screen.py look:*)",
         f"Bash({py} {sp}/linux_screen.py windows:*)",
     ]
 
 
-def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bool = False) -> str:
+def _is_headless(socket: str | None) -> bool:
+    import os
+    return bool(socket) and os.environ.get("BOARD_GRAPH_HEADLESS_IPC", "").strip().lower() in ("1", "true", "yes")
+
+
+def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bool = False, socket: str | None = None) -> str:
     centered_prop = '"centered_exits":true,' if centered else ""
+    target_flag = f"--socket {socket}" if _is_headless(socket) else f"--pid {pid}"
     return (
         "  IPC batch syntax (NEVER call write_file or create scratch JSON files; pass specs inline with `--json` or heredoc `--stdin`):\n"
-        f"  `{python} {scripts_prefix}/kicad_lay.py --pid {pid} batch --stdin <<'EOF'\n"
+        f"  `{python} {scripts_prefix}/kicad_lay.py {target_flag} batch --stdin <<'EOF'\n"
         f'  {{"width":0.5,"via_diameter":0.6,"via_drill":0.3,{centered_prop}"routes":[\n'
         '    {"from":"J1.1","to":"J2.1","net":"/N","layer":"F.Cu","steps":[[10.0,20.0],{"via":[15.0,20.0],"layer":"B.Cu"}]},\n'
         '    {"from":"C1.2","to_via":[12.5,18.0],"pour_layer":"In1.Cu","net":"GND","layer":"F.Cu"},\n'
@@ -160,7 +167,7 @@ def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bo
         'instead of putting coordinates in `"from"` or `"to"`. '
         'Use `"to_via": [x, y]` (optional `"pour_layer": "In1.Cu"`) to connect a pad into a filled same-net copper pour without fake inner-layer tie tracks. '
         'Only set `"centered_exits": true` when `Pad exits: centered` is required (pass an initial waypoint in `"steps"` when stacked IC pins share an X or Y column).\n'
-        f"  For copper pours (`Pour:` tasks): `{python} {scripts_prefix}/kicad_lay.py --pid {pid} zones` inspects existing zones and "
+        f"  For copper pours (`Pour:` tasks): `{python} {scripts_prefix}/kicad_lay.py {target_flag} zones` inspects existing zones and "
         "`Edge.Cuts`; `pour --net GND --layer In1.Cu --board-outline --inset 0.3 --connect thermal --thermal-gap 0.25 --thermal-bridge 0.25 --replace` "
         "lays/replaces one plane (`delete-zones ID ...` removes unlocked copper pours; never delete or alter rule areas); "
         "`batch` also accepts `\"pours\":[...]` and standalone stitching `\"vias\":[{\"at\":[x,y],\"net\":\"GND\"}]`.\n"
@@ -174,17 +181,24 @@ def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bo
     )
 
 
-def mode_guidance(mode: str, python: str, scripts_prefix: str, pid: int, *, centered: bool = False) -> str:
+def mode_guidance(mode: str, python: str, scripts_prefix: str, pid: int, *, centered: bool = False, socket: str | None = None) -> str:
+    headless = _is_headless(socket)
+    target_flag = f"--socket {socket}" if headless else f"--pid {pid}"
+    look_hint = (
+        f"`{python} {scripts_prefix}/kicad_render_look.py --socket {socket}`"
+        if headless
+        else f'`{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` and `linux_screen.py windows`'
+    )
     return (
         f"- Routing mode is `ipc` (checked atomic IPC only). Lay clean 45-degree copper chunks atomically with "
-        f"`{python} {scripts_prefix}/kicad_lay.py --pid {pid} batch --json '...'` or `--stdin <<'EOF' ... EOF` (or `route ...`). "
+        f"`{python} {scripts_prefix}/kicad_lay.py {target_flag} batch --json '...'` or `--stdin <<'EOF' ... EOF` (or `route ...`). "
         "NEVER call `write_file` or write scratch JSON files (`--file`), NEVER write temporary Python wrapper scripts, "
         "never call `create_items` directly, and never edit `.kicad_pcb` directly. For visual inspection use "
-        f"`{python} {scripts_prefix}/linux_screen.py look \"PCB Editor\"` and `linux_screen.py windows`. "
+        f"{look_hint}. "
         "If `kicad_lay.py` refuses a batch (`obstacle_collision`, `route_quality`, or DRC), read the exact collision/coordinates, "
         "adjust your `\"steps\"` waypoints, layer, or via positions, and retry within your time window; "
         "only stop for `needs_lead` if no legal path exists after adjusting geometry or if the tool itself crashes.\n"
-        f"{_ipc_cheat_sheet(python, scripts_prefix, pid, centered=centered)}\n"
+        f"{_ipc_cheat_sheet(python, scripts_prefix, pid, centered=centered, socket=socket)}\n"
         f"  {ROUTE_QUALITY_SUMMARY}"
     )
 
@@ -254,7 +268,11 @@ def review_reading() -> dict:
     return {"read": read, "nets": nets}
 
 
-def _screen_prompt_lines(mode: str, python: str, scripts_prefix: str) -> tuple[str, str]:
+def _screen_prompt_lines(mode: str, python: str, scripts_prefix: str, *, socket: str | None = None) -> tuple[str, str]:
+    if _is_headless(socket):
+        managed = f"- Headless visual inspection (required after your last edit): `{python} {scripts_prefix}/kicad_render_look.py --socket {socket}`."
+        legacy = f"{python} {scripts_prefix}/kicad_render_look.py --socket {socket}"
+        return managed, legacy
     managed = (
         f'- Viewport inspection when needed (`{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` is required after your last edit; '
         f'`{python} {scripts_prefix}/linux_screen.py windows` lists open windows).'
@@ -280,24 +298,32 @@ def format_operator_prompt(
     board_ctx_block: str,
     start_pictures: list,
     recipe_str: str,
+    socket: str | None = None,
 ) -> str:
     """Format the initial operator prompt for codex, gemini, or legacy Claude."""
     if provider == "codex":
-        return CODEX_PROMPT.format(
+        text = CODEX_PROMPT.format(
             board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
             copper_tools=copper_tools, screen_gui_line=screen_gui_line,
             task=task, deadline=deadline_str, board_context=board_ctx_block, recipe=recipe_str,
         )
-    if provider == "gemini":
-        return GEMINI_PROMPT.format(
+    elif provider == "gemini":
+        text = GEMINI_PROMPT.format(
             board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
             copper_tools=copper_tools, screen_gui_line=screen_gui_line,
             task=task, deadline=deadline_str, board_context=board_ctx_block, recipe=recipe_str,
             start_pictures=", ".join(str(p.resolve()) for p in start_pictures),
         )
-    return PROMPT.format(
-        board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
-        copper_tools=copper_tools, screen_legacy_line=screen_legacy_line,
-        task=task, now=now_str, deadline=deadline_str,
-        minutes=minutes, board_context=board_ctx_block, recipe=recipe_str,
-    )
+    else:
+        text = PROMPT.format(
+            board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
+            copper_tools=copper_tools, screen_legacy_line=screen_legacy_line,
+            task=task, now=now_str, deadline=deadline_str,
+            minutes=minutes, board_context=board_ctx_block, recipe=recipe_str,
+        )
+    if _is_headless(socket):
+        text = text.replace(f"PCB Editor on this Linux VM (pid {pid})", f"headless KiCad IPC ({socket})")
+        text = text.replace(f"kicad_edit.py --pid {pid}", f"kicad_edit.py --socket {socket}")
+        text = text.replace('linux_screen.py look "PCB Editor"', f"kicad_render_look.py --socket {socket}")
+        text = text.replace("linux_screen.py look", f"kicad_render_look.py --socket {socket}")
+    return text

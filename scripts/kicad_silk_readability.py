@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--project", type=pathlib.Path, required=True)
     parser.add_argument("--source-sha256", required=True)
     parser.add_argument("--plan", type=pathlib.Path, required=True)
+    parser.add_argument("--socket", help="explicit KiCad IPC socket path (headless api-server)")
     parser.add_argument("--inspect", action="store_true")
     args = parser.parse_args()
     expected_directory, expected_board = kicad_ipc.project_identity(args.project)
@@ -54,7 +55,8 @@ def main():
     if digest.lower() != args.source_sha256.lower():
         raise RuntimeError(f"Saved board hash mismatch: {digest}")
 
-    board = kicad_ipc.connect_board(timeout_ms=180_000, expected_project=args.project)
+    socket_path = kicad_ipc.resolve_explicit_socket(args.socket)
+    board = kicad_ipc.connect_board(timeout_ms=180_000, expected_project=args.project, socket_path=socket_path)
 
     plan = json.loads(args.plan.read_text(encoding="utf-8-sig"))
     footprints = {f.reference_field.text.value: f for f in board.get_footprints()}

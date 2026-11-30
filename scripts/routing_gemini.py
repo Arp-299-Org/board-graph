@@ -353,7 +353,7 @@ def _step_summary(event: dict) -> str:
         return ""
     if tool == "run_command":
         cmd = str(((step.get("tool_info") or {}).get("parameters") or {}).get("CommandLine") or "").strip()
-        for name in ("kicad_lay.py", "kicad_edit.py", "linux_screen.py"):
+        for name in ("kicad_lay.py", "kicad_edit.py", "linux_screen.py", "kicad_render_look.py"):
             if name in cmd:
                 return name
         return cmd.split()[0] if cmd else "run_command"
