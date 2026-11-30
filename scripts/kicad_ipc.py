@@ -643,12 +643,20 @@ class KipyBoard(KipyBoardCacheMixin):
         return out
 
     def wait_ready(self) -> None:
+        headless = os.environ.get("BOARD_GRAPH_HEADLESS_IPC", "").strip().lower() in ("1", "true", "yes")
         for _ in range(30):
             try:
-                self.board.get_active_layer()
+                if headless:
+                    self.board.get_enabled_layers()
+                else:
+                    self.board.get_active_layer()
                 return
             except Exception as error:
-                if "busy" not in str(error).lower():
+                low = str(error).lower()
+                if not headless and "headless" in low:
+                    self.board.get_enabled_layers()
+                    return
+                if "busy" not in low:
                     raise RouteFailure("ipc_failed", f"IPC failed: {error}") from error
                 time.sleep(0.1)
         raise RouteFailure("ipc_failed", "KiCad stayed busy: a tool or dialog is holding it")

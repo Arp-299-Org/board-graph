@@ -310,7 +310,10 @@ def not_idle(proc, socket: str, path: pathlib.Path) -> str:
         held = f.held_board(board)
         if not f.same_board(held, path):
             return f"the editor holds {held}, not {path}"
-        board.get_active_layer()  # lightweight query refused while a tool is armed or a modal dialog is open
+        if headless_ipc_enabled():
+            board.get_enabled_layers()
+        else:
+            board.get_active_layer()  # lightweight query refused while a tool is armed or a modal dialog is open
     except Exception as error:
         if "busy" in str(error).lower():
             return "KiCad is busy: a tool is armed or a dialog is open"

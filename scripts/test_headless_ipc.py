@@ -81,6 +81,17 @@ class HeadlessIpcTests(unittest.TestCase):
              mock.patch.object(editor_step_kicad, "held_board", return_value=pcb), \
              mock.patch.object(editor_step_kicad, "same_board", return_value=True):
             self.assertEqual(editor_step_kicad.not_idle(fake_proc, "ipc:///tmp/kicad/h.sock", pcb), "")
+            fake_board.get_enabled_layers.assert_called_once()
+            fake_board.get_active_layer.assert_not_called()
+
+    def test_wait_ready_falls_back_from_get_active_layer_in_headless_mode(self):
+        fake_board = mock.MagicMock()
+        fake_board.get_active_layer.side_effect = RuntimeError("GetActiveLayer is not available in headless mode")
+        kb = object.__new__(kicad_ipc.KipyBoard)
+        kb.board = fake_board
+        with mock.patch.dict(os.environ, {}, clear=True):
+            kb.wait_ready()
+        fake_board.get_enabled_layers.assert_called_once()
 
     def test_lay_and_edit_connect_with_socket_bypass_linux_screen(self):
         fake_route = mock.MagicMock()

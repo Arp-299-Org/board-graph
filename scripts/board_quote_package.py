@@ -35,14 +35,14 @@ def write_checksums(out_dir: pathlib.Path, filenames: list[str] | None = None) -
     """Write .gitattributes (preserving CRLF CSVs and binary ZIPs) and SHA256SUMS.txt in `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     attrs = out_dir / ".gitattributes"
-    attrs.write_text("*.csv -text !eol\n*.zip -text\n", encoding="utf-8", newline="\n")
+    attrs.write_bytes(b"*.csv -text !eol\n*.zip -text\n")
     names = sorted(filenames) if filenames is not None else sorted(
         p.name for p in out_dir.iterdir()
         if p.is_file() and p.name not in (".gitattributes", "SHA256SUMS.txt")
     )
     lines = [f"{_sha256_upper(out_dir / name)}  {name}" for name in names if (out_dir / name).is_file()]
     sums = out_dir / "SHA256SUMS.txt"
-    sums.write_text(("\n".join(lines) + "\n") if lines else "", encoding="utf-8", newline="\n")
+    sums.write_bytes((("\n".join(lines) + "\n") if lines else "").encode("utf-8"))
     return attrs, sums
 
 
