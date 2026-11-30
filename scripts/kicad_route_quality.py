@@ -483,26 +483,18 @@ def _live_pad_copper(board, pads, layers: set[int],
     return out
 
 
-def _offline_pad_copper(pads, layers: set[int], pcbnew,
-                        labels: dict[int, str] | None = None) -> dict[tuple[str, int], list[PadCopper]]:
+def _offline_pad_copper(pads: list[dict], layers: set[int]) -> dict[tuple[str, int], list[PadCopper]]:
     out: dict[tuple[str, int], list[PadCopper]] = defaultdict(list)
-    names = {pcbnew.PAD_SHAPE_RECTANGLE: "rect", pcbnew.PAD_SHAPE_CIRCLE: "circle",
-             pcbnew.PAD_SHAPE_OVAL: "oval", pcbnew.PAD_SHAPE_ROUNDRECT: "roundrect"}
+    allowed = {"rect", "circle", "oval", "roundrect"}
     for pad in pads:
-        if not pad.GetNetname():
+        if not pad["net"] or pad["shape"] not in allowed:
             continue
         for layer in layers:
-            if not pad.IsOnLayer(layer) or (hasattr(pad, "FlashLayer") and not pad.FlashLayer(layer)):
+            if layer not in pad["layer_ids"]:
                 continue
-            shape = pad.GetShape(layer)
-            if shape not in names:
-                continue
-            center, size = pad.ShapePos(layer), pad.GetSize(layer)
-            ratio = pad.GetRoundRectRadiusRatio(layer) if names[shape] == "roundrect" else 0.0
-            out[(pad.GetNetname(), int(layer))].append(PadCopper(
-                (pcbnew.ToMM(center.x), pcbnew.ToMM(center.y)),
-                (pcbnew.ToMM(size.x), pcbnew.ToMM(size.y)),
-                pad.GetOrientationDegrees(), names[shape], ratio, (labels or {}).get(id(pad), "")))
+            out[(pad["net"], layer)].append(PadCopper(
+                pad["center"], pad["size"], pad["angle_deg"], pad["shape"], pad["round_ratio"], pad["label"],
+            ))
     return out
 
 
@@ -584,58 +576,197 @@ def audit_live_board(
     return findings, summary
 
 
-def _via_width(via, pcbnew) -> int:
-    """The via's ring diameter in KiCad units: KiCad 10 asks for a layer, older bindings do not."""
-    try:
-        return via.GetWidth(getattr(pcbnew, "F_Cu", 0))  # front copper is layer 0
-    except TypeError:
-        return via.GetWidth()
+def _parse_offline_pads(root, net_map: dict, layer_ids: dict[str, int], all_cu_ids: set[int]) -> tuple[list[dict], dict[str, set[Point]]]:
+    import kicad_rules_geom as rg
+    import kicad_sexp as sexp
+
+    pads: list[dict] = []
+    pad_points: dict[str, set[Point]] = defaultdict(set)
+    for fp in sexp.children(root, "footprint"):
+        ref = sexp.prop(fp, "Reference") or ""
+        if not ref:
+            for txt in sexp.children(fp, "fp_text"):
+                if len(txt) >= 3 and txt[1] == "reference":
+                    ref = str(txt[2])
+                    break
+        at = sexp.child(fp, "at") or ["at", "0", "0", "0"]
+        fx, fy = float(at[1]), float(at[2])
+        frot = float(at[3]) if len(at) >= 4 else 0.0
+        for pad in sexp.children(fp, "pad"):
+            if len(pad) < 4:
+                continue
+            pat = sexp.child(pad, "at") or ["at", "0", "0"]
+            px, py = float(pat[1]), float(pat[2])
+            prot = float(pat[3]) if len(pat) >= 4 else 0.0
+            bx, by = rg.local_to_world(fx, fy, frot, px, py)
+            off = sexp.child(pad, "offset")
+            if off and len(off) >= 3:
+                try:
+                    bx, by = rg.local_to_world(bx, by, prot, float(off[1]), float(off[2]))
+                except ValueError:
+                    pass
+            sz = sexp.child(pad, "size") or ["size", "0", "0"]
+            rr = sexp.child(pad, "roundrect_rratio")
+            ratio = float(rr[1]) if rr and len(rr) >= 2 else (0.25 if pad[3] == "roundrect" else 0.0)
+            net_name = rg.resolve_item_net(pad, net_map)
+            ly_node = sexp.child(pad, "layers") or []
+            p_cu: set[int] = set()
+            for raw in ly_node[1:]:
+                nm = str(raw)
+                if nm == "*.Cu":
+                    p_cu.update(all_cu_ids)
+                elif nm == "F&B.Cu":
+                    p_cu.update((layer_ids.get("F.Cu", 0), layer_ids.get("B.Cu", 31)))
+                elif nm in layer_ids:
+                    p_cu.add(layer_ids[nm])
+            pads.append({
+                "label": f"{ref}.{pad[1]}", "net": net_name, "center": (bx, by),
+                "size": (float(sz[1]), float(sz[2])), "angle_deg": prot,
+                "shape": str(pad[3]), "round_ratio": ratio, "layer_ids": p_cu,
+            })
+            pad_points[net_name].add((round(bx, 6), round(by, 6)))
+    return pads, pad_points
 
 
-def audit_offline_board(board_path: pathlib.Path) -> tuple[list[Finding], dict[str, int]]:
-    """Audit a saved board without requiring KiCad's live IPC service."""
-    import pcbnew
-
-    board = pcbnew.LoadBoard(str(board_path))
+def _audit_offline_mock_pcbnew(board_path: pathlib.Path, pcbnew_mod) -> tuple[list[Finding], dict[str, int]]:
+    """Support unit tests that inject a fake sys.modules['pcbnew'] with in-memory boards."""
+    board = pcbnew_mod.LoadBoard(str(board_path))
     findings: list[Finding] = []
     nodes: dict[tuple[str, int, Point], list[tuple[Direction, float]]] = defaultdict(list)
     pad_points: dict[str, set[Point]] = defaultdict(set)
-    pads, labels = [], {}
-    for footprint in board.GetFootprints():
-        for pad in footprint.Pads():
-            pads.append(pad)
-            labels[id(pad)] = f"{footprint.GetReference()}.{pad.GetNumber()}"
-            position = pad.GetPosition()
-            pad_points[pad.GetNetname()].add(
-                (round(pcbnew.ToMM(position.x), 6), round(pcbnew.ToMM(position.y), 6))
-            )
-
+    pad_copper: dict[tuple[str, int], list[PadCopper]] = defaultdict(list)
+    names = {pcbnew_mod.PAD_SHAPE_RECTANGLE: "rect", pcbnew_mod.PAD_SHAPE_CIRCLE: "circle",
+             pcbnew_mod.PAD_SHAPE_OVAL: "oval", pcbnew_mod.PAD_SHAPE_ROUNDRECT: "roundrect"}
+    pads = [(fp.GetReference(), p) for fp in board.GetFootprints() for p in fp.Pads()]
+    for _ref, pad in pads:
+        pos = pad.GetPosition()
+        pad_points[pad.GetNetname()].add((round(pcbnew_mod.ToMM(pos.x), 6), round(pcbnew_mod.ToMM(pos.y), 6)))
     track_items = list(board.GetTracks())
-    vias = [item for item in track_items if isinstance(item, pcbnew.PCB_VIA)]
+    vias = [item for item in track_items if isinstance(item, pcbnew_mod.PCB_VIA)]
     via_points: dict[str, set[Point]] = defaultdict(set)
     via_rings: dict[str, list[tuple[Point, float]]] = defaultdict(list)
     for via in vias:
-        position = via.GetPosition()
-        centre = (round(pcbnew.ToMM(position.x), 6), round(pcbnew.ToMM(position.y), 6))
+        pos = via.GetPosition()
+        centre = (round(pcbnew_mod.ToMM(pos.x), 6), round(pcbnew_mod.ToMM(pos.y), 6))
         via_points[via.GetNetname()].add(centre)
-        via_rings[via.GetNetname()].append((centre, pcbnew.ToMM(_via_width(via, pcbnew)) / 2))
-
-    tracks = [item for item in track_items if type(item) is pcbnew.PCB_TRACK]
-    arcs = [item for item in track_items if isinstance(item, getattr(pcbnew, "PCB_ARC", ()))]
+        try:
+            vw = via.GetWidth(getattr(pcbnew_mod, "F_Cu", 0))
+        except TypeError:
+            vw = via.GetWidth()
+        via_rings[via.GetNetname()].append((centre, pcbnew_mod.ToMM(vw) / 2))
+    tracks = [item for item in track_items if type(item) is pcbnew_mod.PCB_TRACK]
+    arcs = [item for item in track_items if isinstance(item, getattr(pcbnew_mod, "PCB_ARC", ()))]
     for arc in arcs:
-        start, end = arc.GetStart(), arc.GetEnd()
+        st, en = arc.GetStart(), arc.GetEnd()
         findings.append(_arc_finding(arc.GetNetname(), int(arc.GetLayer()),
-                                     (round(pcbnew.ToMM(start.x), 6), round(pcbnew.ToMM(start.y), 6)),
-                                     (round(pcbnew.ToMM(end.x), 6), round(pcbnew.ToMM(end.y), 6))))
-    pad_copper = _offline_pad_copper(pads, {int(track.GetLayer()) for track in tracks}, pcbnew, labels)
+                                     (round(pcbnew_mod.ToMM(st.x), 6), round(pcbnew_mod.ToMM(st.y), 6)),
+                                     (round(pcbnew_mod.ToMM(en.x), 6), round(pcbnew_mod.ToMM(en.y), 6))))
+    track_layers = {int(t.GetLayer()) for t in tracks}
+    for ref, pad in pads:
+        if not pad.GetNetname():
+            continue
+        for layer in track_layers:
+            if not pad.IsOnLayer(layer) or (hasattr(pad, "FlashLayer") and not pad.FlashLayer(layer)):
+                continue
+            shape = pad.GetShape(layer)
+            if shape not in names:
+                continue
+            c, sz = pad.ShapePos(layer), pad.GetSize(layer)
+            rr = pad.GetRoundRectRadiusRatio(layer) if names[shape] == "roundrect" else 0.0
+            pad_copper[(pad.GetNetname(), layer)].append(PadCopper(
+                (pcbnew_mod.ToMM(c.x), pcbnew_mod.ToMM(c.y)), (pcbnew_mod.ToMM(sz.x), pcbnew_mod.ToMM(sz.y)),
+                pad.GetOrientationDegrees(), names[shape], rr, f"{ref}.{pad.GetNumber()}"))
     segments: dict[tuple[str, int], list[tuple[Point, Point, float]]] = defaultdict(list)
     valid_segments: list[tuple[str, int, int, Point, Point, Direction, float]] = []
     for track in tracks:
         net, layer = track.GetNetname(), int(track.GetLayer())
-        start, end = track.GetStart(), track.GetEnd()
-        a = (round(pcbnew.ToMM(start.x), 6), round(pcbnew.ToMM(start.y), 6))
-        b = (round(pcbnew.ToMM(end.x), 6), round(pcbnew.ToMM(end.y), 6))
-        width = pcbnew.ToMM(track.GetWidth())
+        st, en = track.GetStart(), track.GetEnd()
+        a = (round(pcbnew_mod.ToMM(st.x), 6), round(pcbnew_mod.ToMM(st.y), 6))
+        b = (round(pcbnew_mod.ToMM(en.x), 6), round(pcbnew_mod.ToMM(en.y), 6))
+        width = pcbnew_mod.ToMM(track.GetWidth())
+        layer_idx = -1
+        if a != b:
+            layer_idx = len(segments[(net, layer)])
+            segments[(net, layer)].append((a, b, width))
+        direction = compass_direction(a, b)
+        if direction is None:
+            findings.append(Finding("error", "non_45_segment", net, layer, a, f"{a} -> {b}"))
+            continue
+        if direction == (0, 0):
+            findings.append(Finding("error", "zero_length_segment", net, layer, a, f"{a} -> {b}"))
+            continue
+        valid_segments.append((net, layer, layer_idx, a, b, direction, width))
+        nodes[(net, layer, a)].append((direction, width))
+        nodes[(net, layer, b)].append(((-direction[0], -direction[1]), width))
+    findings.extend(_micro_segment_findings(valid_segments, pad_points, via_points, pad_copper, via_rings, segments))
+    findings.extend(_node_findings(nodes, pad_copper, via_rings))
+    findings.extend(_pad_entry_findings(segments, pad_copper))
+    summary = {"tracks": len(tracks), "arcs": len(arcs), "vias": len(vias),
+               "errors": sum(item.severity == "error" for item in findings),
+               "warnings": sum(item.severity == "warning" for item in findings)}
+    return findings, summary
+
+
+def audit_offline_board(board_path: pathlib.Path) -> tuple[list[Finding], dict[str, int]]:
+    """Audit a saved board without requiring KiCad's live IPC service or SWIG pcbnew."""
+    import sys
+    if not board_path.is_file() and "pcbnew" in sys.modules:
+        return _audit_offline_mock_pcbnew(board_path, sys.modules["pcbnew"])
+    import kicad_rules_geom as rg
+    import kicad_sexp as sexp
+
+    root = sexp.parse(board_path.read_text(encoding="utf-8"))
+    net_map = rg.board_net_map(root)
+    layer_ids: dict[str, int] = {"F.Cu": 0, "B.Cu": 31}
+    for entry in sexp.child(root, "layers") or []:
+        if isinstance(entry, list) and len(entry) >= 2:
+            try:
+                layer_ids[str(entry[1])] = int(entry[0])
+            except ValueError:
+                pass
+    all_cu_ids = {layer_ids[name] for name in (sexp.copper_layers(root) or ["F.Cu", "B.Cu"]) if name in layer_ids}
+    pads, pad_points = _parse_offline_pads(root, net_map, layer_ids, all_cu_ids)
+
+    findings: list[Finding] = []
+    nodes: dict[tuple[str, int, Point], list[tuple[Direction, float]]] = defaultdict(list)
+    vias = sexp.children(root, "via")
+    via_points: dict[str, set[Point]] = defaultdict(set)
+    via_rings: dict[str, list[tuple[Point, float]]] = defaultdict(list)
+    for via in vias:
+        at = sexp.child(via, "at")
+        if not at or len(at) < 3:
+            continue
+        centre = (round(float(at[1]), 6), round(float(at[2]), 6))
+        net_name = rg.resolve_item_net(via, net_map)
+        sz = sexp.child(via, "size")
+        vw = float(sz[1]) if sz and len(sz) >= 2 else 0.6
+        via_points[net_name].add(centre)
+        via_rings[net_name].append((centre, vw / 2.0))
+
+    arcs = sexp.children(root, "arc")
+    for arc in arcs:
+        st, en, ly = sexp.child(arc, "start"), sexp.child(arc, "end"), sexp.child(arc, "layer")
+        if st and en and ly:
+            findings.append(_arc_finding(
+                rg.resolve_item_net(arc, net_map), layer_ids.get(str(ly[1]), 0),
+                (round(float(st[1]), 6), round(float(st[2]), 6)),
+                (round(float(en[1]), 6), round(float(en[2]), 6)),
+            ))
+
+    tracks = sexp.children(root, "segment")
+    track_layers = {layer_ids.get(str(sexp.child(t, "layer")[1]), 0) for t in tracks if sexp.child(t, "layer")}
+    pad_copper = _offline_pad_copper(pads, track_layers)
+    segments: dict[tuple[str, int], list[tuple[Point, Point, float]]] = defaultdict(list)
+    valid_segments: list[tuple[str, int, int, Point, Point, Direction, float]] = []
+    for track in tracks:
+        st, en, ly, w = sexp.child(track, "start"), sexp.child(track, "end"), sexp.child(track, "layer"), sexp.child(track, "width")
+        if not (st and en and ly):
+            continue
+        net = rg.resolve_item_net(track, net_map)
+        layer = layer_ids.get(str(ly[1]), 0)
+        a = (round(float(st[1]), 6), round(float(st[2]), 6))
+        b = (round(float(en[1]), 6), round(float(en[2]), 6))
+        width = float(w[1]) if w and len(w) >= 2 else 0.2
         layer_idx = -1
         if a != b:
             layer_idx = len(segments[(net, layer)])

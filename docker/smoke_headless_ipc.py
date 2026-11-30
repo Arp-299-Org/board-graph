@@ -88,7 +88,7 @@ def main() -> int:
         out_dir.mkdir()
         pcb.write_text(MINIMAL_PCB, encoding="utf-8")
         pro.write_text(MINIMAL_PRO, encoding="utf-8")
-        before_copy = root / "before.kicad_pcb"
+        before_copy = out_dir / "before.kicad_pcb"
         shutil.copyfile(pcb, before_copy)
 
         proc, socket = editor_step_kicad.open_editor(pcb)

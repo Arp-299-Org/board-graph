@@ -33,17 +33,29 @@ import math
 import pathlib
 from collections import defaultdict
 
-import pcbnew
+import kicad_rules_geom as geom
+import kicad_sexp as sexp
 
 SQRT2 = math.sqrt(2.0)
 
 
-def mm(value) -> float:
-    return pcbnew.ToMM(value)
+def point(x: float, y: float) -> tuple[float, float]:
+    return (round(float(x), 6), round(float(y), 6))
 
 
-def point(vector) -> tuple[float, float]:
-    return (round(mm(vector.x), 6), round(mm(vector.y), 6))
+def _xy(node, tag: str) -> tuple[float, float]:
+    found = sexp.child(node, tag)
+    return point(float(found[1]), float(found[2])) if found and len(found) >= 3 else (0.0, 0.0)
+
+
+def _float_child(node, tag: str, default: float = 0.0) -> float:
+    found = sexp.child(node, tag)
+    return float(found[1]) if found and len(found) >= 2 else default
+
+
+def _str_child(node, tag: str, default: str = "") -> str:
+    found = sexp.child(node, tag)
+    return str(found[1]) if found and len(found) >= 2 else default
 
 
 def ideal_path(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, int]:
@@ -57,35 +69,44 @@ def ideal_path(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, i
 
 
 def load_chains(board_path: pathlib.Path):
-    board = pcbnew.LoadBoard(str(board_path))
+    root = sexp.parse(board_path.read_text(encoding="utf-8"))
+    nets = {int(c[1]): str(c[2]) for c in sexp.children(root, "net") if len(c) >= 3}
     segments, arcs = [], []
-    for item in board.GetTracks():
-        if isinstance(item, pcbnew.PCB_ARC):
-            arcs.append({
-                "net": item.GetNetname(),
-                "layer": str(board.GetLayerName(item.GetLayer())),
-                "from_mm": list(point(item.GetStart())),
-                "to_mm": list(point(item.GetEnd())),
-                "width_mm": round(mm(item.GetWidth()), 6),
-            })
-            continue
-        if type(item) is not pcbnew.PCB_TRACK:
-            continue
+    for item in sexp.children(root, "arc"):
+        net_id = int(_float_child(item, "net", 0))
+        arcs.append({
+            "net": nets.get(net_id, ""),
+            "layer": _str_child(item, "layer"),
+            "from_mm": list(_xy(item, "start")),
+            "to_mm": list(_xy(item, "end")),
+            "width_mm": round(_float_child(item, "width"), 6),
+        })
+    for item in sexp.children(root, "segment"):
+        net_id = int(_float_child(item, "net", 0))
+        layer_name = _str_child(item, "layer")
         segments.append({
-            "net": item.GetNetname(),
-            "layer": int(item.GetLayer()),
-            "layer_name": str(board.GetLayerName(item.GetLayer())),
-            "a": point(item.GetStart()),
-            "b": point(item.GetEnd()),
-            "w": round(mm(item.GetWidth()), 6),
+            "net": nets.get(net_id, ""),
+            "layer": layer_name,
+            "layer_name": layer_name,
+            "a": _xy(item, "start"),
+            "b": _xy(item, "end"),
+            "w": round(_float_child(item, "width"), 6),
         })
     anchors = defaultdict(set)
-    for footprint in board.GetFootprints():
-        for pad in footprint.Pads():
-            anchors[pad.GetNetname()].add(point(pad.GetPosition()))
-    for item in board.GetTracks():
-        if isinstance(item, pcbnew.PCB_VIA):
-            anchors[item.GetNetname()].add(point(item.GetPosition()))
+    for fp in sexp.children(root, "footprint"):
+        at = sexp.child(fp, "at") or ["at", "0", "0", "0"]
+        fx, fy = float(at[1]), float(at[2])
+        frot = float(at[3]) if len(at) >= 4 else 0.0
+        for pad in sexp.children(fp, "pad"):
+            pat = sexp.child(pad, "at") or ["at", "0", "0"]
+            px, py = float(pat[1]), float(pat[2])
+            wx, wy = geom.local_to_world(fx, fy, frot, px, py)
+            net_node = sexp.child(pad, "net")
+            net_name = str(net_node[2]) if net_node and len(net_node) >= 3 else ""
+            anchors[net_name].add(point(wx, wy))
+    for via in sexp.children(root, "via"):
+        net_id = int(_float_child(via, "net", 0))
+        anchors[nets.get(net_id, "")].add(_xy(via, "at"))
 
     incident = defaultdict(list)
     for index, s in enumerate(segments):
