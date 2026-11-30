@@ -46,6 +46,21 @@ def _quote_atom(atom: str, *, force_quote: bool = False) -> str:
     return f'"{escaped}"'
 
 
+def _needs_force_quote(head: str, idx: int, value: str = "") -> bool:
+    if head.isdigit():
+        return idx == 1 or (idx >= 3 and value != "hide")
+    if head == "layers":
+        return idx >= 1
+    if head == "property":
+        return idx in (1, 2)
+    if head in ("net", "fp_text"):
+        return idx == 2
+    return head in (
+        "footprint", "layer", "model", "descr", "tags", "pad",
+        "generator", "generator_version", "paper", "uuid", "tstamp", "net_name", "gr_text",
+    ) and idx == 1
+
+
 def _format_sexp(node, indent: int = 0) -> str:
     if isinstance(node, str):
         return _quote_atom(node)
@@ -56,10 +71,8 @@ def _format_sexp(node, indent: int = 0) -> str:
     if not has_list_child:
         parts = [head]
         for idx, child in enumerate(node[1:], 1):
-            fq = (head in ("footprint", "property", "layer", "model", "descr", "tags", "pad") and idx == 1) or (
-                head == "property" and idx == 2
-            )
-            parts.append(_quote_atom(str(child), force_quote=fq))
+            text = str(child)
+            parts.append(_quote_atom(text, force_quote=_needs_force_quote(head, idx, text)))
         return "(" + " ".join(parts) + ")"
     pad = "\t" * indent
     lines = [f"({head}"]
@@ -71,8 +84,8 @@ def _format_sexp(node, indent: int = 0) -> str:
                 inline = []
             lines.append(f"{pad}\t{_format_sexp(child, indent + 1)}")
         else:
-            fq = (head in ("footprint", "property", "model", "pad") and idx == 1) or (head == "property" and idx == 2)
-            inline.append(_quote_atom(str(child), force_quote=fq))
+            text = str(child)
+            inline.append(_quote_atom(text, force_quote=_needs_force_quote(head, idx, text)))
     if inline:
         lines[0] += " " + " ".join(inline)
     return "\n".join(lines) + f"\n{pad})"

@@ -412,6 +412,8 @@ class DeterministicToolsTests(unittest.TestCase):
         }
         board_sync_pcb._sync_pcb_sexp(spec)
         text = pcb.read_text(encoding="utf-8")
+        self.assertIn('(32 "B.Adhes" user "B.Adhesive")', text)
+        self.assertIn('(net 1 "/N1")', text)
         for name in ("Manufacturer", "Supplier Part", "LCSC Part #"):
             block = text[text.index(f'(property "{name}"'):]
             block = block[:block.index("(effects")]
