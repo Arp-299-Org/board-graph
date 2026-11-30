@@ -57,7 +57,11 @@ class DeterministicToolsTests(unittest.TestCase):
             ("sync-pcb", "scripts/board_sync_pcb.py"),
             ("make-step", "scripts/board_make_step.py"),
             ("sync-models", "scripts/board_sync_models.py"),
+            ("footprints-sync", "scripts/kicad_footprints_to_library.py"),
+            ("place-apply", "scripts/board_place_apply.py"),
             ("placement-snapshot", "scripts/board_placement_snapshot.py"),
+            ("route-tasks", "scripts/board_route_tasks.py"),
+            ("routing-finish", "scripts/board_routing_finish.py"),
             ("verify-prepare", "scripts/board_verify_prepare.py"),
             ("quote-package", "scripts/board_quote_package.py"),
         ):
@@ -518,6 +522,93 @@ class DeterministicToolsTests(unittest.TestCase):
         chunks = [(out_dir / name).read_bytes() for name in (big_res["text"], *big_res["text_continuations"])]
         self.assertEqual([c.count(b"\n") for c in chunks], [2000, 2000, 1])
         self.assertEqual(b"".join(chunks), b"".join(big_lines))
+
+    def test_route_tasks_generates_open_connections_and_validates(self) -> None:
+        import board_route_tasks
+        pcb = self.root / "demo.kicad_pcb"
+        pcb.write_text(
+            '(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (net 0 "") (net 1 "/SIG1") (net 2 "GND")\n'
+            '  (footprint "Lib:R1" (layer "F.Cu") (at 10 10)\n'
+            '    (property "Reference" "R1")\n'
+            '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "/SIG1"))\n'
+            '    (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            '  (footprint "Lib:R2" (layer "F.Cu") (at 20 10)\n'
+            '    (property "Reference" "R2")\n'
+            '    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "/SIG1"))\n'
+            '    (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (net 2 "GND"))\n'
+            '  )\n'
+            '  (segment (start 12 10) (end 22 10) (width 0.25) (layer "F.Cu") (net 2))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        out_dir = self.root / "tasks"
+        summary = board_route_tasks.generate_tasks(pcb, out_dir, pours=[("B.Cu", "GND")], pad_exits="centered")
+        self.assertEqual(summary["connections"], 1)
+        self.assertEqual(summary["nets"], ["/SIG1"])
+        self.assertEqual(board_route_tasks.validate_task_dir(out_dir, pcb), [])
+        text = (out_dir / "01-batch.txt").read_text(encoding="utf-8")
+        self.assertIn("Mode: ipc", text)
+        self.assertIn("Pour: B.Cu GND", text)
+        self.assertIn("Connection: /SIG1 R1.1 -> R2.1", text)
+        self.assertIn("Pad exits: centered", text)
+
+        bad_dir = self.root / "bad_tasks"
+        bad_dir.mkdir()
+        (bad_dir / "01.txt").write_text("Mode: ipc\nConnection: /SIG1 R99.1 -> R2.1\n", encoding="utf-8")
+        errs = board_route_tasks.validate_task_dir(bad_dir, pcb)
+        self.assertTrue(any("unknown pad 'R99.1'" in e for e in errs))
+
+    def test_routing_finish_cleans_temps_and_infers_nets(self) -> None:
+        import board_routing_finish
+        bdir = self.root / "board"
+        bdir.mkdir()
+        (bdir / ".review-abc.kicad_pcb").write_text("x", encoding="utf-8")
+        (bdir / ".review-abc.kicad_pro").write_text("x", encoding="utf-8")
+        (bdir / "demo.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
+        cleaned = board_routing_finish.clean_review_temps(bdir)
+        self.assertEqual(cleaned, [".review-abc.kicad_pcb", ".review-abc.kicad_pro"])
+        self.assertTrue((bdir / "demo.kicad_pcb").is_file())
+
+        tdir = self.root / "tasks"
+        tdir.mkdir()
+        (tdir / "01.txt").write_text("Mode: ipc\nPour: B.Cu GND\nConnection: /SIG1 R1.1 -> R2.1\n", encoding="utf-8")
+        self.assertEqual(board_routing_finish.infer_nets_from_tasks(tdir), ["GND", "SIG1"])
+
+    def test_place_apply_updates_outline_footprints_flip_and_silkscreen(self) -> None:
+        import board_place_apply
+        sample = (
+            '(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))\n'
+            '  (gr_rect (start 0 0) (end 10 10) (stroke (width 0.15) (type default)) (fill no) (layer "Edge.Cuts"))\n'
+            '  (footprint "Lib:R1" (layer "F.Cu") (transform (translate 5 5) (rotate 0) (scale 1 1))\n'
+            '    (property "Reference" "R1" (at 0 -1) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))\n'
+            '    (property "Value" "10k" (at 0 1) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))\n'
+            '    (pad "1" smd rect (at 0 1) (size 1 1) (layers "F.Cu" "F.Mask"))\n'
+            '  )\n'
+            ')\n'
+        )
+        spec = {
+            "outline": {"x": 0, "y": 0, "width": 30, "height": 20, "corner_radius": 2.0},
+            "footprints": {
+                "R1": {
+                    "x": 15.0, "y": 10.0, "rotation": 90.0, "side": "back",
+                    "ref_offset": [0, -2.0], "value_hide": True,
+                }
+            },
+            "texts": [
+                {"text": "DEMO", "x": 15.0, "y": 3.0, "layer": "F.SilkS", "size": 1.2, "thickness": 0.18},
+                {"text": "BACK", "x": 15.0, "y": 17.0, "layer": "B.SilkS", "size": 1.0, "thickness": 0.15},
+            ],
+        }
+        updated, summary = board_place_apply.apply_placement_spec(sample, spec)
+        self.assertEqual(summary, {"outline_items": 8, "footprints_updated": 1, "texts_added": 2})
+        self.assertNotIn("(transform", updated)
+        self.assertIn('(layer "B.Cu")', updated)
+        self.assertIn("(justify mirror)", updated)
+        snap = board_placement_snapshot.extract_placement(updated)
+        self.assertEqual(snap["parts"]["R1"], {"x": 15.0, "y": 10.0, "rotation": 90.0, "side": "back"})
+        self.assertEqual(board_placement_snapshot.silkscreen_minimum_findings(updated), [])
 
 
 if __name__ == "__main__":

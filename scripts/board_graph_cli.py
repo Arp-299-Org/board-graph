@@ -46,7 +46,11 @@ SUBCOMMANDS = {
     "sync-pcb": "scripts/board_sync_pcb.py",
     "make-step": "scripts/board_make_step.py",
     "sync-models": "scripts/board_sync_models.py",
+    "footprints-sync": "scripts/kicad_footprints_to_library.py",
+    "place-apply": "scripts/board_place_apply.py",
     "placement-snapshot": "scripts/board_placement_snapshot.py",
+    "route-tasks": "scripts/board_route_tasks.py",
+    "routing-finish": "scripts/board_routing_finish.py",
     "verify-prepare": "scripts/board_verify_prepare.py",
     "quote-package": "scripts/board_quote_package.py",
     "heal": "scripts/board_heal.py",
@@ -54,7 +58,7 @@ SUBCOMMANDS = {
 }
 TOOL_ROOT_COMMANDS = frozenset({"check", "update", "starter", "unvendor", "sync-agents"})
 BOARD_HOIST_COMMANDS = frozenset({"route", "run-checks", "track-craft", "view"})
-BOARD_ENV_COMMANDS = frozenset({"validate", "board-description"})
+BOARD_ENV_COMMANDS = frozenset({"validate", "board-description", "footprints-sync"})
 VALUE_FLAGS = frozenset({
     tool_paths.ARGUMENT,
     boards.ARGUMENT,
@@ -69,6 +73,7 @@ VALUE_FLAGS = frozenset({
     "--track", "--node", "--output", "--json", "--timeout", "--exclusions", "--production", "--base-name", "--name",
     "--fab", "--spec", "--size", "--offset", "--color", "--sch", "--board",
     "--from-card", "--mode", "--tool-dev", "--pid", "--exit-code", "--notify-url",
+    "--explain", "--nets", "--exclude-nets", "--pour", "--pad-exits", "--check", "--fix", "--tasks", "--diff-json",
 })
 
 
@@ -107,7 +112,11 @@ def usage(out=None) -> None:
         "  sync-pcb ...           scripts/board_sync_pcb.py (sync schematic netlist/fields into PCB offline)\n"
         "  make-step ...          scripts/board_make_step.py (parametric STEP 3D model generator)\n"
         "  sync-models ...        scripts/board_sync_models.py (attach STEP models & sync .pretty/ offline)\n"
+        "  footprints-sync ...    scripts/kicad_footprints_to_library.py (sync board footprints <-> .pretty/)\n"
+        "  place-apply ...        scripts/board_place_apply.py (apply outline, placements & silkscreen from JSON)\n"
         "  placement-snapshot ... scripts/board_placement_snapshot.py (check silkscreen, snapshot & render)\n"
+        "  route-tasks ...        scripts/board_route_tasks.py (generate & validate Mode: ipc routing task files)\n"
+        "  routing-finish ...     scripts/board_routing_finish.py (clean temps, copper diff, renders & track craft)\n"
         "  verify-prepare ...     scripts/board_verify_prepare.py (run checks & stamp reports + exclusions)\n"
         "  quote-package ...      scripts/board_quote_package.py (Gerbers, IPC netlist, BOM/CPL, checksums)\n"
         "  heal ...               scripts/board_heal.py (6-card tool self-healing workflow & gate)\n"

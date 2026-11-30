@@ -379,6 +379,12 @@ class SyncAgents(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("refusing to overwrite custom file", err)
 
+    def test_manifest_defaults_version_from_pyproject_toml(self):
+        (self.tool / "pyproject.toml").write_text('[project]\nname = "board-graph"\nversion = "0.99.1"\n', encoding="utf-8")
+        code, out = run(self.tool, "manifest")
+        self.assertEqual(code, 0, out)
+        self.assertIn("board-graph 0.99.1", out)
+
 
 if __name__ == "__main__":
     unittest.main()

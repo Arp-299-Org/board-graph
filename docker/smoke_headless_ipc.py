@@ -176,6 +176,9 @@ def main() -> int:
                 raise SystemExit("put_back did not restore headless board")
         finally:
             editor_step_kicad.close_editor(proc)
+        sock_file = pathlib.Path(socket.removeprefix("ipc://"))
+        if sock_file.exists():
+            raise SystemExit(f"close_editor left stale socket behind: {sock_file}")
 
         import board_sync_models  # noqa: E402
         import render_board_views  # noqa: E402

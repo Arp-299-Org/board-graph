@@ -446,13 +446,31 @@ def sync_agents(root, source=None, ref="HEAD", quiet=False):
     return 0
 
 
+def _default_version(root: pathlib.Path) -> str:
+    """Resolve tool version from pyproject.toml or existing manifest when --version is omitted."""
+    pyproj = root / "pyproject.toml"
+    if pyproj.is_file():
+        match = re.search(r'^version\s*=\s*"([^"]+)"', pyproj.read_text(encoding="utf-8"), re.MULTILINE)
+        if match:
+            return match.group(1)
+    manifest_file = root / MANIFEST
+    if manifest_file.is_file():
+        try:
+            ver = json.loads(manifest_file.read_text(encoding="utf-8")).get("version")
+            if ver:
+                return str(ver)
+        except (OSError, ValueError):
+            pass
+    raise ToolError("pass --version (no version found in pyproject.toml or existing manifest)")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--root", default=str(ROOT), help="the project's root; this repository by default")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="every listed file is here with its listed hash")
     made = commands.add_parser("manifest", help="hash the listed files and write the manifest")
-    made.add_argument("--version", required=True)
+    made.add_argument("--version", default=None, help="tool version (defaults to pyproject.toml or existing manifest)")
     made.add_argument("--add", nargs="+", default=[], metavar="PATH")
     made.add_argument("--remove", nargs="+", default=[], metavar="PATH")
     made.add_argument("--add-starter", nargs="+", default=[], metavar="PATH")
@@ -485,7 +503,8 @@ def main(argv=None):
         if args.command == "check":
             return check(args.root)
         if args.command == "manifest":
-            return manifest(args.root, args.version, args.add, args.remove, args.add_starter, args.remove_starter)
+            ver = args.version or _default_version(pathlib.Path(args.root))
+            return manifest(args.root, ver, args.add, args.remove, args.add_starter, args.remove_starter)
         if args.command == "export":
             return export(args.root, args.to, args.replace)
         if args.command == "notes":

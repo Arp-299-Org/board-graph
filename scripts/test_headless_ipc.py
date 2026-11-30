@@ -278,6 +278,20 @@ class HeadlessIpcTests(unittest.TestCase):
         self.assertIn("renderHealBanner", html)
         self.assertIn("view.tool_heal", html)
 
+    def test_close_editor_signals_process_group_and_unlinks_socket(self):
+        import signal
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = pathlib.Path(tmp) / "headless-1.sock"
+            sock.write_text("", encoding="utf-8")
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 7777
+            fake_proc.poll.return_value = None
+            fake_proc._bg_socket_path = sock
+            with mock.patch.object(editor_step_kicad.os, "killpg", create=True) as killpg_mock:
+                editor_step_kicad.close_editor(fake_proc)
+            killpg_mock.assert_called_once_with(7777, signal.SIGTERM)
+            self.assertFalse(sock.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

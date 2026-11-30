@@ -16,9 +16,18 @@ from __future__ import annotations
 import argparse
 import pathlib
 import re
+import sys
 
-import board_description
-import kicad_sexp as sexp
+HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import board_description  # noqa: E402
+import kicad_sexp as sexp  # noqa: E402
+import tool_paths  # noqa: E402
+
+if __name__ == "__main__":
+    tool_paths.take_argument()
 
 DESCRIPTION = board_description.load()
 LIBRARY = DESCRIPTION.library
@@ -213,13 +222,16 @@ def source_of(name: str, fps: list):
 
 
 def main() -> None:
+    desc = board_description.load(root=tool_paths.project_root())
+    lib_name = desc.library
+    lib_folder = pathlib.PurePosixPath(desc.rel("footprint_library")).name
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--board", type=pathlib.Path, default=DESCRIPTION.path("pcb"))
+    parser.add_argument("--board", type=pathlib.Path, default=desc.path("pcb"))
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--explain", metavar="REF", help="print why one part's footprint differs from its library copy")
     args = parser.parse_args()
     root = sexp.parse(args.board.resolve().read_text(encoding="utf-8"))
-    library = args.board.resolve().parent / LIBRARY_FOLDER
+    library = args.board.resolve().parent / lib_folder
 
     used: dict[str, list] = {}
     for fp in sexp.children(root, "footprint"):
@@ -232,7 +244,7 @@ def main() -> None:
             lib_path = library / f"{item_name}.kicad_mod"
             print("differs:", _differs(fp, item_name, lib_path))
             return
-        if lib_nick == LIBRARY:
+        if lib_nick == lib_name:
             used.setdefault(item_name, []).append(fp)
 
     todo = []

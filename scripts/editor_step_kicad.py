@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -139,6 +140,7 @@ def open_editor(path: pathlib.Path) -> tuple:
         [str(cli), "api-server", "--socket", str(own), str(path)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
+    setattr(proc, "_bg_socket_path", own)
     socket = f"ipc://{own}"
     for _ in range(90):
         f.time.sleep(1)
@@ -153,14 +155,35 @@ def open_editor(path: pathlib.Path) -> tuple:
     raise SystemExit(f"headless kicad-cli api-server did not answer about {path} in 90 seconds")
 
 
-def close_editor(proc) -> None:
-    if proc.poll() is None:
-        proc.terminate()
+def _signal_process_group(proc, sig: int) -> None:
+    """Signal the entire session/process group so shell wrappers (kicad-cli-nightly) cannot orphan api-server."""
+    pid = getattr(proc, "pid", None)
+    if hasattr(os, "killpg") and isinstance(pid, int) and pid > 0:
         try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
+            os.killpg(pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.poll() is None:
+        if sig == getattr(signal, "SIGKILL", -1):
             proc.kill()
-            proc.wait()
+        else:
+            proc.terminate()
+
+
+def close_editor(proc) -> None:
+    sock_path = getattr(proc, "_bg_socket_path", None)
+    try:
+        _signal_process_group(proc, signal.SIGTERM)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _signal_process_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+                proc.wait()
+    finally:
+        if isinstance(sock_path, pathlib.Path):
+            sock_path.unlink(missing_ok=True)
 
 
 def file_copper(text: str) -> set:
