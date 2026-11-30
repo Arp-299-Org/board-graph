@@ -273,8 +273,70 @@ def _pad_corner_radius(name, pad, sx, sy):
     raise ValueError(f"{name}: centered exits require a rectangular, rounded-rectangle or oval SMD pad")
 
 
+def _as_pad_dict(pad, pcbnew_mod):
+    if isinstance(pad, dict):
+        return pad
+    to_mm = pcbnew_mod.ToMM if pcbnew_mod is not None else (lambda v: float(v) / 1_000_000.0)
+    layer = pad.GetLayer()
+    pos, sz = pad.ShapePos(layer), pad.GetSize(layer)
+    attr = pad.GetAttribute()
+    kind = "smd" if attr == getattr(pcbnew_mod, "PAD_ATTRIB_SMD", 1) else str(attr)
+    raw_shape = pad.GetShape(layer)
+    shape_map = {
+        getattr(pcbnew_mod, "PAD_SHAPE_RECTANGLE", 1): "rect",
+        getattr(pcbnew_mod, "PAD_SHAPE_ROUNDRECT", 4): "roundrect",
+        getattr(pcbnew_mod, "PAD_SHAPE_OVAL", 2): "oval",
+        getattr(pcbnew_mod, "PAD_SHAPE_CIRCLE", 0): "circle",
+    }
+    shape = shape_map.get(raw_shape, str(raw_shape))
+    rr = pad.GetRoundRectRadiusRatio(layer) if shape == "roundrect" else 0.0
+    return {
+        "layer": layer,
+        "center": (to_mm(pos.x), to_mm(pos.y)),
+        "size": (to_mm(sz.x), to_mm(sz.y)),
+        "kind": kind,
+        "shape": shape,
+        "round_ratio": rr,
+        "angle_deg": pad.GetOrientationDegrees(),
+    }
+
+
+def _as_board_dict(board, pcbnew_mod, pads_by_name, raw_pads):
+    if isinstance(board, dict):
+        return board
+    to_mm = pcbnew_mod.ToMM if pcbnew_mod is not None else (lambda v: float(v) / 1_000_000.0)
+    track_cls = getattr(pcbnew_mod, "PCB_TRACK", None)
+    pad_layers = {p["layer"] for p in pads_by_name.values()}
+    segments, vias = [], []
+    for item in board.GetTracks():
+        layers = [item.GetLayer()] if hasattr(item, "GetLayer") else [ly for ly in pad_layers if item.IsOnLayer(ly)]
+        if track_cls is not None and type(item) is not track_cls:
+            if hasattr(item, "GetBoundingBox"):
+                ibb = item.GetBoundingBox()
+                for pname, rpad in raw_pads.items():
+                    if hasattr(rpad, "GetBoundingBox") and ibb.Intersects(rpad.GetBoundingBox()):
+                        vias.append({"net": item.GetNetname(), "layers": set(layers),
+                                     "center": pads_by_name[pname]["center"], "size": 0.1})
+            continue
+        st, en = item.GetStart(), item.GetEnd()
+        for ly in layers:
+            segments.append({
+                "net": item.GetNetname(),
+                "layer": ly,
+                "a": (to_mm(st.x), to_mm(st.y)),
+                "b": (to_mm(en.x), to_mm(en.y)),
+                "width": to_mm(item.GetWidth()),
+            })
+    return {"segments": segments, "vias": vias, "arcs": []}
+
+
 def measure(board, pads, net, output):
     """Use KiCad's absolute pad copper centers, rotation, size and copper layer."""
+    import sys
+    pcbnew_mod = sys.modules.get("pcbnew")
+    raw_pads = pads
+    pads = {k: _as_pad_dict(v, pcbnew_mod) for k, v in pads.items()}
+    board = _as_board_dict(board, pcbnew_mod, pads, raw_pads)
     reports = []
     for i, (name, pad) in enumerate(pads.items()):
         layer = pad["layer"]

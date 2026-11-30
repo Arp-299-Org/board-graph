@@ -140,6 +140,37 @@ def main() -> int:
                 raise SystemExit("kicad_refill_zones.py headless refill failed")
 
             editor_step_kicad.editor_board(socket, save=True)
+
+            # Verify migrated Milestone B & C pure-Python scripts on the saved routed board (zero SWIG pcbnew).
+            conn_json = out_dir / "conn.json"
+            conn = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "kicad_check_connection.py"),
+                 str(pcb), "R1.1", "R2.1", "/SIG", str(conn_json)],
+                capture_output=True, text=True, check=False,
+            )
+            if conn.returncode != 0 or not json.loads(conn_json.read_text(encoding="utf-8")).get("connected"):
+                raise SystemExit(f"kicad_check_connection.py failed: {conn.stdout}{conn.stderr}")
+
+            for label, cmd in (
+                ("kicad_route_quality.py", [sys.executable, str(SCRIPTS_DIR / "kicad_route_quality.py"), "--offline", str(pcb)]),
+                ("kicad_route_elegance.py", [sys.executable, str(SCRIPTS_DIR / "kicad_route_elegance.py"), "--board", str(pcb)]),
+                ("kicad_report_pad_mask.py", [sys.executable, str(SCRIPTS_DIR / "kicad_report_pad_mask.py"), "--board", str(pcb), "--json", str(out_dir / "mask.json")]),
+                ("kicad_report_thermal_relief.py", [sys.executable, str(SCRIPTS_DIR / "kicad_report_thermal_relief.py"), "--board", str(pcb), "--json", str(out_dir / "thermal.json")]),
+                ("kicad_generate_jlc_source_files.py", [sys.executable, str(SCRIPTS_DIR / "kicad_generate_jlc_source_files.py"), "--board", str(pcb), "--production", str(out_dir / "prod"), "--base-name", "smoke"]),
+            ):
+                res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if res.returncode != 0:
+                    raise SystemExit(f"{label} failed (rc={res.returncode}):\n{res.stdout}{res.stderr}")
+            if not (out_dir / "prod" / "smoke_bom.csv").is_file():
+                raise SystemExit("kicad_generate_jlc_source_files.py did not write smoke_bom.csv")
+
+            craft = subprocess.run(
+                [sys.executable, str(TOOLS_KICAD_DIR / "check_track_craft.py"), "--board", str(pcb)],
+                capture_output=True, text=True, check=False,
+            )
+            if craft.returncode not in (0, 1) or "Traceback" in craft.stderr:
+                raise SystemExit(f"check_track_craft.py crashed (rc={craft.returncode}):\n{craft.stdout}{craft.stderr}")
+
             done, proc, socket = editor_step_kicad.put_back(pcb, before_copy, proc, socket)
             print(f"put_back result: {done}", flush=True)
             if not done.get("copper_same"):
@@ -148,12 +179,16 @@ def main() -> int:
             editor_step_kicad.close_editor(proc)
 
         import board_placement_snapshot  # noqa: E402
+        import board_sync_models  # noqa: E402
         import render_board_views  # noqa: E402
-        stripped = root / "stripped.kicad_pcb"
+        stripped = out_dir / "stripped.kicad_pcb"
         if not render_board_views.strip_zones(pcb, stripped) or not stripped.is_file():
             raise SystemExit("render_board_views.strip_zones failed")
         if not board_placement_snapshot.normalize_pcb(pcb):
             raise SystemExit("board_placement_snapshot.normalize_pcb headless failed")
+        board_sync_models.apply_models_pure_python(stripped, [{"ref": "R1", "model_path": "${KIPRJMOD}/models/R0603.step"}])
+        if "R0603.step" not in stripped.read_text(encoding="utf-8"):
+            raise SystemExit("board_sync_models.apply_models_pure_python did not attach model")
     print("HEADLESS_IPC_SMOKE_OK", flush=True)
     return 0
 

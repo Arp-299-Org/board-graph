@@ -180,99 +180,171 @@ def _project_copper_layers(pcb_path: pathlib.Path) -> int | None:
     return count if count >= 2 else None
 
 
-PCB_SYNC_WORKER = """
-import json, pathlib, sys, pcbnew
-spec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))
-pcb_file = pathlib.Path(spec['pcb_path'])
-if pcb_file.is_file():
-    board = pcbnew.LoadBoard(str(pcb_file))
-else:
-    board = pcbnew.CreateEmptyBoard()
-    if spec.get('copper_layers') and hasattr(board, 'SetCopperLayerCount'):
-        board.SetCopperLayerCount(int(spec['copper_layers']))
-net_map = {}
-for net_name in spec['nets']:
-    net = board.FindNet(net_name)
-    if net is None:
-        net = pcbnew.NETINFO_ITEM(board, net_name)
-        board.Add(net)
-    net_map[net_name] = net
-pad_net = {(ref, pin): net_name for net_name, pairs in spec['nets'].items() for ref, pin in pairs}
-lib_dirs = spec['lib_dirs']
-added = updated = 0
-for idx, comp in enumerate(spec['components']):
-    ref, nick, fp_name = comp['ref'], comp['lib_nick'], comp['fp_name']
-    lib_dir = lib_dirs.get(nick) or (next(iter(lib_dirs.values()), '') if not nick else '')
-    existing = board.FindFootprintByReference(ref)
-    # GetLibItemName() is a pcbnew UTF8, which never equals a Python str.
-    if existing is None or spec['replace_footprints'] or str(existing.GetFPID().GetLibItemName()) != fp_name:
-        if not lib_dir:
-            raise RuntimeError(f"{ref}: footprint library {nick!r} not in fp-lib-table")
-        fp = pcbnew.FootprintLoad(lib_dir, fp_name)
-        if fp is None:
-            raise RuntimeError(f"{ref}: footprint {comp['footprint']!r} not found in {lib_dir}")
-        if existing is not None:
-            # Flip() on a footprint with no board segfaults in KiCad 10: add it first. Flipping mirrors the
-            # orientation, so position and orientation are set after it.
-            board.Add(fp)
-            if existing.IsFlipped():
-                fp.Flip(fp.GetPosition(), getattr(pcbnew, 'FLIP_DIRECTION_LEFT_RIGHT', False))
-            fp.SetPosition(existing.GetPosition())
-            fp.SetOrientation(existing.GetOrientation())
-            if len(existing.Models()):
-                # The board's own models replace the library copy's, never add to them.
-                fp.Models().clear()
-                for m in existing.Models():
-                    cm = pcbnew.FP_3DMODEL(); cm.m_Filename = m.m_Filename; fp.Add3DModel(cm)
-            board.Remove(existing)
-            updated += 1
-        else:
-            fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(100.0 + (idx % 4) * 25.0), pcbnew.FromMM(100.0 + (idx // 4) * 25.0)))
-            added += 1
-            board.Add(fp)
-    else:
-        fp = existing
-        updated += 1
-    if comp['footprint']:
-        fp.SetFPIDAsString(comp['footprint'])
-    fp.SetReference(ref)
-    fp.SetValue(comp['value'])
-    for k, v in comp['fields'].items():
-        fp.SetField(k, v)
-        if k in ('Reference', 'Value'):
-            continue
-        # pcbnew's SetField creates a missing field visible on F.SilkS; data fields must never print.
-        for fld in fp.GetFields():
-            if fld.GetName() == k:
-                fld.SetVisible(False)
-                fld.SetLayer(pcbnew.B_Fab if fp.IsFlipped() else pcbnew.F_Fab)
-    # A footprint loaded from the library can carry another part's LCSC Part #; keep this part's Supplier Part.
-    supplier = comp['fields'].get('Supplier Part')
-    for fld in list(fp.GetFields()):
-        if fld.GetName() == 'LCSC Part #' and 'LCSC Part #' not in comp['fields']:
-            if supplier:
-                fld.SetText(supplier)
+def _empty_board_tree(copper_layers: int | None) -> list:
+    count = int(copper_layers) if copper_layers and int(copper_layers) >= 2 else 2
+    layers: list = ["layers", ["0", "F.Cu", "signal"]]
+    for idx in range(1, count - 1):
+        layers.append([str(idx), f"In{idx}.Cu", "signal"])
+    layers.extend([
+        ["31", "B.Cu", "signal"],
+        ["32", "B.Adhes", "user", "B.Adhesive"],
+        ["33", "F.Adhes", "user", "F.Adhesive"],
+        ["34", "B.Paste", "user"],
+        ["35", "F.Paste", "user"],
+        ["36", "B.SilkS", "user", "B.Silkscreen"],
+        ["37", "F.SilkS", "user", "F.Silkscreen"],
+        ["38", "B.Mask", "user"],
+        ["39", "F.Mask", "user"],
+        ["44", "Edge.Cuts", "user"],
+        ["46", "B.CrtYd", "user", "B.Courtyard"],
+        ["47", "F.CrtYd", "user", "F.Courtyard"],
+        ["48", "B.Fab", "user"],
+        ["49", "F.Fab", "user"],
+    ])
+    return [
+        "kicad_pcb",
+        ["version", "20241229"],
+        ["generator", "board-graph"],
+        ["general", ["thickness", "1.6"]],
+        ["paper", "A4"],
+        layers,
+        ["setup", ["pad_to_mask_clearance", "0"]],
+        ["net", "0", ""],
+    ]
+
+
+def _fp_ref(fp: list) -> str:
+    ref = kicad_sexp.prop(fp, "Reference")
+    if ref is not None:
+        return str(ref)
+    for item in kicad_sexp.children(fp, "fp_text"):
+        if len(item) >= 3 and item[1] == "reference":
+            return str(item[2])
+    return ""
+
+
+def _set_fp_property(fp: list, name: str, value: str, *, fab_layer: str, hidden: bool) -> None:
+    for item in kicad_sexp.children(fp, "property"):
+        if len(item) >= 3 and item[1] == name:
+            item[2] = value
+            if hidden:
+                if kicad_sexp.child(item, "hide") is None:
+                    item.append(["hide", "yes"])
+                ly = kicad_sexp.child(item, "layer")
+                if ly and len(ly) >= 2:
+                    ly[1] = fab_layer
+            return
+    prop: list = ["property", name, value, ["at", "0", "0", "0"], ["layer", fab_layer]]
+    if hidden:
+        prop.append(["hide", "yes"])
+    prop.append(["effects", ["font", ["size", "1", "1"], ["thickness", "0.15"]]])
+    fp.append(prop)
+
+
+def _sync_fp_attrs(fp: list, *, dnp: bool, exclude_from_bom: bool) -> None:
+    attr = kicad_sexp.child(fp, "attr")
+    if attr is None:
+        if not (dnp or exclude_from_bom):
+            return
+        attr = ["attr", "smd"]
+        fp.append(attr)
+    tokens = [t for t in attr[1:] if t not in ("dnp", "exclude_from_bom")]
+    if exclude_from_bom:
+        tokens.append("exclude_from_bom")
+    if dnp:
+        tokens.append("dnp")
+    attr[1:] = tokens
+
+
+def _sync_pcb_sexp(spec: dict) -> dict:
+    import kicad_footprints_to_library as fp_lib_mod
+
+    pcb_file = pathlib.Path(spec["pcb_path"])
+    root = kicad_sexp.parse(pcb_file.read_text(encoding="utf-8")) if pcb_file.is_file() else _empty_board_tree(spec.get("copper_layers"))
+    net_ids: dict[str, int] = {}
+    max_net = 0
+    for net in kicad_sexp.children(root, "net"):
+        if len(net) >= 3:
+            nid = int(net[1])
+            net_ids[str(net[2])] = nid
+            max_net = max(max_net, nid)
+    insert_at = next((i for i, c in enumerate(root) if isinstance(c, list) and c and c[0] == "footprint"), len(root))
+    for net_name in spec["nets"]:
+        if net_name not in net_ids:
+            max_net += 1
+            net_ids[net_name] = max_net
+            root.insert(insert_at, ["net", str(max_net), net_name])
+            insert_at += 1
+
+    pad_net = {(ref, str(pin)): net_name for net_name, pairs in spec["nets"].items() for ref, pin in pairs}
+    lib_dirs = spec["lib_dirs"]
+    existing_by_ref = {_fp_ref(fp): fp for fp in kicad_sexp.children(root, "footprint") if _fp_ref(fp)}
+    added = updated = 0
+    for idx, comp in enumerate(spec["components"]):
+        ref, nick, fp_name = comp["ref"], comp["lib_nick"], comp["fp_name"]
+        lib_dir = lib_dirs.get(nick) or (next(iter(lib_dirs.values()), "") if not nick else "")
+        existing = existing_by_ref.get(ref)
+        existing_item = str(existing[1]).split(":", 1)[-1] if existing and len(existing) >= 2 else ""
+        if existing is None or spec["replace_footprints"] or existing_item != fp_name:
+            if not lib_dir:
+                raise RuntimeError(f"{ref}: footprint library {nick!r} not in fp-lib-table")
+            mod_path = pathlib.Path(lib_dir) / f"{fp_name}.kicad_mod"
+            if not mod_path.is_file():
+                raise RuntimeError(f"{ref}: footprint {comp['footprint']!r} not found in {lib_dir}")
+            raw_fp = kicad_sexp.parse(mod_path.read_text(encoding="utf-8"))
+            fp: list = ["footprint", comp["footprint"] or fp_name]
+            for child in raw_fp[2:]:
+                if isinstance(child, list) and child and child[0] in ("version", "generator", "generator_version"):
+                    continue
+                fp.append(child)
+            if existing is not None:
+                for tag in ("layer", "at"):
+                    old = kicad_sexp.child(existing, tag)
+                    if old is not None:
+                        fp = [c for c in fp if not (isinstance(c, list) and c and c[0] == tag)]
+                        fp.insert(2, old)
+                old_models = kicad_sexp.children(existing, "model")
+                if old_models:
+                    fp = [c for c in fp if not (isinstance(c, list) and c and c[0] == "model")]
+                    fp.extend(old_models)
+                root[root.index(existing)] = fp
+                updated += 1
             else:
-                fp.Remove(fld)
-    if hasattr(fp, 'SetDNP'):
-        fp.SetDNP(bool(comp['dnp']))
-    if hasattr(fp, 'SetExcludedFromBOM'):
-        fp.SetExcludedFromBOM(bool(comp['exclude_from_bom']))
-    for pad in fp.Pads():
-        target = pad_net.get((ref, pad.GetNumber()))
-        if target and target in net_map:
-            pad.SetNet(net_map[target])
+                fp = [c for c in fp if not (isinstance(c, list) and c and c[0] == "at")]
+                fp.insert(2, ["at", f"{100.0 + (idx % 4) * 25.0:g}", f"{100.0 + (idx // 4) * 25.0:g}"])
+                root.append(fp)
+                added += 1
+            existing_by_ref[ref] = fp
         else:
-            pad.SetNetCode(0)
-if spec['prune']:
-    keep = {c['ref'] for c in spec['components']}
-    for fp in list(board.GetFootprints()):
-        if fp.GetReference() not in keep:
-            board.Remove(fp)
-pcb_file.parent.mkdir(parents=True, exist_ok=True)
-pcbnew.SaveBoard(str(pcb_file), board)
-print(json.dumps({'added': added, 'updated': updated, 'nets': len(spec['nets'])}))
-"""
+            fp = existing
+            updated += 1
+        if comp["footprint"]:
+            fp[1] = comp["footprint"]
+        layer_node = kicad_sexp.child(fp, "layer")
+        fab_layer = "B.Fab" if (layer_node and len(layer_node) >= 2 and str(layer_node[1]) == "B.Cu") else "F.Fab"
+        _set_fp_property(fp, "Reference", ref, fab_layer=fab_layer, hidden=False)
+        _set_fp_property(fp, "Value", comp["value"], fab_layer=fab_layer, hidden=False)
+        for k, v in comp["fields"].items():
+            if k not in ("Reference", "Value"):
+                _set_fp_property(fp, k, v, fab_layer=fab_layer, hidden=True)
+        supplier = comp["fields"].get("Supplier Part")
+        if "LCSC Part #" not in comp["fields"]:
+            if supplier:
+                _set_fp_property(fp, "LCSC Part #", supplier, fab_layer=fab_layer, hidden=True)
+            else:
+                fp[:] = [c for c in fp if not (isinstance(c, list) and len(c) >= 3 and c[0] == "property" and c[1] == "LCSC Part #")]
+        _sync_fp_attrs(fp, dnp=bool(comp["dnp"]), exclude_from_bom=bool(comp["exclude_from_bom"]))
+        for pad in kicad_sexp.children(fp, "pad"):
+            pad[:] = [c for c in pad if not (isinstance(c, list) and c and c[0] == "net")]
+            target = pad_net.get((ref, str(pad[1])))
+            if target and target in net_ids:
+                pad.append(["net", str(net_ids[target]), target])
+    if spec["prune"]:
+        keep = {c["ref"] for c in spec["components"]}
+        root[:] = [c for c in root if not (isinstance(c, list) and c and c[0] == "footprint" and _fp_ref(c) not in keep)]
+    pcb_file.parent.mkdir(parents=True, exist_ok=True)
+    pcb_file.write_text(fp_lib_mod._format_sexp(root) + "\n", encoding="utf-8")
+    return {"added": added, "updated": updated, "nets": len(spec["nets"])}
 
 
 def sync_pcb(
@@ -291,9 +363,6 @@ def sync_pcb(
     pcb = (pcb_path or desc.path("pcb")).resolve()
     table = desc.path("footprint_table").resolve()
     fp_lib = desc.path("footprint_library").resolve()
-    kicad_py = board_sync_models._kicad_python()
-    if kicad_py is None:
-        raise RuntimeError("KiCad Python not found; cannot run offline pcbnew sync")
     invoke_cli = TOOL_ROOT / "tools" / "kicad" / "invoke_kicad_cli.py"
     if not invoke_cli.is_file():
         raise RuntimeError(f"missing {invoke_cli}")
@@ -315,12 +384,7 @@ def sync_pcb(
             "replace_footprints": replace_footprints,
             "prune": prune,
         }
-        spec_file = pathlib.Path(tmp) / "sync_spec.json"
-        spec_file.write_text(json.dumps(spec), encoding="utf-8")
-        done = subprocess.run([str(kicad_py), "-B", "-c", PCB_SYNC_WORKER, str(spec_file)], capture_output=True, text=True, check=False)
-        if done.returncode != 0:
-            raise RuntimeError(done.stderr.strip() or done.stdout.strip() or f"pcbnew sync failed (exit {done.returncode})")
-        summary = json.loads(done.stdout.strip().splitlines()[-1])
+        summary = _sync_pcb_sexp(spec)
 
     if export_bom:
         bom = board_bom_export.export_bom(root, check_pcb=True, board_description_path=board_description_path)

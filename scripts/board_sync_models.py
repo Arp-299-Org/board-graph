@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import pathlib
 import re
 import subprocess
@@ -76,33 +75,92 @@ def plan_model_bindings(board_path: pathlib.Path, models_dir: pathlib.Path) -> l
     return bindings
 
 
-def _apply_models_in_kicad_python(kicad_py: pathlib.Path, board_path: pathlib.Path, bindings: list[dict]) -> None:
-    payload = json.dumps([{"ref": b["ref"], "model_path": b["model_path"]} for b in bindings])
-    code = (
-        "import json, sys, pcbnew\n"
-        "board_file, raw = sys.argv[1], json.loads(sys.argv[2])\n"
-        "board = pcbnew.LoadBoard(board_file)\n"
-        "changed = False\n"
-        "for item in raw:\n"
-        "    fp = board.FindFootprintByReference(item['ref'])\n"
-        "    if fp is None:\n"
-        "        continue\n"
-        "    want = item['model_path']\n"
-        "    have = [m.m_Filename for m in fp.Models()]\n"
-        "    if have != [want]:\n"
-        "        fp.Models().clear()\n"
-        "        m = pcbnew.FP_3DMODEL()\n"
-        "        m.m_Filename = want\n"
-        "        fp.Add3DModel(m)\n"
-        "        changed = True\n"
-        "pcbnew.SaveBoard(board_file, board)\n"
-        "print(f'synced {len(raw)} footprint(s), updated={changed}')\n"
-    )
-    done = subprocess.run([str(kicad_py), "-B", "-c", code, str(board_path), payload], capture_output=True, text=True)
-    if done.returncode != 0:
-        raise RuntimeError(done.stderr.strip() or done.stdout.strip() or f"exit {done.returncode}")
-    if done.stdout.strip():
-        print(done.stdout.strip())
+def _find_top_level_spans(text: str, tag: str) -> list[tuple[int, int]]:
+    """Find (start, end) character spans of depth-1 `(<tag> ...)` blocks in a .kicad_pcb."""
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            if depth == 2 and text.startswith(f"({tag}", i) and (i + 1 + len(tag) >= n or text[i + 1 + len(tag)] in " \t\r\n("):
+                start = i
+                i += 1
+                while i < n and depth >= 2:
+                    c2 = text[i]
+                    if in_str:
+                        if c2 == "\\" and i + 1 < n:
+                            i += 2
+                            continue
+                        if c2 == '"':
+                            in_str = False
+                    elif c2 == '"':
+                        in_str = True
+                    elif c2 == "(":
+                        depth += 1
+                    elif c2 == ")":
+                        depth -= 1
+                    i += 1
+                spans.append((start, i))
+                continue
+        elif ch == ")":
+            depth -= 1
+        i += 1
+    return spans
+
+
+def _replace_models_in_fp_text(fp_text: str, want_model: str) -> tuple[str, bool]:
+    """Replace all `(model ...)` children inside a single footprint block with `want_model`."""
+    parsed = kicad_sexp.parse(fp_text)
+    have = [str(m[1]) for m in kicad_sexp.children(parsed, "model") if len(m) > 1]
+    if have == [want_model]:
+        return fp_text, False
+    # Strip existing (model ...) blocks at depth 2 inside the footprint
+    model_spans = _find_top_level_spans(fp_text, "model")
+    out = fp_text
+    for s, e in reversed(model_spans):
+        out = out[:s].rstrip(" \t") + out[e:].lstrip("\r\n")
+    escaped = want_model.replace("\\", "\\\\").replace('"', '\\"')
+    model_block = f'\n\t\t(model "{escaped}"\n\t\t\t(offset (xyz 0 0 0))\n\t\t\t(scale (xyz 1 1 1))\n\t\t\t(rotate (xyz 0 0 0))\n\t\t)\n\t'
+    close_idx = out.rfind(")")
+    out = out[:close_idx].rstrip() + model_block + out[close_idx:]
+    return out, True
+
+
+def apply_models_pure_python(board_path: pathlib.Path, bindings: list[dict]) -> bool:
+    """Update `(model ...)` blocks in `.kicad_pcb` directly without SWIG pcbnew."""
+    want_by_ref = {b["ref"]: b["model_path"] for b in bindings}
+    text = board_path.read_text(encoding="utf-8")
+    spans = _find_top_level_spans(text, "footprint")
+    changed = False
+    for s, e in reversed(spans):
+        block = text[s:e]
+        parsed = kicad_sexp.parse(block)
+        ref = str(kicad_sexp.prop(parsed, "Reference") or "").strip()
+        if ref in want_by_ref:
+            new_block, did = _replace_models_in_fp_text(block, want_by_ref[ref])
+            if did:
+                text = text[:s] + new_block + text[e:]
+                changed = True
+    if changed:
+        board_path.write_text(text, encoding="utf-8")
+    print(f"synced {len(bindings)} footprint(s), updated={changed}")
+    return changed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -117,19 +175,15 @@ def main(argv: list[str] | None = None) -> int:
     board_path = (args.board or desc.path("pcb")).resolve()
     model_dirs = desc.paths("model_folders")
     models_dir = (args.models_dir or (model_dirs[0] if model_dirs else board_path.parent / "models")).resolve()
-    kicad_py = _kicad_python()
-    if kicad_py is None:
-        print("KiCad Python not found; cannot run offline pcbnew model sync", file=sys.stderr)
-        return 1
 
     bindings = plan_model_bindings(board_path, models_dir)
     if not bindings:
         print(f"no matching STEP models found under {models_dir}")
         return 1
-    _apply_models_in_kicad_python(kicad_py, board_path, bindings)
+    apply_models_pure_python(board_path, bindings)
     if not args.no_lib_sync:
         sync_script = TOOL_ROOT / "scripts" / "kicad_footprints_to_library.py"
-        done = subprocess.run([str(kicad_py), "-B", str(sync_script), "--board", str(board_path), "--apply"])
+        done = subprocess.run([sys.executable, "-B", str(sync_script), "--board", str(board_path), "--apply"])
         return done.returncode
     return 0
 
