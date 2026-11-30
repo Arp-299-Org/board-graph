@@ -186,6 +186,29 @@
   .img-card img { width: 100%; max-height: 160px; object-fit: contain; border-radius: 4px; }
   .error-banner { margin: 16px 20px; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--red-strong); background: var(--red-bg); color: var(--ink-1); }
 
+  .pill.heal { cursor: pointer; border-color: var(--amber); background: var(--amber-bg); color: var(--amber); font-weight: 600; }
+  .pill.heal.done { border-color: var(--green); background: var(--green-bg); color: var(--green); }
+  .heal-banner {
+    margin: 10px 20px 0; padding: 10px 14px; border-radius: 10px;
+    border: 1px solid var(--amber); background: var(--amber-bg);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .heal-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+  .heal-top strong { color: var(--amber); letter-spacing: 0.03em; }
+  .heal-commit { font-size: 11.5px; color: var(--ink-2); font-family: var(--mono); }
+  .heal-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 6px; }
+  .heal-card {
+    text-align: left; cursor: pointer; padding: 6px 9px; border-radius: 7px;
+    border: 1px solid var(--hair); background: var(--surface); color: var(--ink-1);
+    display: flex; flex-direction: column; gap: 2px; font-size: 11.5px;
+  }
+  .heal-card:hover { border-color: var(--hair-strong); }
+  .heal-card.passed { border-color: var(--green); background: var(--green-bg); }
+  .heal-card.current { border-color: var(--copper); background: var(--copper-bg); }
+  .heal-card.blocked { border-color: var(--red-strong); background: var(--red-bg); }
+  .heal-card .hc-top { display: flex; justify-content: space-between; gap: 6px; font-weight: 600; }
+  .heal-card .hc-meta { font-size: 10.5px; color: var(--ink-3); }
+
   .modal {
     position: fixed; inset: 0; z-index: 45; display: none; align-items: center; justify-content: center;
     padding: 20px; background: rgba(0, 0, 0, 0.72);
@@ -212,6 +235,7 @@
         <span id="model-pill" class="pill model" style="display:none"></span>
         <span id="timer-pill" class="pill timer" style="display:none"></span>
         <span id="autonomy-pill" class="pill auto" style="display:none"></span>
+        <button id="heal-pill" class="pill heal" style="display:none" title="Click to inspect self-healing cycle"></button>
         <button id="tool-pill" class="pill tool" style="display:none" title="Click to view tool commits ahead of main"></button>
       </div>
       <div class="milestone" id="milestone">Loading...</div>
@@ -248,6 +272,7 @@
   </div>
 
   <div id="error-box"></div>
+  <section id="heal-banner" class="heal-banner" style="display:none"></section>
 
   <main class="main">
     <div class="board-scroll">
@@ -558,9 +583,87 @@
     const pos = boardTrack.position || (view.state && view.state.tracks && view.state.tracks.board && view.state.tracks.board.position) || 'done';
     const transitions = boardTrack.transitions || [];
     const last = transitions[transitions.length - 1];
+    const th = view.tool_heal;
+    const healActive = !!(th && (th.active || th.gate_ok === false));
+    const healPill = $('heal-pill');
+    if (healActive) {
+      healPill.style.display = 'inline-flex';
+      healPill.className = 'pill heal';
+      const label = th.version ? `${th.version} (${th.passed_count || 0}/${th.total_count || 6})` : (th.position || 'blocked');
+      healPill.textContent = `SELF-HEALING: ${label}`;
+    } else if (th && th.done && th.version) {
+      healPill.style.display = 'inline-flex';
+      healPill.className = 'pill heal done';
+      healPill.textContent = `healed: ${th.version} (${th.passed_count || 6}/${th.total_count || 6})`;
+    } else {
+      healPill.style.display = 'none';
+    }
+    const healTag = healActive ? ` &middot; <strong style="color:var(--amber)">Paused for tool self-heal (${esc(th.version || th.position || 'active')})</strong>` : '';
     $('position-line').innerHTML = last
-      ? `Position: <code>${esc(pos)}</code> &middot; Last: <strong>${esc(last.node)}</strong> <code>${esc(last.outcome)}</code> &rarr; <code>${esc(last.target)}</code> (${esc(last.actor)}, ${esc(formatAgo(last.at))})`
-      : `Position: <code>${esc(pos)}</code> &middot; Waiting for first transition`;
+      ? `Position: <code>${esc(pos)}</code>${healTag} &middot; Last: <strong>${esc(last.node)}</strong> <code>${esc(last.outcome)}</code> &rarr; <code>${esc(last.target)}</code> (${esc(last.actor)}, ${esc(formatAgo(last.at))})`
+      : `Position: <code>${esc(pos)}</code>${healTag} &middot; Waiting for first transition`;
+    renderHealBanner(th);
+  }
+
+  let selectedHealCard = null;
+
+  function renderHealBanner(th) {
+    const el = $('heal-banner');
+    if (!th || (!th.active && th.gate_ok !== false)) {
+      el.style.display = 'none';
+      el.innerHTML = '';
+      return;
+    }
+    el.style.display = 'flex';
+    const fromTxt = th.from_card ? ` from <code>${esc(th.from_card)}</code>` : '';
+    const workTxt = th.working ? ` &middot; working: <code>${esc(th.working)}</code>` : '';
+    const latest = (th.commits_ahead && th.commits_ahead[0]) ? `<span class="heal-commit">latest: ${esc(latestCommitText(th.commits_ahead[0]))}</span>` : '';
+    const cards = Array.isArray(th.cards) ? th.cards : [];
+    const cardsHtml = cards.map((c) => {
+      const cls = c.status === 'passed' ? 'passed' : (c.status === 'current' ? 'current' : (c.status === 'blocked' ? 'blocked' : ''));
+      const meta = c.working ? `working: ${c.working}` : (c.last_outcome ? `${c.last_outcome} · ${formatAgo(c.last_at)}` : c.status);
+      return `<button type="button" class="heal-card ${cls}" data-heal-id="${esc(c.id)}"><div class="hc-top"><span>${esc(c.label || c.id)}</span><span>${esc(c.status)}</span></div><div class="hc-meta">${esc(meta)}</div></button>`;
+    }).join('');
+    el.innerHTML = `
+      <div class="heal-top">
+        <div><strong>SELF-HEALING ACTIVE</strong> &middot; cycle <code>${esc(th.version || 'tool-heal')}</code>${fromTxt} &middot; step <code>${esc(th.passed_count || 0)}/${esc(th.total_count || 6)}</code> (<code>${esc(th.position || '')}</code>)${workTxt}</div>
+        ${latest}
+      </div>
+      ${cardsHtml ? `<div class="heal-cards">${cardsHtml}</div>` : `<div class="heal-commit">${esc(th.gate_reason || '')}</div>`}
+    `;
+    el.querySelectorAll('[data-heal-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectedHealCard = btn.getAttribute('data-heal-id');
+        drawerMode = 'heal';
+        renderHealDrawer();
+      });
+    });
+  }
+
+  function latestCommitText(c) {
+    return `${c.sha || ''} ${c.subject || ''}`.trim();
+  }
+
+  function renderHealDrawer() {
+    const th = currentView && currentView.tool_heal;
+    if (!th) return closeDrawer();
+    const cards = Array.isArray(th.cards) ? th.cards : [];
+    const focused = selectedHealCard ? cards.find((c) => c.id === selectedHealCard) : null;
+    const rows = focused ? [focused] : cards;
+    const html = [
+      `<div class="sec"><h4>Self-heal cycle</h4><div class="kv">` +
+      `<span class="k">Cycle</span><span><code>${esc(th.version || 'none')}</code> (${esc(th.passed_count || 0)}/${esc(th.total_count || 6)})</span>` +
+      `<span class="k">Position</span><span><code>${esc(th.position || 'done')}</code>${th.working ? ` &middot; working: <code>${esc(th.working)}</code>` : ''}</span>` +
+      `<span class="k">From card</span><span><code>${esc(th.from_card || 'none')}</code></span>` +
+      `<span class="k">Branch</span><span><code>${esc(th.branch || '')}</code> @ <code>${esc(th.commit || '')}</code></span>` +
+      `</div></div>`,
+      ...rows.map((c) =>
+        `<div class="sec"><h4>${esc(c.label || c.id)} (${esc(c.status)})</h4>` +
+        (c.last_note ? `<pre class="note-box">${esc(c.last_note)}</pre>` : `<div style="color:var(--ink-3);font-size:12px">${esc(c.task || '')}</div>`) +
+        `</div>`
+      ),
+    ].join('');
+    showDrawer(focused ? `Self-heal: ${focused.label || focused.id}` : `Self-heal: ${th.version || 'status'}`, html);
   }
 
   function makeCardEl(node, st, art, issues, trackPos) {
@@ -659,6 +762,7 @@
     if (drawerMode === 'card' && selectedCard) renderCardDrawer(selectedCard);
     else if (drawerMode === 'log') renderLogDrawer();
     else if (drawerMode === 'notes') renderNotesDrawer();
+    else if (drawerMode === 'heal') renderHealDrawer();
   }
 
   function showDrawer(title, html) {
@@ -864,6 +968,7 @@
     pop.classList.toggle('open');
   });
   $('tool-pop-close').addEventListener('click', () => $('tool-popover').classList.remove('open'));
+  $('heal-pill').addEventListener('click', () => { selectedHealCard = null; drawerMode = 'heal'; renderHealDrawer(); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeDrawer(); closePcbModal(); $('tool-popover').classList.remove('open'); } });
 
   async function loadView() {

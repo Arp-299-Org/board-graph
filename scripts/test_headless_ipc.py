@@ -271,6 +271,14 @@ class HeadlessIpcTests(unittest.TestCase):
         )
         self.assertEqual(fl._normalize_for_library(back_fp, "R_0603"), fl._normalize_for_library(lib_fp, "R_0603"))
 
+    def test_board_view_renders_tool_heal_banner_and_pill(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        html = (repo_root / "tools" / "board_graph_view" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="heal-pill"', html)
+        self.assertIn('id="heal-banner"', html)
+        self.assertIn("renderHealBanner", html)
+        self.assertIn("view.tool_heal", html)
+
 
 if __name__ == "__main__":
     unittest.main()
