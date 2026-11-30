@@ -779,6 +779,14 @@ def build(graph, state, section, root=ROOT):
         "tool": tool_paths.tool_status(),
         "tool_heal": board_heal.tool_heal_summary(),
         "model": graph.data.get("model") or (graph.data.get("autonomy") or {}).get("model") or os.environ.get("BOARD_GRAPH_MODEL") or None,
+        "thinking": (
+            graph.data.get("thinking")
+            or graph.data.get("effort")
+            or (graph.data.get("autonomy") or {}).get("thinking")
+            or os.environ.get("BOARD_GRAPH_THINKING")
+            or os.environ.get("BOARD_GRAPH_EFFORT")
+            or None
+        ),
         "timing": run_timing(graph, state),
         "graph": graph.data,
         "autonomy": board_autonomy.summary(graph),

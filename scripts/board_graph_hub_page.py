@@ -585,6 +585,7 @@ HUB_HTML = """<!doctype html>
               ? `<span class="badge lead">${esc(src.blocked_outcome)}: ${esc(src.position)}</span>`
               : '';
       const modelHtml = src.model ? `<span class="model-pill" style="color:${accent};border-color:${accent}66;background:${accent}18">${esc(src.model)}</span>` : '';
+      const thinkingHtml = src.thinking ? `<span class="model-pill" style="color:${accent};border-color:${accent}44;background:${accent}10">thinking: ${esc(src.thinking)}</span>` : '';
       const timerHtml = tm.started_at ? `<span class="timer-pill${tm.finished_at ? ' done' : ''}" data-start="${esc(tm.started_at)}" data-end="${esc(tm.finished_at || '')}">--:--</span>` : '';
       const runnerHtml = runnerPillHtml(src);
       const tp = toolPillInfo(src);
@@ -616,7 +617,7 @@ HUB_HTML = """<!doctype html>
         <div class="run-top">
           <div class="run-title">
             <h2>${esc(src.project || src.name)}</h2>
-            ${modelHtml}${runnerHtml}${timerHtml}${alertBadge}${toolPillHtml}
+            ${modelHtml}${thinkingHtml}${runnerHtml}${timerHtml}${alertBadge}${toolPillHtml}
           </div>
           <div style="display:flex;gap:6px;align-items:center">
             <span class="sub">${passedCount}/${visible.length} (${pct}%)</span>

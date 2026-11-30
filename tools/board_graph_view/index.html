@@ -233,6 +233,7 @@
       <div class="title-row">
         <h1 id="proj-title">Graph</h1>
         <span id="model-pill" class="pill model" style="display:none"></span>
+        <span id="thinking-pill" class="pill model" style="display:none"></span>
         <span id="timer-pill" class="pill timer" style="display:none"></span>
         <span id="autonomy-pill" class="pill auto" style="display:none"></span>
         <button id="heal-pill" class="pill heal" style="display:none" title="Click to inspect self-healing cycle"></button>
@@ -526,6 +527,19 @@
       modelEl.textContent = modelName;
     } else {
       modelEl.style.display = 'none';
+    }
+
+    let thinking = view.thinking || (view.graph && (view.graph.thinking || view.graph.effort)) || '';
+    if (!thinking && modelName) {
+      const m = modelName.match(/\((low|medium|high|xhigh|max)\)\s*$/i);
+      if (m) thinking = m[1].toLowerCase();
+    }
+    const thinkingEl = $('thinking-pill');
+    if (thinking) {
+      thinkingEl.style.display = 'inline-flex';
+      thinkingEl.textContent = `thinking: ${thinking}`;
+    } else {
+      thinkingEl.style.display = 'none';
     }
 
     const tracks = (view.graph && view.graph.tracks) || [];

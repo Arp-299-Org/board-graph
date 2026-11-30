@@ -228,6 +228,7 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
     project_title: str | None = None
     model_name: str | None = None
     fab_preset: str | None = None
+    thinking: str | None = None
     forwarded: list[str] = []
     i = 0
     while i < len(tail):
@@ -235,7 +236,7 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
         if word == "--autonomous":
             autonomous = True
             i += 1
-        elif word in ("--until", "--reason", "--board-name", "--project-title", "--model", "--fab"):
+        elif word in ("--until", "--reason", "--board-name", "--project-title", "--model", "--fab", "--thinking", "--effort"):
             if i + 1 >= len(tail) or not tail[i + 1].strip():
                 raise ValueError(f"{word} requires a value")
             val = tail[i + 1]
@@ -249,10 +250,12 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
                 project_title = val
             elif word == "--model":
                 model_name = val
+            elif word in ("--thinking", "--effort"):
+                thinking = val
             else:
                 fab_preset = val
             i += 2
-        elif word.startswith(("--until=", "--reason=", "--board-name=", "--project-title=", "--model=", "--fab=")):
+        elif word.startswith(("--until=", "--reason=", "--board-name=", "--project-title=", "--model=", "--fab=", "--thinking=", "--effort=")):
             flag, val = word.split("=", 1)
             if not val.strip():
                 raise ValueError(f"{flag} requires a value")
@@ -266,13 +269,15 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
                 project_title = val
             elif flag == "--model":
                 model_name = val
+            elif flag in ("--thinking", "--effort"):
+                thinking = val
             else:
                 fab_preset = val
             i += 1
         else:
             forwarded.append(word)
             i += 1
-    return autonomous, until, reason, board_name, project_title, model_name, fab_preset, forwarded
+    return autonomous, until, reason, board_name, project_title, model_name, fab_preset, thinking, forwarded
 
 
 def _rewrite_example_value(value, board_name: str):
@@ -288,13 +293,17 @@ def _rewrite_example_value(value, board_name: str):
 
 
 def _apply_board_identity(
-    target: pathlib.Path, board_name: str | None, project_title: str | None, model: str | None = None
+    target: pathlib.Path,
+    board_name: str | None,
+    project_title: str | None,
+    model: str | None = None,
+    thinking: str | None = None,
 ) -> str | None:
-    """Update starter board/board.json and tools/board_graph.json paths, project title, and model."""
+    """Update starter board/board.json and tools/board_graph.json paths, project title, model, and thinking level."""
     import json
     import re
 
-    if not board_name and not project_title and not model:
+    if not board_name and not project_title and not model and not thinking:
         return None
     if board_name and not re.fullmatch(r"[A-Za-z0-9_-]+", board_name):
         return f"--board-name must match [A-Za-z0-9_-]+, got {board_name!r}"
@@ -311,7 +320,7 @@ def _apply_board_identity(
         board_file.write_text(json.dumps(bdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     graph_file = target / "tools" / "board_graph.json"
-    if graph_file.is_file() and (board_name or model):
+    if graph_file.is_file() and (board_name or model or thinking):
         gdata = json.loads(graph_file.read_text(encoding="utf-8"))
         if board_name:
             gdata = _rewrite_example_value(gdata, board_name)
@@ -322,6 +331,8 @@ def _apply_board_identity(
                     integ["boards"][board_name] = val
         if model:
             gdata["model"] = model
+        if thinking:
+            gdata["thinking"] = thinking
         graph_file.write_text(json.dumps(gdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return None
 
@@ -382,7 +393,7 @@ def _seed_exclusions_file(target: pathlib.Path) -> None:
 def _run_init(explicit_project: pathlib.Path | None, tail: list[str]) -> int:
     """Scaffold starter project files, .gitattributes, and .gitignore into target directory."""
     try:
-        autonomous, until, reason, board_name, project_title, model_name, fab_preset, starter_args = _split_init_args(tail)
+        autonomous, until, reason, board_name, project_title, model_name, fab_preset, thinking, starter_args = _split_init_args(tail)
     except ValueError as error:
         print(f"board-graph: {error}", file=sys.stderr)
         return 2
@@ -401,7 +412,7 @@ def _run_init(explicit_project: pathlib.Path | None, tail: list[str]) -> int:
     done = subprocess.run(cmd, cwd=str(target), check=False)
     if done.returncode != 0:
         return done.returncode
-    identity_err = _apply_board_identity(target, board_name, project_title, model_name)
+    identity_err = _apply_board_identity(target, board_name, project_title, model_name, thinking)
     if identity_err:
         print(f"board-graph: {identity_err}", file=sys.stderr)
         return 2
