@@ -446,6 +446,11 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(board_sync_pcb.kicad_sexp.child(fp, "layer"), ["layer", "B.Cu"])
         self.assertEqual(board_sync_pcb.kicad_sexp.child(fp, "at"), ["at", "5", "7", "90"])
 
+        # KiCad 11 nightly (20261025+) uses (transform (translate X Y) (rotate R) (scale 1 1)) on footprints.
+        k11 = '(kicad_pcb (version 20261025) (footprint "lib:R1x1" (layer "F.Cu") (transform (translate 117 125.2) (rotate 90) (scale 1 1)) (property "Reference" "J1")))'
+        snap = board_placement_snapshot.extract_placement(k11)
+        self.assertEqual(snap["parts"], {"J1": {"x": 117.0, "y": 125.2, "rotation": 90.0, "side": "front"}})
+
     def test_verify_prepare_stamps_checks_and_exclusions_fresh(self) -> None:
         board = self.root / "board" / "b.kicad_pcb"
         board.parent.mkdir(parents=True)

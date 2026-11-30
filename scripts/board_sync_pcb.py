@@ -298,10 +298,11 @@ def _sync_pcb_sexp(spec: dict) -> dict:
                     continue
                 fp.append(child)
             if existing is not None:
-                for tag in ("layer", "at"):
-                    old = kicad_sexp.child(existing, tag)
+                for tag in ("layer", "transform", "at"):
+                    old = next(iter(kicad_sexp.children(existing, tag)), None)
                     if old is not None:
-                        fp = [c for c in fp if not (isinstance(c, list) and c and c[0] == tag)]
+                        drop = {tag, "at"} if tag == "transform" else {tag}
+                        fp = [c for c in fp if not (isinstance(c, list) and c and c[0] in drop)]
                         fp.insert(2, old)
                 old_models = kicad_sexp.children(existing, "model")
                 if old_models:

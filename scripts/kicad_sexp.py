@@ -75,7 +75,19 @@ def children(node, tag: str):
 
 def child(node, tag: str):
     found = children(node, tag)
-    return found[0] if found else None
+    if found:
+        return found[0]
+    if tag == "at":
+        # KiCad 11 (20261025+) stores footprint placement in (transform (translate X Y) (rotate R) (scale ...)).
+        tr = children(node, "transform")
+        if tr:
+            trans = children(tr[0], "translate")
+            if trans and len(trans[0]) >= 3:
+                rot = children(tr[0], "rotate")
+                if rot and len(rot[0]) >= 2:
+                    return ["at", trans[0][1], trans[0][2], rot[0][1]]
+                return ["at", trans[0][1], trans[0][2]]
+    return None
 
 
 def copper_layers(board) -> list[str]:

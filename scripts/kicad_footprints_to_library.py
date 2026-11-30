@@ -25,7 +25,7 @@ LIBRARY = DESCRIPTION.library
 LIBRARY_FOLDER = pathlib.PurePosixPath(DESCRIPTION.rel("footprint_library")).name
 
 _BARE_ATOM_RE = re.compile(r"^[A-Za-z0-9_./+\-:*]+$")
-_FP_INSTANCE_TAGS = frozenset({"at", "path", "uuid", "tstamp", "sheetname", "sheetfile", "tedit"})
+_FP_INSTANCE_TAGS = frozenset({"at", "transform", "path", "uuid", "tstamp", "sheetname", "sheetfile", "tedit"})
 _PAD_INSTANCE_TAGS = frozenset({"net", "uuid", "tstamp", "pinfunction", "pintype"})
 
 
