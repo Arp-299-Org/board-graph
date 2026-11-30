@@ -165,7 +165,7 @@ def main() -> int:
                 raise SystemExit("kicad_generate_jlc_source_files.py did not write smoke_bom.csv")
 
             craft = subprocess.run(
-                [sys.executable, str(TOOLS_KICAD_DIR / "check_track_craft.py"), "--board", str(pcb)],
+                [sys.executable, str(TOOLS_KICAD / "check_track_craft.py"), "--board", str(pcb)],
                 capture_output=True, text=True, check=False,
             )
             if craft.returncode not in (0, 1) or "Traceback" in craft.stderr:

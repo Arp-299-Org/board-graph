@@ -227,23 +227,31 @@ def load_board(board_path: str | pathlib.Path) -> dict:
     return {"pads": pads, "segments": segments, "arcs": arcs, "vias": vias, "zones": zones}
 
 
-def named_pad_groups(board: dict, start: str, end: str, net: str) -> dict[str, list[dict]]:
+def named_pad_groups(board, start: str, end: str, net: str) -> dict[str, list]:
     """Collect all pads matching `start` and `end` (allowing multi-pad same-number footprints)."""
     if start == end:
         raise ValueError(f"expected two distinct pads on the board: {start}, {end}")
-    groups: dict[str, list[dict]] = {start: [], end: []}
-    for pad in board["pads"]:
-        name = pad["name"]
-        if name in groups:
-            if pad["net"] != net:
-                raise ValueError(f"{name} is on {pad['net']!r}, expected {net!r}")
-            groups[name].append(pad)
+    groups: dict[str, list] = {start: [], end: []}
+    if not isinstance(board, dict):
+        for pad in board.GetPads():
+            name = f"{pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}"
+            if name in groups:
+                if pad.GetNetname() != net:
+                    raise ValueError(f"{name} is on {pad.GetNetname()!r}, expected {net!r}")
+                groups[name].append(pad)
+    else:
+        for pad in board["pads"]:
+            name = pad["name"]
+            if name in groups:
+                if pad["net"] != net:
+                    raise ValueError(f"{name} is on {pad['net']!r}, expected {net!r}")
+                groups[name].append(pad)
     if not groups[start] or not groups[end]:
         raise ValueError(f"expected two distinct pads on the board: {start}, {end}")
     return groups
 
 
-def named_pads(board: dict, start: str, end: str, net: str) -> dict[str, dict]:
+def named_pads(board, start: str, end: str, net: str) -> dict:
     groups = named_pad_groups(board, start, end, net)
     for name in (start, end):
         if len(groups[name]) > 1:
@@ -251,9 +259,15 @@ def named_pads(board: dict, start: str, end: str, net: str) -> dict[str, dict]:
     return {start: groups[start][0], end: groups[end][0]}
 
 
-def connected(board: dict, start: str, end: str, net: str, *, build_connectivity: bool = True) -> bool:
-    del build_connectivity
+def connected(board, start: str, end: str, net: str, *, build_connectivity: bool = True) -> bool:
     groups = named_pad_groups(board, start, end, net)
+    if not isinstance(board, dict):
+        if build_connectivity:
+            board.BuildConnectivity()
+        anchor = groups[start][0]
+        reached = {anchor.m_Uuid.AsString()}
+        reached.update(item.m_Uuid.AsString() for item in board.GetConnectivity().GetConnectedItems(anchor))
+        return all(pad.m_Uuid.AsString() in reached for pad in (*groups[start], *groups[end]))
     net_pads = [p for p in board["pads"] if p["net"] == net]
     net_segs = [s for s in board["segments"] if s["net"] == net]
     for arc in board["arcs"]:

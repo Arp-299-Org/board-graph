@@ -59,7 +59,7 @@
     "scripts/hooks/test_fresh_checkout.py": "074b6cd89828c9b1cc5d5d11d6aeaaef214e92c27870c385206b04396748ac4f",
     "scripts/kicad-ipc-requirements.txt": "640faa8b9eb2aa4d8c7427d9913dd7c00dba921b12c728955716322321e6b08e",
     "scripts/kicad-script-modes.json": "98d240c47594f065cfb79d4961668cbba17ad8625d4f82f37300339a0510a3fb",
-    "scripts/kicad_check_connection.py": "0f0f791c744fdc2772ebfc66e06b776631f60a065d48478fc7ed9dadaa3ff45d",
+    "scripts/kicad_check_connection.py": "7d7f480143d65c953752cbe76174ee3c148573aa3201274668bbdaf0e4a95eac",
     "scripts/kicad_compare_board_semantics.py": "63241dc454734516e138420d79cad9358b3ee3ecb4452744d786dc36e12334ee",
     "scripts/kicad_edit.py": "f3df80c09dab9738ab281be34d56c4f70fadd3f6c0689f3a7ae26e0a4d7b7c68",
     "scripts/kicad_finalize_jlc_outputs.py": "c9ab867a8d1a3870683bfd54015aca8269052daf2c050d07cc2ff339b8c302ad",
