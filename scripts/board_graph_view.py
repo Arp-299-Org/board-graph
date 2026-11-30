@@ -1,29 +1,29 @@
 #!/usr/bin/env python3
 """Write the data the board graph view reads: the graph, where it stands, the workspace and the log.
 
-`snapshot` writes view.json from tools/board_graph.json and the graph's one database, on the Mac
-(board_graph.place(): the file there, over SSH from here), into this checkout's tools/board_graph_view
-(or --out): the output of `board_graph.py where --full --json` with its workspace (checkouts here and on
-the Mac against GitHub's main, what tidy has left and what main lacks, the pull request a position waits on),
+`snapshot` writes view.json from tools/board_graph.json and the graph's local SQLite database
+(board_graph.place()) into this checkout's tools/board_graph_view (or --out): the output of
+`board_graph.py where --full --json` with its workspace (checkout state against origin's main,
+what tidy has left and what main lacks, the pull request a position waits on),
 each node's open attempt (who is working it), GitHub's open pull requests each tied to the node whose
 record names it, and the log: next's script runs, the cards next started for a person and tidy runs from the
 database and the transitions recorded by hand, newest first. The view also names the machine and account names the
 page's Hide private takes out (private_names), so the page names no machine. It also writes snapshot.js beside this
 checkout's index.html, the copy kept in git that the page loads when it is opened as a file and cannot read
 view.json. It records nothing: the graph file and the
-track positions stay as they are. Reading the workspace fetches from GitHub here and on the Mac, as
-`where --full` does, and keeps that read in the database for the quick `where` and the page the Mac
-serves (scripts/board_graph_serve.py), whose view.json the Mac rewrites on that write.
+track positions stay as they are. Reading the workspace fetches from origin, as
+`where --full` does, and keeps that read in the database for the quick `where` and the served page
+(scripts/board_graph_serve.py), whose view.json is rewritten on that write.
 
 `snapshot --quick` writes view.json alone, from the database, with no git and no network: the graph,
 the positions and the log read now, the workspace carried from the newest full read kept in the database
-(`where --full` or a full snapshot, on any machine) except the last tidy run and the merge questions, which
+(`where --full` or a full snapshot) except the last tidy run and the merge questions, which
 the database holds as they are now.
 board_graph.py runs it after every write to the state, so an open page follows the graph by itself;
 snapshot.js changes only on a full snapshot.
 
-  py -3 scripts/board_graph_view.py snapshot
-  py -3 scripts/board_graph_view.py snapshot --quick
+  python3 scripts/board_graph_view.py snapshot
+  python3 scripts/board_graph_view.py snapshot --quick
 """
 from __future__ import annotations
 
@@ -860,10 +860,10 @@ def snapshot(graph_path=GRAPH, state_path=None, records=None, out=None, root=ROO
     loads when it is opened as a file. With `quick`, the quick snapshot instead: view.json alone, and snapshot.js
     is left as it is. Returns the view, view.json's path and snapshot.js's path (None on a quick one).
 
-    By default the graph's one database (board_graph.place(): on the Mac, the file; elsewhere, over SSH), view.json
-    in this checkout's tools/board_graph_view (on the Mac, its main checkout's, the folder the page is served
+    By default the graph's local SQLite database (board_graph.place()), view.json
+    in this checkout's tools/board_graph_view (the folder the page is served
     from) and snapshot.js in this checkout's tools/board_graph_view, which is in git and committed from this
-    checkout's branch; `out` puts both in that folder. Raises mac.MacError when the Mac does not answer.
+    checkout's branch; `out` puts both in that folder.
     """
     where_from = place(state_path, records, out, root)
     graph = Graph(graph_path)

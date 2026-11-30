@@ -262,7 +262,7 @@ def adoption_problem(steps, summary, final_sha, provider, expected_tasks=None, r
         return "Batch summary and kept steps disagree"
     if len(kept) == len(steps) < summary["tasks"]:
         stopped = summary.get("stopped")
-        between = (stopped in ("Routing card deadline reached", "the Mac's screen is locked")
+        between = (stopped in ("Routing card deadline reached", "the display is locked", "the Mac's screen is locked")
                    or isinstance(stopped, str) and stopped.startswith("editor not ready: "))
         if expected_tasks is None or not between or summary.get("outcome", "needs_lead") != "needs_lead":
             return "Missing a between-task stop for the unfinished assignment"

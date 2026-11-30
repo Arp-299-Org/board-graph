@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checked atomic IPC copper laying in the open PCB Editor on the Mac.
+"""Checked atomic IPC copper laying in the open Linux PCB Editor.
 
   .venv-kicad-ipc/bin/python scripts/kicad_lay.py pads J1.1 J2.1 [--facing J2.1]
   .venv-kicad-ipc/bin/python scripts/kicad_lay.py route J1.1 J2.1 --layer F.Cu --width 0.25 --centered-exits

@@ -41,6 +41,6 @@ reach it cleanly (Placement, Visual review) read this.
 |---|---|---|---|
 | One row per part whose position, face or height matters to the enclosure or the user, with its source (datasheet page, drawing, measurement) | | | |
 
-Run `py -3 scripts/board_space.py` for every part's model height. It moves
+Run `python3 scripts/board_space.py` for every part's model height. It moves
 each model by its saved scale, rotation and offset first, as KiCad draws it,
 and says which models are missing.

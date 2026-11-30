@@ -80,66 +80,28 @@ looking; a dense sheet makes a file no viewer here renders reliably.
 
 `scripts/kicad_sexp.py` parses saved KiCad s-expressions;
 `tools/kicad/kicad_semantic_snapshot.py` reads a semantic snapshot of the open
-board when IPC use is in scope. The main-editor IPC refill helper is
-`scripts/kicad_refill_zones.py`, and `scripts/kicad_edit.py` makes verified
-single-commit via, track, and text adjustments over IPC.
-in the open Mac editor with the route tool's own window mapping, proves each
-from the status bar and presses a key there; `--zones` lists the live board's
-zones and rule areas over IPC, and `scripts/kicad_edit.py list --net NET --box
-X0 Y0 X1 Y1` its copper, so a typed-coordinate edit is checked at once (M).
+board when IPC use is in scope; `scripts/board_context.py` builds the offline
+world-coordinate pad, courtyard, rule, and copper brief used at routing startup.
+The main-editor IPC refill helper is `scripts/kicad_refill_zones.py`.
 
-`scripts/kicad_route.py` drives KiCad's router but uses IPC for selection,
-layers and optional save. It is hybrid and does not apply to GUI-only work;
-its docstring gives the usage. It checks nets, frames the view, proves each
-hover from the status bar and prints one JSON result (M). Read its `picture`;
-confirm `closed` and the saved file. Any other `status` is a stop and its
-`reason` explains it. `vias_at` reports where the router actually put vias.
-`via_missed` means it got stuck far short and undid the route: add
-`--through` corners or request a reachable via. Every call routes in Walk
-Around unless it asks `--mode shove`; `router_mode` on every result says which
-it routed in (M). A click lands up to about 0.02 mm off, so the tool takes tiny
-jogs (segments under 0.05 mm) out over IPC and reports `trued_up` when it did.
-`@X,Y` in place of the target pad ends the route on a via's centre or a
-track's end of the start pad's net; `via@X,Y` ends it on a new via there, and
-only a design check after a refill says it reached the plane. A part with
-several pads of one number needs `REF.N@X,Y`. It needs the screen and a window
-on top; for several PCB Editors use `--pid`. A stop undoes its copper but the
-title may keep `*`: File > Revert or save.
+`scripts/kicad_lay.py` lays checked atomic 45-degree copper chunks over IPC
+(`pads`, `route`, `batch --json` / `--stdin`, `zones`, `pour`): it snaps to pad
+centers, verifies centered pad exits when requested, expands 45-degree corners,
+refills zones, runs live route-quality and connectivity checks plus a
+`kicad-cli` DRC diff, and rolls back automatically on failure.
 
-`scripts/kicad_edit.py` makes exact edits in the open Mac editor over IPC,
-where the router is the wrong tool: `list` a net's tracks, arcs and vias (or
-`--texts`) with their ids, `delete` tracks and vias by id, `move-via` with the
-track ends stored at its point, and `move-text`. Each edit is one commit, so
-one Cmd+Z takes it back, and it reads the board back and prints one JSON
+`scripts/kicad_edit.py` makes exact edits in the open Linux PCB Editor over IPC:
+`list` a net's tracks, arcs and vias (or `--texts`) with their ids, `delete`
+tracks and vias by id, `move-via` with the track ends stored at its point, and
+`move-text`. Each edit is one atomic commit and reads the board back as one JSON
 result with before and after; `ok` false means the read-back disagreed. It
-never saves, creates copper or moves a footprint.
+never saves, creates copper, or moves a footprint.
 
-### A small edit, watched
-
-A track or two that one agent lays and looks at itself does not need the step
-runner; `scripts/routing_run.py` is for a batch nobody watches. On the board's
-branch, in the Mac's worktree of that branch:
-
-1. Take the shared editor (`mkdir <editor_lock>`, the site settings' lock),
-   then `scripts/mac.py open <board>`, which prints the editor's pid.
-2. `kicad_edit.py --pid PID list` the net and `delete` the old pieces by id,
-   then `kicad_route.py PAD TARGET --net NET --pid PID`. Look after each
-   change: `scripts/mac.py look "PCB Editor"`.
-3. `scripts/mac.py keys pcbnew b` refills the pours and `cmd+s` saves; the
-   title loses its `*`. `scripts/mac.py quit PID`, and remove the lock.
-4. On the saved file: the design check with schematic parity (0 open, 0
-   findings, 0 parity), route quality, `tools/kicad/check_track_craft.py`,
-   and a comparison with the file before: only copper on the nets worked on
-   may differ.
-5. Bring the file into the branch's checkout, commit and record.
-
-What this taught: a route starts at a pad, never at a via or a track's end.
-KiCad's router does not finish in line with a track's end: come onto the end
-at an angle (M). A `--through` point where the router would make its own 45
-degree corner leaves a micro jog: put it on the straight run. The tool lays
-the net class's width, so a neck is set afterwards in the Properties panel
-(select the piece, `E`) (M). Run the routing-rules checker before a merge is
-asked for: it is the one check that looks at how a track enters its pad.
+For visual inspection inside Xvfb, run `python3 scripts/linux_screen.py windows`
+and `python3 scripts/linux_screen.py look "PCB Editor"`. On the Routing batch
+card, run committed task files through `board-graph route`
+(`scripts/routing_run.py`), which manages the locked editor, refill, checks,
+and independent review.
 
 A guarded schematic edit starts from a saved, committed schematic with no
 unsaved editor, names the change, checks the file's hash and stops unless it
@@ -148,6 +110,6 @@ finds exactly that source.
 ## Full-file recovery
 
 Outside GUI-only work, `git -C <prefix><name> checkout -- <pcb>` (or the
-schematic) restores the whole file from the index (M); then File > Revert in
-its editor. Check both states first: this discards every change to that file,
-saved and unsaved.
+schematic) restores the whole file from the index; then reload the editor with
+`scripts/kicad_reload_board.py` (or File > Revert). Check both states first:
+this discards every change to that file, saved and unsaved.

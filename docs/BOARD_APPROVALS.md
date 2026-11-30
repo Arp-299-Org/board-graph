@@ -1,6 +1,6 @@
 # Approvals on the current revision
 
-`py -3 scripts/board_graph.py approvals` compares the records in this checkout with the files here. It reads local JSON files in the same chronological order as the live graph. It works offline and leaves the records, database and card position untouched. Use `--board motor` in a multi-board project and add `--json` for the original reviewer, time, latest outcome and cited evidence. The live KiCad machine can have additional records. Use `where` in observation mode for its history against the checkout running the command.
+`python3 scripts/board_graph.py approvals` compares the records in this checkout with the files here. It reads local JSON files in the same chronological order as the live graph. It works offline and leaves the records, database and card position untouched. Use `--board motor` in a multi-board project and add `--json` for the original reviewer, time, latest outcome and cited evidence. The live KiCad machine can have additional records. Use `where` in observation mode for its history against the checkout running the command.
 
 | Result | Meaning |
 |---|---|

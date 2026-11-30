@@ -3,7 +3,7 @@
 
 The Board checks card passes only on a validate run's result that the graph holds for the commit. A project with
 a workflow on its KiCad machine's runner gets that from CI: the workflow runs scripts/validate_board.py and then
-`board_graph.py checks`. A project without one runs this instead, on a machine that has KiCad and PowerShell 7
+`board_graph.py checks`. A project without one runs this instead, on a Linux VM that has KiCad
 and reaches the graph's database (the KiCad machine itself), in a checkout of the commit to check:
 
   python3 scripts/run_board_checks.py [--board <name>] [--base <ref>] [--out <folder>]

@@ -15,7 +15,7 @@ For one or more connections between elongated rectangular, rounded-rectangle, or
 oval SMD pads, add a line `Pad exits: centered` below the task's consecutive top
 `Connection:` lines when the paired pads should use the short edges facing each
 other. `routing_run.py` checks every task file against the saved board before
-starting an attempt or contacting the Mac (and supports `--preflight` for
+starting an attempt or opening KiCad (and supports `--preflight` for
 standalone local checks). The runner checks every listed connection on the saved
 board and measures the saved track centerline against each pad's true perimeter at
 each edge. It allows 0.02 mm of lateral offset and one
@@ -28,7 +28,7 @@ The centerline must run continuously through the pad to that crossing.
 An explicit MUST FIX on a pad observation stays open until a later review
 clears it. A measured pad defect goes back for correction even when a
 route-quality warning is also present. A completed review records the SHA-256
-of the saved board. Before adoption the desktop requires that exact hash on
+of the saved board. Before adoption the runner requires that exact hash on
 the last kept step, including when resuming an older attempt. A missing or
 mismatched hash records needs_lead and stores the downloaded PCB in a separate
 ZIP beside the receipt for review.

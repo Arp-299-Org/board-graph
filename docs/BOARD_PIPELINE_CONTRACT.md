@@ -284,13 +284,13 @@ pass by itself until it records a pass of its own after the return, and `where`,
 is the single-card launcher for an agent card with no script `next` runs. It records the selected checkout, branch, commit,
 brief, prior record and evidence on the exact attempt. It refuses owner cards,
 a card whose last record waits on the owner, the lead or a skill, and a wall
-limit longer than the card's stop. Automatic dispatch is available on Windows. Before opening an attempt,
+limit longer than the card's stop. Before opening an attempt,
 it selects a native Codex CLI that supports `--approve-for-me`; an unavailable
 or unsupported CLI opens no attempt. Its worker uses a workspace-write sandbox
 with command networking off and automatic review of individual permission
 requests. A reviewed command can run outside that sandbox; the review is not a
 host allowlist. Plugins, apps and configured MCP servers are disabled for the
-worker. On other platforms, and for an external agent anywhere, a manual
+worker. For an external agent, a manual
 start remains available; the Codex launcher's wall-clock and repeated-failure
 guard do not supervise those processes.
 
@@ -343,10 +343,7 @@ outcome and waits for the lead to acknowledge the stop with a revised approach
 using `settle <card> --attempt <id> --ack --by <lead> --note "<approach>"`.
 If the launcher could not confirm that the process tree stopped, the lead must
 verify the worker and every descendant ended, then add `--verified-stopped` to
-the acknowledgment. Until then, it remains blocked. On a forced Windows stop,
-the launcher waits for the job members it can pin before termination. That
-snapshot cannot establish the exit of every earlier job member, so forced
-Windows stops keep this unconfirmed checkpoint even when those handles signal.
+the acknowledgment. Until then, it remains blocked.
 A launched process owns the ordered track until it returns; on a framework
 list it owns only its card. `where` and the page show the attempt and any stop.
 If a launcher disappears, a lead inspects the process and settles that exact

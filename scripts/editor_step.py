@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Steps: in each an agent changes a board in the real PCB Editor on the Mac, and the editor is the only way in.
+"""Steps: in each an agent changes a board in the real PCB Editor on the Linux VM, and the editor is the only way in.
 
   .venv-kicad-ipc/bin/python scripts/editor_step.py BOARD --task "Route the net /X." [--minutes 6] [--model M] [--effort E] [--review-model M] [--once]
   .venv-kicad-ipc/bin/python scripts/editor_step.py BOARD --tasks FOLDER [the same options]
 
-Run on the Mac, on a throwaway copy, with no PCB Editor running there: the editor has one user at a time, so the
+Run on the Linux VM, on a throwaway copy, with no PCB Editor running there: the editor has one user at a time, so the
 script refuses to start beside one. It knows its editor by the board's full path. --task is a run of one step; --tasks runs one step per text file in FOLDER, in
 name order, all in ONE editor, opened at the start and closed at the end. --minutes sets the operator handoff
 time and the time available to a separate read-only review.
@@ -22,7 +22,7 @@ file, or closed and reopened if that does not match).
 
 At the handoff time the operator finishes its gesture and returns, with 60 seconds of grace. A named connection
 with only new route-quality warnings is archived for a lead decision before rollback. A round that changed no copper
-ends retries. The run ends at the first step not kept, before a step when the Mac's screen is locked
+ends retries. The run ends at the first step not kept, before a step when the display is locked
 or the editor is not idle and clean (closed, busy with an armed tool or a dialog, another window of it open, unsaved
 edits, or another board), and at the end of the task list.
 
@@ -147,7 +147,7 @@ from editor_step_prompts import (  # noqa: E402
     ROUTE_QUALITY_SUMMARY,
     _doc_file,
     _ipc_cheat_sheet,
-    _mac_prompt_lines,
+    _screen_prompt_lines,
     _routing_doc_paths,
     allowed_tools,
     format_operator_prompt,
@@ -466,14 +466,14 @@ def _prepare_step_inputs(args, task: str, path: pathlib.Path, proc, socket: str,
     ctx_parts = [part for part in (inline_ctx, op_docs) if part]
     board_ctx_block = ("\n\n" + "\n\n".join(ctx_parts)) if ctx_parts else ""
     copper_tools = mode_guidance(mode, PYTHON, SCRIPTS_PREFIX, proc.pid, centered=centered)
-    mac_gui_line, mac_legacy_line = _mac_prompt_lines(mode, PYTHON, SCRIPTS_PREFIX)
+    screen_gui_line, screen_legacy_line = _screen_prompt_lines(mode, PYTHON, SCRIPTS_PREFIX)
     prompt, argv, round_prompt = "", None, ""
     if args.agent:
         argv = ["/bin/sh", "-c", args.agent]
     else:
         prompt = format_operator_prompt(
             args.provider, board=path, pid=proc.pid, python=PYTHON, scripts_prefix=SCRIPTS_PREFIX,
-            copper_tools=copper_tools, mac_gui_line=mac_gui_line, mac_legacy_line=mac_legacy_line,
+            copper_tools=copper_tools, screen_gui_line=screen_gui_line, screen_legacy_line=screen_legacy_line,
             task=task, now_str=clock(started), deadline_str=clock(deadline), minutes=int(args.minutes),
             board_ctx_block=board_ctx_block, start_pictures=start_pictures, recipe_str=recipe_text(PYTHON),
         )
@@ -999,7 +999,7 @@ def main() -> int:
         raise SystemExit("run this on a throwaway copy outside the checkout")
     tasks = tasks_of(args)
     if screen_locked():
-        raise SystemExit("the Mac's screen is locked: nothing ran")
+        raise SystemExit("the display is locked: nothing ran")
     refuse_if_editor_running()
 
     proc, socket = open_editor(path)
@@ -1015,7 +1015,7 @@ def main() -> int:
                 stopped = "Routing card deadline reached"
                 break
             if screen_locked():
-                stopped = "the Mac's screen is locked"
+                stopped = "the display is locked"
                 break
             why = not_idle(proc, socket, path)
             if why:

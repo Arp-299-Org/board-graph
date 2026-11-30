@@ -35,7 +35,7 @@ You have no general shell here, whatever the recipe says. You can read files, an
 - date
 - {python} {scripts_prefix}/kicad_lay.py
 - {python} {scripts_prefix}/kicad_edit.py list, delete or move-via
-- {mac_legacy_line}
+- {screen_legacy_line}
 
 {copper_tools}
 
@@ -87,7 +87,7 @@ Use the right tool for each job:
 {copper_tools}
 - Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --pid {pid}` (`list`, `delete`, `move-via`). It never creates copper.
 - Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` and call `view_image` on the PNG it prints. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `linux_screen.py look` after your last edit is sent back.
-{mac_gui_line}
+{screen_gui_line}
 - KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` before handoff if you are recovering from a busy error.
 
 At {deadline}, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
@@ -104,7 +104,7 @@ Use the right tool for each job:
 - Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --pid {pid}` (`list`, `delete`, `move-via`). It never creates copper.
 - Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` and inspect the PNG it prints using `read_file`. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `linux_screen.py look` after your last edit is sent back.
 - Pass `BypassSandbox: true` when calling `run_command` to reach live KiCad IPC or X11 windows.
-{mac_gui_line}
+{screen_gui_line}
 - KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` before handoff if you are recovering from a busy error.
 
 At {deadline}, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
@@ -254,7 +254,7 @@ def review_reading() -> dict:
     return {"read": read, "nets": nets}
 
 
-def _mac_prompt_lines(mode: str, python: str, scripts_prefix: str) -> tuple[str, str]:
+def _screen_prompt_lines(mode: str, python: str, scripts_prefix: str) -> tuple[str, str]:
     managed = (
         f'- Viewport inspection when needed (`{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` is required after your last edit; '
         f'`{python} {scripts_prefix}/linux_screen.py windows` lists open windows).'
@@ -271,8 +271,8 @@ def format_operator_prompt(
     python: str,
     scripts_prefix: str,
     copper_tools: str,
-    mac_gui_line: str,
-    mac_legacy_line: str,
+    screen_gui_line: str,
+    screen_legacy_line: str,
     task: str,
     now_str: str,
     deadline_str: str,
@@ -285,19 +285,19 @@ def format_operator_prompt(
     if provider == "codex":
         return CODEX_PROMPT.format(
             board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
-            copper_tools=copper_tools, mac_gui_line=mac_gui_line,
+            copper_tools=copper_tools, screen_gui_line=screen_gui_line,
             task=task, deadline=deadline_str, board_context=board_ctx_block, recipe=recipe_str,
         )
     if provider == "gemini":
         return GEMINI_PROMPT.format(
             board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
-            copper_tools=copper_tools, mac_gui_line=mac_gui_line,
+            copper_tools=copper_tools, screen_gui_line=screen_gui_line,
             task=task, deadline=deadline_str, board_context=board_ctx_block, recipe=recipe_str,
             start_pictures=", ".join(str(p.resolve()) for p in start_pictures),
         )
     return PROMPT.format(
         board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
-        copper_tools=copper_tools, mac_legacy_line=mac_legacy_line,
+        copper_tools=copper_tools, screen_legacy_line=screen_legacy_line,
         task=task, now=now_str, deadline=deadline_str,
         minutes=minutes, board_context=board_ctx_block, recipe=recipe_str,
     )

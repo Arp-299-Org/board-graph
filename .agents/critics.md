@@ -4,8 +4,8 @@ A critic finds what is wrong; it never fixes it.
 
 - Never modify a file in the repository or touch a running KiCad window. A
   file a check needs (an export, a report, a netlist, a render) goes only to
-  the session scratchpad, made through `python tools/kicad/invoke_kicad_cli.py`
-  (`python3` on macOS) on a copy of the source with its `.kicad_pro` and
+  the session scratchpad, made through `python3 tools/kicad/invoke_kicad_cli.py`
+  on a copy of the source with its `.kicad_pro` and
   libraries beside it.
 - The builder names the exact files under review, their save times and every
   export it wants judged. If it does not, and you cannot tell unambiguously,

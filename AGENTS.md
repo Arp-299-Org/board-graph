@@ -68,7 +68,7 @@ wrong while doing something else, say so with the file and line.
   a script in its place). Say what was done by its true name: copper a script
   wrote is not "routed by hand". Never write a note or a memory that tells a
   later session to avoid a card or its tool.
-  When fixing a genuine tool or Linux/macOS bug in an editable `board-graph`
+  When fixing a genuine tool or Linux VM bug in an editable `board-graph`
   checkout (`dev/tool_dev.py` present), **self-healing goes through the 6-card
   tool workflow** (`board-graph heal start <slug> --from-card <node>`, walking
   `triage -> implement -> tool_checks -> cold_review -> live_smoke -> release`).

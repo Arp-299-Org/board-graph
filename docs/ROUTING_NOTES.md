@@ -55,7 +55,7 @@ Some earlier runs skipped the editor or recorded scripted copper as hand
 routing. The owner also observed Codex completing editor skill work with
 shell access. Skill development and a production Routing pass have different
 acceptance checks. For a production pass, check the named connection in the
-saved board, its origin in the interactive router, and the independent review.
+saved board, its copper origin (`Mode: ipc`), and the independent review.
 
 On KiCad's mixer demo, runs without the skill passed DRC with 213 to 355
 vias. KiCad's version had 29. Review the resulting layout as well as DRC.

@@ -28,7 +28,7 @@ For this project's checkouts, reloads, checks and the board graph tool's
 KiCad scripts, also read [project tools](references/project-tools.md). For
 the Linux VM controls (`linux_screen.py` and `kicad_runner.py`), read
 [machine controls](references/machine-controls.md). Read
-[hybrid operation](references/hybrid-operation.md) when operating via IPC in
+[IPC operation](references/ipc-operation.md) when operating via IPC in
 Routing (`Mode: ipc`).
 
 Inspect the open editor before acting. Before opening an editor on a file,
