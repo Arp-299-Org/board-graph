@@ -139,7 +139,7 @@
     "scripts/test_validate_board.py": "41772e6064ec76c64495de64d8aa24cb3d23a16156c26a56f02db828904b812d",
     "scripts/test_watch_benchmark_events.py": "2f447463a92f3cbd31e084acb02f210d4be1c60c5e2afd4c62cacbd07557e46a",
     "scripts/tidy.py": "7a1f84843f5d6a2881dd48289277b9086b268b2b78297a4b83c35498da581f65",
-    "scripts/tool_paths.py": "b1c5633160a8ec690c92e6d98d124e77184c88c5b5336d7113c4f615b6f4cc20",
+    "scripts/tool_paths.py": "bda9ad4ae4c39148af5d63f7195935a296487de8d5224e01185ca9974370f562",
     "scripts/validate_board.py": "96c10345695beaab30d6b34904fa79777436d1cb7efb14e23e6e98591b3f9a6a",
     "scripts/workflow_history.py": "096e7c6ef324b529879daf17d17826a3013e778a912ad795c879aff301c95c9a",
     "tools/board_graph_view/.gitignore": "0627000d8b3230e02fdacfefce4015354e15eb9ebc27029c0cc777419143db6d",
