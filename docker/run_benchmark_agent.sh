@@ -3,13 +3,15 @@ set -euo pipefail
 
 PROJECT=""
 PROVIDER=""
+MODEL="${BOARD_GRAPH_MODEL:-}"
+THINKING="${BOARD_GRAPH_THINKING:-${BOARD_GRAPH_EFFORT:-}}"
 PROMPT_FILE=""
 SERVE_URL="http://127.0.0.1:8000"
 LOG_FILE=""
 
 usage() {
   cat >&2 <<'EOF'
-Usage: run_benchmark_agent.sh --project DIR --provider NAME --prompt-file FILE [--serve-url URL] [--log FILE] -- CMD...
+Usage: run_benchmark_agent.sh --project DIR --provider NAME --prompt-file FILE [--model NAME] [--thinking LEVEL] [--serve-url URL] [--log FILE] -- CMD...
 EOF
   exit 2
 }
@@ -18,6 +20,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --project) PROJECT="$2"; shift 2 ;;
     --provider) PROVIDER="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --thinking) THINKING="$2"; shift 2 ;;
     --prompt-file) PROMPT_FILE="$2"; shift 2 ;;
     --serve-url) SERVE_URL="$2"; shift 2 ;;
     --log) LOG_FILE="$2"; shift 2 ;;
@@ -29,6 +33,27 @@ done
 
 [[ -n "$PROJECT" && -n "$PROVIDER" && -n "$PROMPT_FILE" && $# -gt 0 ]] || usage
 [[ -f "$PROMPT_FILE" ]] || { echo "Missing prompt file: $PROMPT_FILE" >&2; exit 2; }
+
+# Best-effort auto-detection of --model / --effort / model_reasoning_effort from wrapped command
+cmd_args=("$@")
+for ((i = 0; i < ${#cmd_args[@]}; i++)); do
+  arg="${cmd_args[$i]}"
+  next="${cmd_args[$((i + 1))]:-}"
+  if [[ -z "$MODEL" ]]; then
+    case "$arg" in
+      --model) [[ -n "$next" ]] && MODEL="$next" ;;
+      --model=*) MODEL="${arg#--model=}" ;;
+    esac
+  fi
+  if [[ -z "$THINKING" ]]; then
+    case "$arg" in
+      --effort|--thinking) [[ -n "$next" ]] && THINKING="$next" ;;
+      --effort=*) THINKING="${arg#--effort=}" ;;
+      --thinking=*) THINKING="${arg#--thinking=}" ;;
+      model_reasoning_effort=*) THINKING="${arg#model_reasoning_effort=}" ;;
+    esac
+  fi
+done
 
 TOOL_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BG_BIN="${BOARD_GRAPH_BIN:-board-graph}"
@@ -47,6 +72,12 @@ report_status() {
   local rc="${2:-}"
   local note="${3:-}"
   local args=(runner-status --project "$PROJECT" --state "$state" --provider "$PROVIDER" --pid "$$" --notify-url "$SERVE_URL")
+  if [[ -n "$MODEL" ]]; then
+    args+=(--model "$MODEL")
+  fi
+  if [[ -n "$THINKING" ]]; then
+    args+=(--thinking "$THINKING")
+  fi
   if [[ -n "$rc" ]]; then
     args+=(--exit-code "$rc")
   fi

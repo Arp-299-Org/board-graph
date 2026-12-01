@@ -1212,6 +1212,28 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(pcb.read_text(encoding="utf-8"), orig_pcb)
         self.assertEqual(fp_table.read_text(encoding="utf-8"), orig_table)
 
+    def test_verify_prepare_main_runs_freshness_without_attribute_error(self) -> None:
+        desc, checks_dir, pcb, report = self._board_checks_fixture()
+        checks_dir.mkdir(parents=True, exist_ok=True)
+        (checks_dir / report.name).write_bytes(report.read_bytes())
+        exclusions = self.root / "board" / "drc_exclusions.json"
+        exclusions.write_text('{"accepted": []}\n', encoding="utf-8")
+        orig_path = desc.path
+        full_desc = types.SimpleNamespace(
+            root=desc.root,
+            file=desc.file,
+            path=lambda key: pcb if key == "pcb" else (exclusions if key == "drc_exclusions" else (checks_dir.parent.parent if key == "reports" else orig_path(key))),
+        )
+        out = io.StringIO()
+        with mock.patch.object(board_verify_prepare, "ROOT", self.root), \
+                mock.patch.object(board_verify_prepare.board_description, "load", return_value=full_desc), \
+                mock.patch.object(board_verify_prepare.board_graph_actions, "freshness", return_value={"findings": []}) as fresh_mock, \
+                contextlib.redirect_stdout(out):
+            rc = board_verify_prepare.main(["--skip-validate", "--out", str(checks_dir), "--json"])
+        self.assertEqual(rc, 0)
+        fresh_mock.assert_called_once_with(self.root)
+        self.assertEqual(json.loads(out.getvalue())["freshness_findings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

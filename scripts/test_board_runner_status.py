@@ -26,10 +26,12 @@ class RunnerStatusTests(unittest.TestCase):
             root = pathlib.Path(td)
             with mock.patch.object(board_graph_serve, "notify", return_value=None) as notify_mock:
                 running = board_runner_status.write_runner_status(
-                    root, state="running", provider="claude", pid=4242, note="started",
+                    root, state="running", provider="claude", model="claude-opus-4-6", thinking="high", pid=4242, note="started",
                 )
                 self.assertEqual(running["state"], "running")
                 self.assertEqual(running["provider"], "claude")
+                self.assertEqual(running["model"], "claude-opus-4-6")
+                self.assertEqual(running["thinking"], "high")
                 self.assertEqual(running["pid"], 4242)
                 self.assertIsNone(running["exit_code"])
                 self.assertIsNotNone(running["started_at"])
@@ -39,6 +41,8 @@ class RunnerStatusTests(unittest.TestCase):
                 self.assertEqual(notify_mock.call_count, 2)
             self.assertEqual(exited["state"], "exited")
             self.assertEqual(exited["provider"], "claude")
+            self.assertEqual(exited["model"], "claude-opus-4-6")
+            self.assertEqual(exited["thinking"], "high")
             self.assertEqual(exited["pid"], 4242)
             self.assertEqual(exited["started_at"], running["started_at"])
             self.assertEqual(exited["exit_code"], 0)
@@ -57,13 +61,16 @@ class RunnerStatusTests(unittest.TestCase):
             with mock.patch.object(board_graph_serve, "notify", return_value=None):
                 rc = board_runner_status.main([
                     "--project", str(root), "--state", "exited",
-                    "--provider", "codex", "--pid", "77", "--exit-code", "1", "--note", "oops",
+                    "--provider", "codex", "--model", "gpt-5.4", "--thinking", "medium",
+                    "--pid", "77", "--exit-code", "1", "--note", "oops",
                 ])
             self.assertEqual(rc, 0)
             after = board_graph_serve.stamps(folder, runner=runner_path)
             self.assertGreater(after["runner"], 0)
             fetched = board_graph_hub._fetch_source_runner({"name": "vm1", "project": str(root)})
             self.assertEqual(fetched["state"], "exited")
+            self.assertEqual(fetched["model"], "gpt-5.4")
+            self.assertEqual(fetched["thinking"], "medium")
             self.assertEqual(fetched["exit_code"], 1)
 
     def test_live_serve_exposes_runner_json_and_emits_sse_wakeup(self) -> None:
