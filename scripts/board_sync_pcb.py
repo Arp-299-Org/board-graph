@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -400,9 +402,33 @@ def _ensure_fp_lib_table(table: pathlib.Path, fp_lib: pathlib.Path) -> None:
     table.write_text(text, encoding="utf-8")
 
 
+def _stage_schematic(schematic: pathlib.Path, workspace: pathlib.Path) -> pathlib.Path:
+    """Copy the selected schematic and keep relative sheet paths intact for KiCad."""
+    pending = [schematic]
+    staged = set()
+    while pending:
+        source = pending.pop()
+        if source in staged:
+            continue
+        staged.add(source)
+        target = workspace.joinpath(*source.parts[1:])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        tree = kicad_sexp.parse(target.read_text(encoding="utf-8"))
+        for sheet in kicad_sexp.children(tree, "sheet"):
+            filename = kicad_sexp.prop(sheet, "Sheetfile") or kicad_sexp.prop(sheet, "Sheet file")
+            if not filename:
+                continue
+            base = schematic.parent if filename.startswith("${KIPRJMOD}/") else source.parent
+            relative = pathlib.Path(filename.removeprefix("${KIPRJMOD}/"))
+            if not relative.is_absolute():
+                pending.append(pathlib.Path(os.path.abspath(base / relative)))
+    return workspace.joinpath(*schematic.parts[1:])
+
+
 def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: pathlib.Path) -> dict:
     if not pcb.with_suffix(".kicad_sch").is_file():
-        return {"parity_status": "skipped"}
+        return {"parity_status": "error", "parity_error": "missing schematic for the staged PCB"}
     with tempfile.TemporaryDirectory() as tmp:
         out_json = pathlib.Path(tmp) / "drc-parity.json"
         cmd = [
@@ -415,6 +441,10 @@ def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: p
             if done.returncode != 0:
                 detail = done.stderr.strip() or done.stdout.strip()
                 raise RuntimeError(f"kicad-cli exited with code {done.returncode}" + (f": {detail}" if detail else ""))
+            for message in ("Failed to fetch schematic netlist for parity tests",
+                            "Schematic parity tests require a fully annotated schematic"):
+                if message in done.stderr or message in done.stdout:
+                    raise RuntimeError(message)
             if not out_json.is_file():
                 raise RuntimeError("kicad-cli did not write the schematic parity JSON report")
             report = json.loads(out_json.read_text(encoding="utf-8"))
@@ -458,17 +488,39 @@ def sync_pcb(
     if not invoke_cli.is_file():
         raise RuntimeError(f"missing {invoke_cli}")
 
-    _ensure_fp_lib_table(table, fp_lib)
-    with tempfile.TemporaryDirectory() as tmp:
-        net_file = pathlib.Path(tmp) / "netlist.net"
+    pcb.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        stage = pathlib.Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".sync-pcb-", dir=pcb.parent)))
+        new_table = not table.is_file()
+        table_source = table
+        if new_table:
+            table.parent.mkdir(parents=True, exist_ok=True)
+            table_stage = stage if table.parent == pcb.parent else pathlib.Path(stack.enter_context(
+                tempfile.TemporaryDirectory(prefix=".sync-pcb-", dir=table.parent)))
+            table_source = table_stage / table.name
+            _ensure_fp_lib_table(table_source, fp_lib)
+
+        net_file = stage / "netlist.net"
         cli_cmd = [sys.executable, "-B", str(invoke_cli), "sch", "export", "netlist", "--format", "kicadsexpr", "--output", str(net_file), str(sch)]
         cli_done = subprocess.run(cli_cmd, cwd=str(root), capture_output=True, text=True, check=False)
         if cli_done.returncode != 0 or not net_file.is_file():
             raise RuntimeError(cli_done.stderr.strip() or cli_done.stdout.strip() or "netlist export failed")
         parsed = parse_netlist(net_file.read_text(encoding="utf-8"), sch.read_text(encoding="utf-8"))
-        libs = parse_fp_lib_table(table, pcb.parent, default_lib=(fp_lib.stem, fp_lib))
+        libs = parse_fp_lib_table(table_source, pcb.parent, default_lib=(fp_lib.stem, fp_lib))
+        staged_pcb = stage / pcb.name
+        if check_parity:
+            # KiCad CLI derives the schematic path from the board filename.
+            staged_sch = _stage_schematic(sch, stage / "parity")
+            staged_pcb = staged_sch.with_suffix(".kicad_pcb")
+            for suffix in (".kicad_pro", ".kicad_dru"):
+                companion = pcb.with_suffix(suffix)
+                if companion.is_file():
+                    shutil.copyfile(companion, staged_pcb.with_suffix(suffix))
+            shutil.copyfile(table_source, staged_pcb.parent / "fp-lib-table")
+        if pcb.is_file():
+            shutil.copy2(pcb, staged_pcb)
         spec = {
-            "pcb_path": str(pcb),
+            "pcb_path": str(staged_pcb),
             "copper_layers": _project_copper_layers(pcb),
             "components": parsed["components"],
             "nets": parsed["nets"],
@@ -477,11 +529,20 @@ def sync_pcb(
             "prune": prune,
         }
         summary = _sync_pcb_sexp(spec)
-
-    if check_parity:
-        summary.update(_check_schematic_parity(root, invoke_cli, pcb))
-    else:
-        summary["parity_status"] = "skipped"
+        if check_parity:
+            summary.update(_check_schematic_parity(root, invoke_cli, staged_pcb))
+            if summary["parity_status"] != "ok":
+                return summary
+        else:
+            summary["parity_status"] = "skipped"
+        if new_table:
+            table_source.replace(table)
+        try:
+            staged_pcb.replace(pcb)
+        except OSError:
+            if new_table:
+                table.unlink()
+            raise
     if export_bom:
         bom = board_bom_export.export_bom(root, check_pcb=True, board_description_path=board_description_path)
         summary["bom"] = {"fitted_components": bom["fitted_components"], "pcb_mismatches": bom["pcb_mismatches"]}
@@ -495,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replace-footprints", action="store_true", help="Reload matching footprints from library")
     parser.add_argument("--prune", action="store_true", help="Remove PCB footprints absent from schematic")
     parser.add_argument("--export-bom", action="store_true", help="Also run board-graph export-bom --check-pcb")
-    parser.add_argument("--no-parity-check", action="store_true", help="Skip KiCad schematic-parity DRC check after syncing")
+    parser.add_argument("--no-parity-check", action="store_true", help="Skip the KiCad schematic-parity check before publishing")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     board_description.add_argument(parser)
     args = parser.parse_args(argv)
@@ -518,7 +579,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(summary, indent=2))
     else:
-        print(f"synced PCB: added={summary['added']} updated={summary['updated']} nets={summary['nets']}")
+        if summary["parity_status"] in ("ok", "skipped"):
+            print(f"synced PCB: added={summary['added']} updated={summary['updated']} nets={summary['nets']}")
         for item in summary.get("parity_mismatches", []):
             print(f"parity mismatch: {item}", file=sys.stderr)
     if summary["parity_status"] == "error":

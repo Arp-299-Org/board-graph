@@ -14,6 +14,8 @@ on:
       - "scripts/kicad_lay.py"
       - "scripts/kicad_ipc.py"
       - "scripts/kicad_runner.py"
+      - "scripts/kicad_generate_fabrication_archive.py"
+      - "scripts/kicad_package_production.py"
       - "scripts/kicad-ipc-requirements.txt"
       - ".github/workflows/linux-kicad-smoke.yml"
   pull_request:
@@ -28,6 +30,8 @@ on:
       - "scripts/kicad_lay.py"
       - "scripts/kicad_ipc.py"
       - "scripts/kicad_runner.py"
+      - "scripts/kicad_generate_fabrication_archive.py"
+      - "scripts/kicad_package_production.py"
       - "scripts/kicad-ipc-requirements.txt"
       - ".github/workflows/linux-kicad-smoke.yml"
   workflow_dispatch:

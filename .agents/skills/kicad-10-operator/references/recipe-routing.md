@@ -66,7 +66,6 @@ exclusions and CLI checks, read [the finish recipe](recipe-finish.md).
 
 - `kicad_lay.py` rolls back atomically on any geometry, route-quality, or DRC
   failure before committing.
-- `editor_step.py` automatically restores the pre-step board copy and reloads
-  KiCad (`kicad_reload_board.py`) whenever a step is not kept.
-- For manual recovery outside a step, restore from git and reload with
-  `scripts/kicad_reload_board.py`.
+- `editor_step.py` automatically restores the pre-step board copy and reopens
+  the headless `kicad-cli-nightly api-server` whenever a step is not kept.
+- For manual recovery outside a step, restore from git (`git checkout -- <pcb>`).

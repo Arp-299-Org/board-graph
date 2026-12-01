@@ -35,6 +35,7 @@ import board_part_search  # noqa: E402
 import board_placement_snapshot  # noqa: E402
 import board_pre_schematic  # noqa: E402
 import board_quote_package  # noqa: E402
+import board_review_inputs  # noqa: E402
 import board_sync_models  # noqa: E402
 import board_sync_pcb  # noqa: E402
 import board_verify_prepare  # noqa: E402
@@ -82,6 +83,11 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(graph.nodes["schematic"]["pass_check"], "erc")
         self.assertEqual(graph.nodes["bom"]["requires_current"], ["schematic"])
         self.assertEqual(graph.nodes["placement"]["requires_current"], ["models", "footprints"])
+        self.assertEqual(graph.allowed("placement")["returned"], ["schematic", "bom", "models", "footprints"])
+        self.assertEqual(graph.nodes["models"]["approval_files"], ["hardware/reference/parts.json", "board/exports/example-bom.csv"])
+        self.assertEqual(graph.nodes["footprints"]["approval_files"], [
+            "hardware/reference/parts.json", "board/reports/documented-drc-exclusions.json", "board/example.kicad_pro",
+        ])
 
     def test_part_fetch_writes_valid_pre_schematic_listings_and_parts_json(self) -> None:
         sample = {
@@ -515,6 +521,10 @@ class DeterministicToolsTests(unittest.TestCase):
                 self.assertEqual(record[key], kicad_report_freshness.sha256(path))
                 path.write_bytes(content + b"\n")
                 self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
+                if path != board:
+                    path.unlink()
+                    self.assertEqual(kicad_report_freshness.source_hashes(board)[key], "absent")
+                    self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
                 path.write_bytes(content)
                 incomplete = dict(record)
                 del incomplete[key]
@@ -529,7 +539,7 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
         del record["report_sha256"]
         kicad_report_freshness.save_provenance(reports, provenance)
-        self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "fresh"})
+        self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
 
     def test_verify_prepare_stamps_checks_and_exclusions_fresh(self) -> None:
         board = self.root / "board" / "b.kicad_pcb"
@@ -822,19 +832,17 @@ class DeterministicToolsTests(unittest.TestCase):
         paths["schematic"].write_text("(kicad_sch)", encoding="utf-8")
         sibling = paths["pcb"].with_suffix(".kicad_sch")
         desc = types.SimpleNamespace(path=paths.__getitem__)
-        for sibling_exists, disabled, returncode, report, status, reason in (
-            (False, False, 0, None, "skipped", ""),
-            (True, True, 0, None, "skipped", ""),
-            (True, False, 9, '{"schematic_parity": []}', "error", "CLI diagnostic"),
-            (True, False, 0, None, "error", "did not write"),
-            (True, False, 0, "invalid JSON", "error", "Expecting value"),
-            (True, False, 0, "{}", "error", "expected a schematic_parity list"),
-            (True, False, 0, '{"schematic_parity": []}', "ok", ""),
-            (True, False, 0, '{"schematic_parity": [{"description": "Missing symbol"}]}', "mismatches", ""),
+        for disabled, returncode, report, status, reason in (
+            (True, 0, None, "skipped", ""),
+            (False, 9, '{"schematic_parity": []}', "error", "CLI diagnostic"),
+            (False, 0, None, "error", "did not write"),
+            (False, 0, "invalid JSON", "error", "Expecting value"),
+            (False, 0, "{}", "error", "expected a schematic_parity list"),
+            (False, 0, '{"schematic_parity": []}', "ok", ""),
+            (False, 0, '{"schematic_parity": [{"description": "Missing symbol"}]}', "mismatches", ""),
         ):
             with self.subTest(disabled=disabled, returncode=returncode, report=report, status=status):
-                if sibling_exists:
-                    sibling.write_text("(kicad_sch)", encoding="utf-8")
+                self.assertFalse(sibling.exists())
 
                 def fake_run(cmd, **kwargs):
                     output = pathlib.Path(cmd[cmd.index("--output") + 1])
@@ -861,9 +869,73 @@ class DeterministicToolsTests(unittest.TestCase):
                     self.assertIn(summary["parity_error"], stderr.getvalue())
                 else:
                     self.assertNotIn("parity_error", summary)
+                if status in ("ok", "skipped"):
+                    self.assertTrue(paths["pcb"].is_file())
+                    self.assertTrue(paths["footprint_table"].is_file())
+                    paths["pcb"].unlink()
+                    paths["footprint_table"].unlink()
+                else:
+                    self.assertFalse(paths["pcb"].exists())
+                    self.assertFalse(paths["footprint_table"].exists())
+
+    def test_sync_pcb_checks_explicit_schematic_before_publishing(self) -> None:
+        paths = {
+            "schematic": self.root / "target.kicad_sch",
+            "pcb": self.root / "target.kicad_pcb",
+            "footprint_table": self.root / "fp-lib-table",
+            "footprint_library": self.root / "proj.pretty",
+        }
+        selected = self.root / "override.kicad_sch"
+        selected.write_bytes(b'(kicad_sch (version 20250114) (sheet (property "Sheetfile" "sheet.kicad_sch")))\r\n')
+        sheet = self.root / "sheet.kicad_sch"
+        sheet.write_bytes(b"(kicad_sch (version 20250114))\r\n")
+        paths["schematic"].write_bytes(b"(kicad_sch)\n")
+        pcb, table = paths["pcb"], paths["footprint_table"]
+        original_pcb = b"(kicad_pcb (version 20241229))\r\n"
+        original_table = b"(fp_lib_table (version 7))\r\n"
+        pcb.write_bytes(original_pcb)
+        table.write_bytes(original_table)
+
+        def fake_run(cmd, **kwargs):
+            output = pathlib.Path(cmd[cmd.index("--output") + 1])
+            if "netlist" in cmd:
+                self.assertEqual(pathlib.Path(cmd[-1]), selected.resolve())
+                output.write_text('(export (components) (nets (net (name "NEW"))))', encoding="utf-8")
+            else:
+                staged = pathlib.Path(cmd[-1])
+                self.assertNotEqual(staged, pcb)
+                self.assertIn('"NEW"', staged.read_text(encoding="utf-8"))
+                self.assertEqual(staged.with_suffix(".kicad_sch").read_bytes(), selected.read_bytes())
+                self.assertEqual((staged.parent / sheet.name).read_bytes(), sheet.read_bytes())
+                self.assertTrue((staged.parent / table.name).is_file())
+                self.assertEqual(pcb.read_bytes(), original_pcb)
+                output.write_text('{"schematic_parity": [{"description": "Missing symbol"}]}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        desc = types.SimpleNamespace(path=paths.__getitem__)
+        with mock.patch.object(board_sync_pcb.board_description, "load", return_value=desc), \
+                mock.patch.object(board_sync_pcb.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(board_sync_pcb.board_bom_export, "export_bom") as export:
+            self.assertEqual(board_sync_pcb.sync_pcb(self.root, sch_path=selected, export_bom=True)["parity_status"], "mismatches")
+            self.assertEqual(pcb.read_bytes(), original_pcb)
+            self.assertEqual(table.read_bytes(), original_table)
+            table.unlink()
+            self.assertEqual(board_sync_pcb.sync_pcb(self.root, sch_path=selected)["parity_status"], "mismatches")
+            self.assertEqual(pcb.read_bytes(), original_pcb)
+            self.assertFalse(table.exists())
+            export.assert_not_called()
+
+    def test_model_path_resolves_configured_kicad11_directory(self) -> None:
+        model = self.root / "Resistor.3dshapes" / "R.step"
+        model.parent.mkdir()
+        model.write_bytes(b"model")
+        with mock.patch.dict(os.environ, {"KICAD11_3DMODEL_DIR": str(self.root)}):
+            self.assertEqual(board_review_inputs.model_path(
+                "${KICAD11_3DMODEL_DIR}/Resistor.3dshapes/R.step", self.root, self.root,
+            ), (model.resolve(), True))
 
     def test_models_and_footprints_views_ignore_placement_and_nets(self) -> None:
-        import board_review_inputs as bri
+        bri = board_review_inputs
         b1 = (
             '(kicad_pcb (footprint "lib:R1" (at 10 10) (attr smd) (property "Reference" "R1")'
             ' (pad "1" smd rect (at 0 0) (size 1 1) (net 1 "A")) (model "a.step")))'
@@ -880,6 +952,7 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertNotEqual(bri.models_view(b1), bri.models_view(b3))
         self.assertEqual(bri.footprints_view(b1), bri.footprints_view(b2))
         self.assertNotEqual(bri.footprints_view(b1), bri.footprints_view(b3))
+        self.assertNotEqual(bri.footprints_view(b1), bri.footprints_view(b1.replace('"Reference" "R1"', '"Reference" "R2"')))
 
     def test_render_board_views_skips_no_pour_without_zones_and_runs_in_parallel(self) -> None:
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools" / "kicad"))
@@ -946,45 +1019,83 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertFalse((out / "back_no_pour.png").exists())
         self.assertTrue((out / "front_copper.png").is_file())
 
-    def test_verify_prepare_reuses_fresh_board_checks_when_hashes_match(self) -> None:
+    def _board_checks_fixture(self):
+        import validate_board
+
         bdir = self.root / "board"
         bdir.mkdir(parents=True)
         pcb = bdir / "demo.kicad_pcb"
         sch = bdir / "demo.kicad_sch"
         pcb.write_text("(kicad_pcb (version 20260306))\n", encoding="utf-8")
         sch.write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
+        reports = bdir / "reports"
         desc = types.SimpleNamespace(
-            path=lambda k: {"reports": bdir / "reports", "pcb": pcb, "schematic": sch}[k],
-            rel=lambda k: {"pcb": "board/demo.kicad_pcb", "schematic": "board/demo.kicad_sch"}[k],
+            path={"reports": reports}.__getitem__, root=self.root, file=bdir / "board.json",
         )
-        hashes = kicad_report_freshness.source_hashes(pcb)
-        bc_dir = bdir / "reports" / "board_checks"
+        bc_dir = reports / "board_checks"
         bc_dir.mkdir(parents=True)
-        checks = [{"ok": True, "report": "drc.json"}]
-        (bc_dir / "summary.json").write_text(json.dumps({"pass": True, "checks": checks}), encoding="utf-8")
-        (bc_dir / "drc.json").write_text('{"violations": []}\n', encoding="utf-8")
-        (bc_dir / "board_checks.json").write_text(json.dumps({
-            "findings": [],
-            "detail": {"checks": checks},
-            "checked_scope": {
-                f"file:{desc.rel('pcb')}": hashes["board_sha256"],
-                f"file:{desc.rel('schematic')}": hashes["schematic_sha256"],
-            },
-        }), encoding="utf-8")
-        checks_dir = bdir / "reports" / "verification" / "checks"
-        self.assertTrue(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
-        self.assertTrue((checks_dir / "summary.json").is_file())
-        self.assertTrue((checks_dir / "drc.json").is_file())
+        report = bc_dir / "drc.json"
 
-        dru = bdir / "demo.kicad_dru"
+        def run_checks(*args):
+            report.write_text('{"violations": []}\n', encoding="utf-8")
+            return [validate_board.result("DRC", True, "0 violations", report)]
+
+        with mock.patch.object(validate_board, "BOARD", pcb), \
+                mock.patch.object(validate_board, "_run_board_checks", side_effect=run_checks), \
+                mock.patch.object(sys, "argv", ["validate_board.py", "--out", str(bc_dir)]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(validate_board.main(), 0)
+        return desc, reports / "verification" / "checks", pcb, report
+
+    def test_verify_prepare_reuses_fresh_board_checks_when_hashes_match(self) -> None:
+        desc, checks_dir, pcb, report = self._board_checks_fixture()
+        summary_path = report.parent / "summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(summary["source_hashes"], kicad_report_freshness.source_hashes(pcb))
+        self.assertEqual(set(summary["report_sha256s"]), {"drc.json", "summary.md"})
+        summary["source_hashes"] = {key: digest.swapcase() for key, digest in summary["source_hashes"].items()}
+        summary_path.write_text(json.dumps(summary), encoding="utf-8")
+        self.assertTrue(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+        self.assertEqual((checks_dir / "summary.json").read_bytes(), summary_path.read_bytes())
+        self.assertEqual((checks_dir / "drc.json").read_bytes(), report.read_bytes())
+
+        dru = pcb.with_suffix(".kicad_dru")
         dru.write_text('(version 1)\n(rule "new")\n', encoding="utf-8")
-        future = (bc_dir / "summary.json").stat().st_mtime + 5
-        os.utime(dru, (future, future))
+        old_time = summary_path.stat().st_mtime - 5
+        os.utime(dru, (old_time, old_time))
         self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
         dru.unlink()
 
         pcb.write_text("(kicad_pcb (version 20260306) (net 1 \"A\"))\n", encoding="utf-8")
         self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+
+    def test_verify_prepare_rejects_missing_report_hashes_and_changed_bytes(self) -> None:
+        desc, checks_dir, pcb, report = self._board_checks_fixture()
+        summary_path = report.parent / "summary.json"
+        summary_bytes = summary_path.read_bytes()
+        summary = json.loads(summary_bytes)
+        del summary["report_sha256s"]
+        summary_path.write_text(json.dumps(summary), encoding="utf-8")
+        self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+        summary_path.write_bytes(summary_bytes)
+        report.write_bytes(report.read_bytes() + b"\n")
+        self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+        self.assertFalse(checks_dir.exists())
+
+    def test_verify_prepare_reuses_the_commit_keyed_cache_on_clean_head(self) -> None:
+        desc, checks_dir, pcb, report = self._board_checks_fixture()
+        head = "0123456789abcdef" * 2 + "01234567"
+        temp_output = self.root / "board-graph-checks" / head[:12]
+        temp_output.parent.mkdir()
+        report.parent.rename(temp_output)
+        report.parent.mkdir()
+        (report.parent / "summary.json").write_text('{"pass": true}', encoding="utf-8")
+        with mock.patch.object(tempfile, "gettempdir", return_value=str(self.root)), \
+                mock.patch.object(run_board_checks, "standing", return_value=(head, [" M some-file"])) as standing:
+            self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+            standing.return_value = (head, [])
+            self.assertTrue(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+        self.assertEqual((checks_dir / report.name).read_bytes(), (temp_output / report.name).read_bytes())
 
 
 if __name__ == "__main__":

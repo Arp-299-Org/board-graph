@@ -262,6 +262,10 @@
     },
     {
       "id": "models",
+      "approval_files": [
+        "hardware/reference/parts.json",
+        "board/exports/example-bom.csv"
+      ],
       "track": "board",
       "stage": "footprints",
       "label": "Models",
@@ -284,6 +288,11 @@
     },
     {
       "id": "footprints",
+      "approval_files": [
+        "hardware/reference/parts.json",
+        "board/reports/documented-drc-exclusions.json",
+        "board/example.kicad_pro"
+      ],
       "track": "board",
       "stage": "footprints",
       "label": "Footprints",
@@ -333,7 +342,9 @@
         "pass": "routing_batch",
         "returned": [
           "schematic",
-          "bom"
+          "bom",
+          "models",
+          "footprints"
         ]
       },
       "unchanged_pass": "placement"

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import pathlib
-import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -16,7 +17,9 @@ if str(HERE) not in sys.path:
 
 import board_description  # noqa: E402
 import board_graph_actions  # noqa: E402
+import boards  # noqa: E402
 import kicad_report_freshness  # noqa: E402
+import run_board_checks  # noqa: E402
 import tool_paths  # noqa: E402
 
 if __name__ == "__main__":
@@ -87,75 +90,85 @@ def stamp_verification_outputs(
     }
 
 
-def _passing_checks(checks, src_dir: pathlib.Path) -> bool:
+def _passing_checks(checks, report_names: set[str]) -> bool:
     if not isinstance(checks, list) or not checks:
         return False
+    has_report = False
     for check in checks:
         if not isinstance(check, dict) or check.get("ok") is not True or check.get("inherited") or "report" not in check:
             return False
         name = check["report"]
         if name is None:
             continue
-        if not isinstance(name, str) or not name:
+        if not isinstance(name, str) or name not in report_names:
             return False
-        if name != pathlib.PurePosixPath(name).name or name != pathlib.PureWindowsPath(name).name:
-            return False
-        report = src_dir / name
-        if report.resolve().parent != src_dir or not report.is_file():
-            return False
-    return True
+        has_report = True
+    return has_report
+
+
+def _validated_reports(src_dir: pathlib.Path, sources: dict[str, str]) -> dict[str, bytes]:
+    try:
+        src_dir = src_dir.resolve()
+        summary_bytes = (src_dir / "summary.json").read_bytes()
+        summary = json.loads(summary_bytes)
+        if not isinstance(summary, dict) or summary.get("pass") is not True:
+            return {}
+        checked = summary.get("source_hashes")
+        if not isinstance(checked, dict) or any(
+            not isinstance(checked.get(key), str) or checked[key].lower() != digest.lower()
+            for key, digest in sources.items()
+        ):
+            return {}
+        metadata = {"summary.json", "board_checks.json", kicad_report_freshness.PROVENANCE_NAME}
+        names = {item.name for item in src_dir.iterdir() if item.is_file() and item.name not in metadata}
+        hashes = summary.get("report_sha256s")
+        if not isinstance(hashes, dict) or hashes.keys() != names or not _passing_checks(summary.get("checks"), names):
+            return {}
+        record = src_dir / "board_checks.json"
+        if record.is_file():
+            data = json.loads(record.read_bytes())
+            if not isinstance(data, dict) or data.get("findings") != []:
+                return {}
+        reports = {}
+        for name in sorted(names):
+            path = src_dir / name
+            if path.resolve().parent != src_dir or not isinstance(hashes[name], str):
+                return {}
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != hashes[name].lower():
+                return {}
+            reports[name] = data
+        return {**reports, "summary.json": summary_bytes}
+    except (OSError, RuntimeError, ValueError):
+        return {}
 
 
 def _reuse_board_checks(desc: board_description.Description, checks_dir: pathlib.Path, board_path: pathlib.Path) -> bool:
-    """Reuse fresh passing `board_checks` reports when their checked board & schematic hashes match."""
-    src_dir = desc.path("reports").resolve() / "board_checks"
-    report_file = src_dir / "board_checks.json"
+    """Copy the verified bytes of a passing run for the current design sources."""
     try:
-        data = json.loads(report_file.read_text(encoding="utf-8"))
-        summary = json.loads((src_dir / "summary.json").read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("findings") != []:
+        sources = kicad_report_freshness.source_hashes(board_path)
+        if sources["board_sha256"] == "absent":
             return False
-        if not isinstance(summary, dict) or summary.get("pass") is not True:
-            return False
-        detail = data.get("detail")
-        if not isinstance(detail, dict) or not _passing_checks(detail.get("checks"), src_dir):
-            return False
-        if not _passing_checks(summary.get("checks"), src_dir):
-            return False
-        scope = data.get("checked_scope")
-        if not isinstance(scope, dict):
-            return False
-        for key, path in (("pcb", board_path), ("schematic", desc.path("schematic"))):
-            checked = scope.get(f"file:{desc.rel(key)}")
-            if not isinstance(checked, str) or checked.lower() != kicad_report_freshness.sha256(path).lower():
+        reports = _validated_reports(desc.path("reports") / "board_checks", sources)
+        if not reports:
+            head, dirty = run_board_checks.standing(desc.root)
+            if dirty:
                 return False
-        summary_mtime = (src_dir / "summary.json").stat().st_mtime
-        for suffix in (".kicad_dru", ".kicad_pro"):
-            extra = board_path.with_suffix(suffix)
-            if not extra.is_file():
-                continue
-            matched = [
-                val for k, val in scope.items()
-                if isinstance(k, str) and k.startswith("file:") and (k == f"file:{extra.name}" or k.endswith(f"/{extra.name}"))
-            ]
-            if matched:
-                if not isinstance(matched[0], str) or matched[0].lower() != kicad_report_freshness.sha256(extra).lower():
-                    return False
-            elif extra.stat().st_mtime > summary_mtime:
-                return False
+            cache = pathlib.Path(tempfile.gettempdir()) / "board-graph-checks"
+            description = boards.relative(desc.file, desc.root)
+            name = next((board.name for board in boards.read(desc.root).values() if board.description == description), None)
+            if name:
+                reports = _validated_reports(cache / f"{head[:12]}-{name}", sources)
+            if not reports:
+                reports = _validated_reports(cache / head[:12], sources)
     except (OSError, RuntimeError, ValueError):
         return False
+    if not reports:
+        return False
     checks_dir.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for item in sorted(src_dir.iterdir()):
-        if (
-            item.is_file()
-            and item.name not in ("board_checks.json", kicad_report_freshness.PROVENANCE_NAME)
-            and item.suffix.lower() in (".json", ".md")
-        ):
-            shutil.copyfile(item, checks_dir / item.name)
-            copied += 1
-    return copied > 0
+    for name, data in reports.items():
+        (checks_dir / name).write_bytes(data)
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -2710,7 +2710,14 @@ class CardScriptTests(unittest.TestCase):
         """Stamp the named reports in `folder` against the board and schematic as they are now."""
         import kicad_report_freshness
         board = self.root / board_graph_actions.BOARD
-        stamps = {name: dict(kicad_report_freshness.source_hashes(board), board=board.name) for name in names}
+        stamps = {
+            name: dict(
+                kicad_report_freshness.source_hashes(board),
+                board=board.name,
+                report_sha256=kicad_report_freshness.sha256(self.root / folder / name),
+            )
+            for name in names
+        }
         self.write(f"{folder}/provenance.json", stamps)
 
     # ERC

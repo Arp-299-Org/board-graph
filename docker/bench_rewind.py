@@ -73,6 +73,27 @@ def _is_local_remote(url: str) -> bool:
     return pathlib.Path(clean).expanduser().exists()
 
 
+def _set_fork_origin(repo: pathlib.Path, origin: pathlib.Path) -> None:
+    origin.mkdir()
+    _git(origin, "init", "--bare", "-b", "main")
+    if "origin" in _git(repo, "remote").stdout.splitlines():
+        _git(repo, "remote", "remove", "origin")
+    _git(repo, "remote", "add", "origin", str(origin))
+
+
+def _truncate_state(db_path: pathlib.Path, target: dict, removed: list[dict]) -> None:
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as conn:
+        with conn:
+            conn.execute("DELETE FROM transitions WHERE seq > ?", (int(target["seq"]),))
+            conn.execute("DELETE FROM attempts WHERE started_at > ?", (target["at"],))
+            conn.execute("DELETE FROM upkeep WHERE started_at > ?", (target["at"],))
+            conn.execute("DELETE FROM checks WHERE at > ?", (target["at"],))
+            conn.execute("DELETE FROM full_reads")
+            for row in removed:
+                if name := row.get("record_name"):
+                    conn.execute("DELETE FROM record_exports WHERE destination LIKE ?", (f"%{name}",))
+
+
 def rewind_project(
     repo: pathlib.Path,
     *,
@@ -93,6 +114,9 @@ def rewind_project(
         fork_to = fork_to.resolve()
         if fork_to.is_relative_to(repo):
             raise ValueError("fork destination must be outside the source repo")
+        fork_origin = fork_to.with_name(f"{fork_to.name}.origin.git")
+        if fork_origin.exists() or fork_origin.is_symlink():
+            raise ValueError(f"fork origin already exists: {fork_origin}")
         git_dir = repo / ".git"
         if not git_dir.is_dir() or git_dir.is_symlink() or (git_dir / "commondir").exists():
             raise ValueError("forking requires a standalone Git checkout")
@@ -106,11 +130,12 @@ def rewind_project(
             db_path = _sqlite_path(repo)
             if not db_path.is_relative_to(repo):
                 raise ValueError("fork state database is outside the fork")
+            _set_fork_origin(repo, fork_origin)
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as conn:
         target, removed = _resolve_target(conn, before_card=before_card, to_seq=to_seq)
 
     commit_sha = _find_record_commit(repo, target.get("record_name"))
-    head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    head_sha = _git(repo, "rev-parse", "main").stdout.strip()
     branches = [
         b.strip()
         for b in _git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/").stdout.splitlines()
@@ -150,6 +175,18 @@ def rewind_project(
 
     _git(repo, "checkout", "main")
     _git(repo, "reset", "--hard", commit_sha)
+    try:
+        _truncate_state(db_path, target, removed)
+    except Exception:
+        try:
+            _git(repo, "checkout", "main")
+            _git(repo, "reset", "--hard", head_sha)
+        finally:
+            with closing(sqlite3.connect(backup_db.as_uri() + "?mode=ro", uri=True)) as backup:
+                with closing(sqlite3.connect(db_path)) as restored:
+                    backup.backup(restored)
+        raise
+
     clean_args = ["clean", "-fd", "-e", "logs/"]
     if db_path.is_relative_to(repo) and not db_path.is_relative_to(repo / "logs"):
         # Keep custom state databases, SQLite sidecars, and rewind backups outside logs/.
@@ -157,19 +194,12 @@ def rewind_project(
             clean_args += ["-e", "/" + re.escape(path.relative_to(repo).as_posix()) + suffix]
     _git(repo, *clean_args)
 
-    removed_names = [r["record_name"] for r in removed if r.get("record_name")]
-    with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as conn:
-        with conn:
-            conn.execute("DELETE FROM transitions WHERE seq > ?", (int(target["seq"]),))
-            conn.execute("DELETE FROM attempts WHERE started_at > ?", (target["at"],))
-            conn.execute("DELETE FROM upkeep WHERE started_at > ?", (target["at"],))
-            conn.execute("DELETE FROM checks WHERE at > ?", (target["at"],))
-            conn.execute("DELETE FROM full_reads")
-            for name in removed_names:
-                conn.execute("DELETE FROM record_exports WHERE destination LIKE ?", (f"%{name}",))
     for b in stale_branches:
         _git(repo, "branch", "-D", b, check=False)
-    if can_push_origin:
+    if fork_to is not None:
+        _git(repo, "push", "-u", "origin", "main")
+        plan["origin_pushed"] = True
+    elif can_push_origin:
         _git(repo, "push", "--force", "origin", "main")
         plan["origin_pushed"] = True
 

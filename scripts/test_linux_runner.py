@@ -118,6 +118,41 @@ class DrcCacheTests(unittest.TestCase):
             self.assertEqual(version.call_args_list, [mock.call(cli_path)] * 3)
             self.assertEqual(drc.call_count, 2)
 
+    def test_cached_drc_report_separates_nightly_binaries_with_the_same_version(self):
+        kicad_ipc._cli_version.cache_clear()
+        kicad_ipc._hash_cli_binary.cache_clear()
+        self.addCleanup(kicad_ipc._cli_version.cache_clear)
+        self.addCleanup(kicad_ipc._hash_cli_binary.cache_clear)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            binary = root / "kicad-cli-nightly"
+            binary.write_bytes(b"first nightly")
+            cache_dir = root / "cache"
+            report = {"violations": [], "unconnected_items": []}
+            args = (root, "demo", "(kicad_pcb)", kicad_ipc.invoke_kicad_cli_path())
+
+            def run_cli(command, **_kwargs):
+                if command == [str(binary), "--version"]:
+                    return SimpleNamespace(stdout="10.99.0\n")
+                output = pathlib.Path(command[command.index("--output") + 1])
+                output.write_text(json.dumps(report), encoding="utf-8")
+
+            with (
+                mock.patch.object(kicad_install, "KICAD_CLI", binary),
+                mock.patch.object(kicad_ipc.subprocess, "run", side_effect=run_cli) as run,
+            ):
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                first_keys = set(cache_dir.glob("*.json"))
+                self.assertEqual(len(first_keys), 1)
+                binary.write_bytes(b"different nightly at the same path")
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                self.assertEqual(len(set(cache_dir.glob("*.json")) - first_keys), 1)
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+
+            self.assertEqual(run.call_count, 3)  # One version probe and two DRC runs.
+            self.assertEqual(kicad_ipc._hash_cli_binary.cache_info().hits, 1)
+            self.assertEqual(kicad_ipc._cli_fingerprint(root / "missing-cli"), "unknown")
+
 
 class RoutingLinuxTests(unittest.TestCase):
     def test_wrapper_and_prepare_host_support_linux_vm_and_kicad_ipc_python(self):
@@ -244,10 +279,17 @@ class BenchmarkReportTests(unittest.TestCase):
                 (release / "meta.json").write_text(json.dumps({
                     "mode": "heal", "board_project": str(project), "started_at": at,
                 }), encoding="utf-8")
-            (root / "tool-dev" / "releases" / "archived-heal").mkdir(parents=True)
+            for name, project in (("archived-heal", repo), ("unrelated-heal", root / "other-run")):
+                release = root / "tool-dev" / "releases" / name
+                release.mkdir(parents=True)
+                (release / "meta.json").write_text(json.dumps({
+                    "mode": "heal", "board_project": str(project), "started_at": "2026-11-27T10:20:00+00:00",
+                }), encoding="utf-8")
+            (root / "tool-dev" / "releases" / "unattributed-heal").mkdir()
 
             with mock.patch.object(board_heal.tool_paths, "TOOL_ROOT", tool):
                 summary = benchmark_report.summarize_run("codex", repo)
+                self.assertEqual(benchmark_report._self_heals(repo, "2026-11-27T10:10:00+00:00"), [])
             self.assertEqual(summary["friction"]["self_heals"], ["current-heal"])
             self.assertIn("- Self-heals: current-heal", benchmark_report.format_markdown([summary]))
 

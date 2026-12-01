@@ -60,6 +60,7 @@ from invoke_kicad_cli import run_kicad_cli  # noqa: E402
 import board_copper_origin  # noqa: E402
 import board_description  # noqa: E402
 import boards  # noqa: E402
+import kicad_report_freshness  # noqa: E402
 import routing_evidence  # noqa: E402
 
 # What the checks read besides the board's own files.
@@ -670,6 +671,7 @@ def main() -> int:
         use(board_description.load(args.board_description))
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    sources = kicad_report_freshness.source_hashes(BOARD)
 
     results = []
     base_commit = merge_base(args.base) if args.base else None
@@ -678,13 +680,22 @@ def main() -> int:
     else:
         results.extend(_run_board_checks(out, args.base, base_commit))
 
+    if sources != kicad_report_freshness.source_hashes(BOARD):
+        results.append(result("Board checks", False, "design sources changed during validation"))
     passed = all(item["ok"] for item in results)
-    (out / "summary.json").write_text(json.dumps({"pass": passed, "checks": results}, indent=2) + "\n",
-                                      encoding="utf-8")
     lines = [f"## Board checks: {'pass' if passed else 'FAIL'}", "", "| Check | Result | Detail |", "|---|---|---|"]
     lines += [f"| {item['check']} | {'inherited' if item.get('inherited') else 'pass' if item['ok'] else 'FAIL'} | {item['detail']} |"
               for item in results]
     (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    names = {item["report"] for item in results if item["report"]} | {"summary.md"}
+    summary = {
+        "pass": passed,
+        "checks": results,
+        "source_hashes": sources,
+        "report_sha256s": {name: kicad_report_freshness.sha256(out / name)
+                           for name in sorted(names) if (out / name).is_file()},
+    }
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return 0 if passed else 1
 

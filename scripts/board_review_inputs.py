@@ -1,28 +1,32 @@
 """KiCad inputs used by revision-scoped reviews."""
 import hashlib
 import json
+import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import kicad_sexp
-from board_space import STOCK_MODELS, STOCK_MODEL_INSTALLS
+from board_space import STOCK_MODEL_INSTALLS
 from kicad_sexp import parse
 
 
 def model_path(reference, board_dir, root):
-    stock = "${KICAD10_3DMODEL_DIR}/"
-    project = "${KIPRJMOD}/"
-    if reference.startswith(stock):
-        relative = reference[len(stock):]
-        installs = [*STOCK_MODEL_INSTALLS, Path("/usr/share/kicad/3dmodels")]
-        for base in [*STOCK_MODELS, *installs]:
+    model_vars = ("KICAD11_3DMODEL_DIR", "KICAD10_3DMODEL_DIR")
+    variable = next((name for name in model_vars if reference.startswith(f"${{{name}}}/")), None)
+    if variable:
+        relative = reference.split("/", 1)[1]
+        ordered_vars = (variable, *(name for name in model_vars if name != variable))
+        configured = [Path(value) for name in ordered_vars if (value := os.environ.get(name))]
+        nightly = Path("/usr/share/kicad-nightly/3dmodels")
+        stock = [nightly, *STOCK_MODEL_INSTALLS] if variable == model_vars[0] else [*STOCK_MODEL_INSTALLS, nightly]
+        for base in [*configured, *stock]:
             path = (base / relative).resolve()
             if path.is_file():
-                if not any(path.is_relative_to(p.resolve()) for p in installs):
+                if not path.is_relative_to(base.resolve()):
                     raise ValueError("Stock model is outside KiCad's model directories")
                 return path, True
         raise ValueError("Stock model unavailable")
-    relative = reference.removeprefix(project)
+    relative = reference.removeprefix("${KIPRJMOD}/")
     if "${" in relative or ":" in relative or PureWindowsPath(relative).anchor or PurePosixPath(relative).is_absolute():
         raise ValueError("Unsupported saved model path")
     root = Path(root).resolve()
@@ -114,7 +118,7 @@ def footprints_view(text: str) -> str:
     instance_properties = {"Reference", "Value", "Sheetname", "Sheetfile"}
     rows = []
     for fp in kicad_sexp.children(kicad_sexp.normalize_angles(parse(text)), "footprint"):
-        row = fp[:2]
+        row = [*fp[:2], kicad_sexp.prop(fp, "Reference") or ""]
         for item in fp[2:]:
             if isinstance(item, list) and item:
                 tag = item[0]

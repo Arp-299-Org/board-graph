@@ -563,10 +563,11 @@ class ApprovalTests(unittest.TestCase):
         )
         updated = (board.replace('(at 12 4)', '(transform (translate 7 8) (rotate 90))')
                    .replace('(layer "F.Cu")', '(layer "B.Cu")').replace('footprint-id', 'new-footprint-id')
-                   .replace('"R1"', '"R2"').replace('"10k"', '"20k"').replace('"First"', '"Second"')
+                   .replace('"10k"', '"20k"').replace('"First"', '"Second"')
                    .replace('(net 1 "A")', '(net 2 "B")').replace('pad-id', 'new-pad-id').replace('line-id', 'new-line-id'))
         view = actions.VIEWS["footprints"][0]
         self.assertEqual(view(board), view(updated))
+        self.assertNotEqual(view(board), view(board.replace('"R1"', '"R2"')))
         self.assertNotEqual(view(board), view(board.replace('(at 0 1)', '(at 0 2)')))
         self.assertNotEqual(view(board), view(board.replace('(end 1 2)', '(end 2 2)')))
 

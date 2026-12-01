@@ -29,9 +29,8 @@ quantities. The Order card lists what to buy against this.
 
 ## Orientation preview
 
-Gate G11 of `board/ORDER_PACKAGE_CONTRACT.md`: for each order, the date and
-the owner's result of looking at the assembler's placement preview for every
-polarized or orientation-sensitive part.
+Record the owner's dated Gate G11 results in the `orientation_preview` card
+record. Cite the assembler's placement preview for the sealed archive.
 
 ## Waivers
 

@@ -136,12 +136,30 @@ def _scan_routing_receipts(repo: pathlib.Path) -> dict:
 
 
 def _self_heals(repo: pathlib.Path, since: str | None) -> list[str]:
+    repo = repo.resolve()
     if tool_heal_summary is not None:
-        summary = tool_heal_summary(board_project=repo.resolve(), since=since) or {}
-        if summary.get("run_heals"):
-            return [heal["version"] for heal in summary["run_heals"]]
+        summary = tool_heal_summary(board_project=repo, since=since)
+        if summary is not None:
+            return [heal["version"] for heal in summary.get("run_heals", [])]
     archived = repo.parent / "tool-dev" / "releases"
-    return sorted(p.name for p in archived.iterdir() if p.is_dir()) if archived.is_dir() else []
+    if not archived.is_dir():
+        return []
+    since_at = _parse_iso(since)
+    heals = []
+    for release in sorted(archived.iterdir()):
+        try:
+            meta = json.loads((release / "meta.json").read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("mode") != "heal":
+                continue
+            project = pathlib.Path(meta.get("board_project") or "")
+            if not project.is_absolute() or project.resolve() != repo:
+                continue
+        except (OSError, TypeError, ValueError, RuntimeError):
+            continue
+        started_at = _parse_iso(meta.get("started_at"))
+        if since_at is None or (started_at is not None and started_at >= since_at):
+            heals.append(release.name)
+    return heals
 
 
 def _analyze_friction(records: list[dict], card_s: dict[str, float], repo: pathlib.Path) -> dict:

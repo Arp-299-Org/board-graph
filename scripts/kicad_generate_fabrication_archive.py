@@ -18,8 +18,10 @@ one bundle file that can be checked by content is.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +49,11 @@ _BOARD_HEADER_TAGS = frozenset({
     "version", "generator", "generator_version", "general",
     "paper", "title_block", "layers", "setup", "net",
 })
+_EXPORT_CREATION_DATE = b"2020-01-01T00:00:00+00:00"
+_EXPORT_DATE_LINE = re.compile(
+    rb"^(%TF\.CreationDate,|; #@! TF\.CreationDate,|(?:G04 Created by KiCad|; DRILL file KiCad)[^\r\n]*? date )"
+    rb"[^*\r\n]*", re.MULTILINE,
+)
 
 
 def _node_is_hidden(node: list) -> bool:
@@ -144,6 +151,25 @@ def run(cmd: list[str]) -> None:
         raise SystemExit(f"{cmd[1:3]} failed:\n{result.stdout}\n{result.stderr}")
 
 
+def write_zip_member(archive: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+    info = zipfile.ZipInfo(arcname, date_time=(2020, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+    archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+
+def _reproducible_fabrication_bytes(path: pathlib.Path) -> bytes:
+    data = path.read_bytes()
+    if path.suffix.lower() == ".gbrjob":
+        job = json.loads(data)
+        header = job.get("Header", {})
+        if "CreationDate" in header:
+            header["CreationDate"] = _EXPORT_CREATION_DATE.decode("ascii")
+            return (json.dumps(job, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        return data
+    return _EXPORT_DATE_LINE.sub(lambda match: match[1] + _EXPORT_CREATION_DATE, data)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--board", type=pathlib.Path, required=True)
@@ -180,12 +206,12 @@ def main() -> None:
              "--generate-map", "--map-format", "gerberx2",
              str(board)])
 
-        produced = sorted(p for p in stage.iterdir() if p.is_file())
+        produced = sorted((p for p in stage.iterdir() if p.is_file()), key=lambda p: p.name)
         if not produced:
             raise SystemExit("kicad-cli produced no fabrication files")
-        with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(out_zip, "w") as archive:
             for path in produced:
-                archive.write(path, path.name)
+                write_zip_member(archive, path.name, _reproducible_fabrication_bytes(path))
 
     with zipfile.ZipFile(out_zip) as archive:
         names = sorted(pathlib.PurePosixPath(n).name for n in archive.namelist())

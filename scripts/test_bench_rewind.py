@@ -127,6 +127,32 @@ class BenchRewindTests(unittest.TestCase):
             with closing(sqlite3.connect(backup)) as conn:
                 self.assertEqual(conn.execute("SELECT seq FROM transitions ORDER BY seq").fetchall(), [(1,), (2,), (3,)])
 
+    def test_failed_sqlite_write_restores_main_and_database(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo, db = self._make_repo(root)
+            head = _git(repo, "rev-parse", "HEAD")
+            target = _git(repo, "rev-parse", "HEAD~2")
+            with closing(sqlite3.connect(db)) as conn:
+                original = list(conn.iterdump())
+
+            def fail_after_write(db_path, _target, _removed):
+                self.assertEqual(_git(repo, "rev-parse", "HEAD"), target)
+                with closing(sqlite3.connect(db_path)) as conn, conn:
+                    conn.execute("DELETE FROM transitions WHERE seq > 1")
+                raise sqlite3.OperationalError("injected SQLite write failure")
+
+            with mock.patch.object(bench_rewind, "_truncate_state", side_effect=fail_after_write):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "injected SQLite write failure"):
+                    bench_rewind.rewind_project(repo, to_seq=1, refresh_view=False)
+
+            self.assertEqual(_git(repo, "branch", "--show-current"), "main")
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), head)
+            self.assertEqual(_git(root / "origin.git", "rev-parse", "main"), head)
+            self.assertTrue((repo / "tools" / "board_graph_records" / "03-bom-pass.json").is_file())
+            with closing(sqlite3.connect(db)) as conn:
+                self.assertEqual(list(conn.iterdump()), original)
+
     def test_fork_to_cli_rewinds_only_the_copy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -134,21 +160,30 @@ class BenchRewindTests(unittest.TestCase):
             original = db.read_bytes()
             head = _git(repo, "rev-parse", "HEAD")
             fork = root / "fork"
+            source_origin = root / "origin.git"
+            fork_origin = root / "fork.origin.git"
+            _git(repo, "remote", "set-url", "--push", "origin", str(source_origin))
             output = io.StringIO()
             args = ["--project", str(repo), "--fork-to", str(fork), "--to-seq", "1", "--no-view", "--json"]
             with redirect_stdout(output):
                 self.assertEqual(bench_rewind.main([*args, "--dry-run"]), 0)
             self.assertFalse(fork.exists())
+            self.assertFalse(fork_origin.exists())
 
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(bench_rewind.main(args), 0)
             result = json.loads(output.getvalue())
             self.assertEqual(pathlib.Path(result["repo"]), fork.resolve())
-            self.assertFalse(result["origin_pushed"])
+            self.assertTrue(result["origin_pushed"])
             self.assertEqual(db.read_bytes(), original)
             self.assertEqual(_git(repo, "rev-parse", "HEAD"), head)
-            self.assertEqual(_git(root / "origin.git", "rev-parse", "main"), head)
+            self.assertEqual(_git(source_origin, "rev-parse", "main"), head)
+            self.assertEqual(pathlib.Path(_git(repo, "remote", "get-url", "origin")), source_origin)
+            self.assertEqual(pathlib.Path(_git(fork, "remote", "get-url", "origin")), fork_origin)
+            self.assertEqual(pathlib.Path(_git(fork, "remote", "get-url", "--push", "origin")), fork_origin)
+            self.assertEqual(_git(fork_origin, "rev-parse", "--is-bare-repository"), "true")
+            self.assertEqual(_git(fork_origin, "rev-parse", "HEAD"), result["commit_sha"])
             self.assertEqual(_git(fork, "rev-parse", "HEAD"), result["commit_sha"])
             self.assertNotEqual(result["commit_sha"], head)
             with closing(sqlite3.connect(fork / db.relative_to(repo))) as conn:
@@ -203,31 +238,42 @@ class VerificationInputTests(unittest.TestCase):
         self.board.write_text("(kicad_pcb)\n", encoding="utf-8")
         schematic.write_text("(kicad_sch)\n", encoding="utf-8")
         reports = root / "reports"
-        paths = {"reports": reports, "pcb": self.board, "schematic": schematic}
-        self.desc = SimpleNamespace(path=paths.__getitem__, rel=lambda key: paths[key].relative_to(root).as_posix())
+        self.desc = SimpleNamespace(root=root, path={"reports": reports}.__getitem__)
         self.src = reports / "board_checks"
         self.src.mkdir(parents=True)
         self.dest = reports / "verification" / "checks"
         check = {"check": "DRC", "ok": True, "detail": "zero findings", "report": "drc.json"}
-        self.summary = {"pass": True, "checks": [check.copy()]}
-        self.card_report = {"findings": [], "detail": {"checks": [check.copy()]}, "checked_scope": {
-            f"file:{self.desc.rel(key)}": graph_pack.sha256(paths[key].read_bytes()) for key in ("pcb", "schematic")
-        }}
-        (self.src / "drc.json").write_text('{"violations": []}', encoding="utf-8")
+        drc = b'{"violations": []}'
+        (self.src / "drc.json").write_bytes(drc)
+        self.summary = {
+            "pass": True,
+            "checks": [check],
+            "source_hashes": {
+                "board_sha256": graph_pack.sha256(self.board.read_bytes()),
+                "schematic_sha256": graph_pack.sha256(schematic.read_bytes()),
+                "dru_sha256": "absent",
+                "project_sha256": "absent",
+            },
+            "report_sha256s": {"drc.json": graph_pack.sha256(drc)},
+        }
+        self.card_report = {"findings": []}
 
     def _reuse(self) -> bool:
         (self.src / "summary.json").write_text(json.dumps(self.summary), encoding="utf-8")
         (self.src / "board_checks.json").write_text(json.dumps(self.card_report), encoding="utf-8")
-        return board_verify_prepare._reuse_board_checks(self.desc, self.dest, self.board)
+        with mock.patch.object(board_verify_prepare.run_board_checks, "standing", return_value=("", ["dirty"])):
+            return board_verify_prepare._reuse_board_checks(self.desc, self.dest, self.board)
 
-    def test_verify_reuses_reports_with_lowercase_checked_scope(self) -> None:
+    def test_verify_reuses_reports_with_lowercase_source_hashes(self) -> None:
         self.assertTrue(self._reuse())
         self.assertTrue((self.dest / "drc.json").is_file())
 
     def test_verify_rejects_failed_or_incomplete_summary(self) -> None:
+        valid = self.summary.copy()
         passing = self.summary["checks"]
-        for summary in (None, {"pass": None, "checks": passing}, {"pass": False, "checks": passing},
-                        {"pass": True}, {"pass": True, "checks": []}, {"pass": True, "checks": [{**passing[0], "ok": False}]}):
+        without_checks = {key: value for key, value in valid.items() if key != "checks"}
+        for summary in (None, {**valid, "pass": None}, {**valid, "pass": False}, without_checks,
+                        {**valid, "checks": []}, {**valid, "checks": [{**passing[0], "ok": False}]}):
             with self.subTest(summary=summary):
                 self.summary = summary
                 self.assertFalse(self._reuse())
@@ -239,7 +285,7 @@ class VerificationInputTests(unittest.TestCase):
         self.card_report["findings"] = []
         for missing in ("missing.json", "../unrelated.json"):
             with self.subTest(report=missing):
-                self.card_report["detail"]["checks"][0]["report"] = missing
+                self.summary["checks"][0]["report"] = missing
                 self.assertFalse(self._reuse())
         self.assertFalse(self.dest.exists())
 

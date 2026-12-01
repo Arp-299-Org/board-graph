@@ -41,13 +41,13 @@ def sha256(path: pathlib.Path) -> str:
 
 
 def source_hashes(board: pathlib.Path) -> dict[str, str]:
-    hashes = {"board_sha256": sha256(board)}
-    for key, suffix in (("schematic_sha256", ".kicad_sch"), ("dru_sha256", ".kicad_dru"),
-                        ("project_sha256", ".kicad_pro")):
-        source = board.with_suffix(suffix)
-        if source.is_file():
-            hashes[key] = sha256(source)
-    return hashes
+    sources = {
+        "board_sha256": board,
+        "schematic_sha256": board.with_suffix(".kicad_sch"),
+        "dru_sha256": board.with_suffix(".kicad_dru"),
+        "project_sha256": board.with_suffix(".kicad_pro"),
+    }
+    return {key: sha256(path) if path.is_file() else "absent" for key, path in sources.items()}
 
 
 def load_provenance(reports: pathlib.Path) -> dict:
@@ -123,9 +123,12 @@ def classify(reports: pathlib.Path, board: pathlib.Path) -> dict[str, str]:
         if not isinstance(record, dict):
             verdicts[path.name] = "unknown"
             continue
-        matches = all(record.get(key) == digest for key, digest in current.items())
-        if matches and "report_sha256" in record:
-            matches = sha256(path) == record["report_sha256"]
+        matches = (
+            current["board_sha256"] != "absent"
+            and all(record.get(key, "absent") == digest for key, digest in current.items())
+            and "report_sha256" in record
+            and sha256(path) == record["report_sha256"]
+        )
         verdicts[path.name] = "fresh" if matches else "stale"
     return verdicts
 

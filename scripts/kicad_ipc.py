@@ -91,6 +91,27 @@ def _cli_version(cli_path: pathlib.Path) -> str:
     return result.stdout.strip() or "unknown"
 
 
+@functools.lru_cache(maxsize=16)
+def _hash_cli_binary(path: pathlib.Path, _identity: tuple[int, ...]) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as binary:
+        for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cli_fingerprint(cli_path: pathlib.Path) -> str:
+    binary = kicad_install.KICAD_CLI if cli_path == INVOKE_KICAD_CLI else cli_path
+    try:
+        resolved = binary.resolve(strict=True)
+        stat = resolved.stat()
+        # Nightly upgrades can replace the file at the same path during a process.
+        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return _hash_cli_binary(resolved, identity)
+    except (OSError, RuntimeError):
+        return "unknown"
+
+
 def cached_drc_report(
     project_dir: pathlib.Path,
     board_name: str,
@@ -101,12 +122,14 @@ def cached_drc_report(
 ) -> dict:
     """Run `kicad-cli pcb drc --refill-zones` or return a cached JSON report keyed by inputs SHA-256."""
     project_dir = pathlib.Path(project_dir)
-    version = _cli_version(pathlib.Path(cli_path))
+    cli_path = pathlib.Path(cli_path)
+    version = _cli_version(cli_path)
+    fingerprint = _cli_fingerprint(cli_path)
     drc_flags = ("--format", "json", "--severity-all", "--refill-zones")
     schema_tag = "drc-report-v2"
     hasher = hashlib.sha256()
     hasher.update(f"{cli_path}\0{board_name}\0".encode("utf-8"))
-    hasher.update(json.dumps((version, drc_flags, schema_tag)).encode("utf-8") + b"\0")
+    hasher.update(json.dumps((version, fingerprint, drc_flags, schema_tag)).encode("utf-8") + b"\0")
     for suffix in (".kicad_pro", ".kicad_dru"):
         src = project_dir / f"{board_name}{suffix}"
         hasher.update(suffix.encode("ascii") + b"\0")
