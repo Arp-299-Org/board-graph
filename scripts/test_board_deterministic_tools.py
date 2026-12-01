@@ -695,6 +695,37 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(bri.footprints_view(b1), bri.footprints_view(b2))
         self.assertNotEqual(bri.footprints_view(b1), bri.footprints_view(b3))
 
+    def test_render_board_views_skips_no_pour_without_zones_and_runs_in_parallel(self) -> None:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools" / "kicad"))
+        import render_board_views as rbv
+        no_zone_pcb = self.root / "nz.kicad_pcb"
+        no_zone_pcb.write_text('(kicad_pcb (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (zone (keepout (tracks not_allowed))))\n', encoding="utf-8")
+        out_nz = self.root / "out_nz.kicad_pcb"
+        self.assertFalse(rbv.strip_zones(no_zone_pcb, out_nz))
+        self.assertFalse(out_nz.exists())
+
+        with_zone_pcb = self.root / "wz.kicad_pcb"
+        with_zone_pcb.write_text('(kicad_pcb (layers (0 "F.Cu" signal)) (zone (net 1) (layer "F.Cu")) (zone (keepout (tracks not_allowed))))\n', encoding="utf-8")
+        self.assertTrue(rbv.strip_zones(with_zone_pcb, out_nz))
+        self.assertIn("(keepout", out_nz.read_text(encoding="utf-8"))
+        self.assertNotIn('(net 1)', out_nz.read_text(encoding="utf-8"))
+
+        out_dir = self.root / "renders"
+        out_dir.mkdir()
+        called: list[str] = []
+
+        def fake_layer(board, layers, png):
+            called.append(png.name)
+
+        def fake_cli(*args):
+            called.append(pathlib.Path(args[args.index("--output") + 1]).name)
+
+        with mock.patch.object(rbv, "export_layer_view", side_effect=fake_layer), mock.patch.object(rbv, "cli", side_effect=fake_cli):
+            rbv.render_views(no_zone_pcb, out_dir, quality="basic")
+        self.assertIn("front_copper.png", called)
+        self.assertIn("3d_top.png", called)
+        self.assertNotIn("front_no_pour.png", called)
+
 
 if __name__ == "__main__":
     unittest.main()

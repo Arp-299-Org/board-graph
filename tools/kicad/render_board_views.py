@@ -13,6 +13,7 @@ Python, when it is available), 3d_top.png and 3d_bottom.png.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -127,6 +128,7 @@ def strip_zones(board: pathlib.Path, out: pathlib.Path) -> bool:
     i = 0
     depth = 0
     in_str = False
+    stripped = False
     while i < n:
         ch = text[i]
         if in_str:
@@ -170,6 +172,8 @@ def strip_zones(board: pathlib.Path, out: pathlib.Path) -> bool:
             block = text[start:j]
             if "(keepout" in block:
                 out_parts.append(block)
+            else:
+                stripped = True
             i = j
             continue
         if ch == "(":
@@ -178,6 +182,8 @@ def strip_zones(board: pathlib.Path, out: pathlib.Path) -> bool:
             depth -= 1
         out_parts.append(ch)
         i += 1
+    if not stripped:
+        return False
     out.write_text("".join(out_parts), encoding="utf-8")
     return True
 
@@ -249,29 +255,43 @@ def render_snapshot(board, out, root=None, *, quality="basic"):
                 path.unlink(missing_ok=True)
 
 
-def render_views(board, out, *, quality="high"):
+def render_views(board, out, *, quality="basic"):
     four_layer = '"In1.Cu"' in board.read_text(encoding="utf-8")
+    jobs: list[tuple[pathlib.Path, object]] = []
     for name, layers in VIEWS.items():
         if not four_layer:
             if name.startswith("in"):
                 continue
             if name == "all_copper_stack":
                 layers = "F.Cu,B.Cu,Edge.Cuts"
-        export_layer_view(board, layers, out / f"{name}.png")
-        print("wrote", out / f"{name}.png")
+        png = out / f"{name}.png"
+        jobs.append((png, lambda b=board, ly=layers, p=png: export_layer_view(b, ly, p)))
     nz = out / "_no_zones.kicad_pcb"
-    if strip_zones(board, nz):
+    has_nz = strip_zones(board, nz)
+    if has_nz:
         for name, layers in (("front_no_pour", "F.Cu,Edge.Cuts,F.Fab"), ("back_no_pour", "B.Cu,Edge.Cuts")):
-            export_layer_view(nz, layers, out / f"{name}.png")
-            print("wrote", out / f"{name}.png")
-        nz.unlink()
-        for stray in (nz.with_suffix('.kicad_pro'), nz.with_suffix('.kicad_prl')):
-            if stray.exists():
-                stray.unlink()
+            png = out / f"{name}.png"
+            jobs.append((png, lambda b=nz, ly=layers, p=png: export_layer_view(b, ly, p)))
     for side in ("top", "bottom"):
         png = out / f"3d_{side}.png"
-        cli("pcb", "render", "--side", side, "--zoom", "0.9", "--width", "1600", "--height", "1600", "--quality", quality, "--output", str(png), str(board))
-        print("wrote", png)
+        jobs.append((
+            png,
+            lambda s=side, p=png: cli(
+                "pcb", "render", "--side", s, "--zoom", "0.9", "--width", "1600", "--height", "1600",
+                "--quality", quality, "--output", str(p), str(board),
+            ),
+        ))
+    workers = max(1, min(4, os.cpu_count() or 2))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [(png, pool.submit(fn)) for png, fn in jobs]
+            for png, fut in futures:
+                fut.result()
+                print("wrote", png)
+    finally:
+        if has_nz:
+            for stray in (nz, nz.with_suffix(".kicad_pro"), nz.with_suffix(".kicad_prl")):
+                stray.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
