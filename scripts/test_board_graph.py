@@ -2930,6 +2930,7 @@ class CardScriptTests(unittest.TestCase):
             "NAME.zip: changed since the package was sealed",
             "validation/G10_BOARD_CRITIC_REPORT.md: changed since the package was sealed",
             f"OLD_2026-01-01.zip: in {production}, not in the package manifest (the folder holds only this package)",
+            f"{production}/validation: G10_BOARD_CRITIC_REPORT.md is stamped against another board",
             "G10_BOARD_CRITIC_REPORT.md's first line is not PASS: the independent review (G10) has not passed this "
             "package",
             "NAME-complete-package.zip does not match the checksum in NAME-complete-package.sha256"])
