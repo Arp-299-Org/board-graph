@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import pathlib
 import subprocess
 import sys
@@ -14,7 +15,6 @@ if str(HERE) not in sys.path:
 
 import board_description  # noqa: E402
 import tool_paths  # noqa: E402
-import validate_board  # noqa: E402
 
 if __name__ == "__main__":
     tool_paths.take_argument()
@@ -55,6 +55,19 @@ def _run_tool(script_name: str, args: list[str]) -> None:
         print(done.stdout.strip())
 
 
+def _run_kicad_python(script_rel: str, args: list[str]) -> None:
+    py = os.environ.get("KICAD_IPC_PYTHON") or os.environ.get("KICAD_PYTHON") or sys.executable
+    env = dict(os.environ)
+    if tool_paths.is_external():
+        env[tool_paths.ENV] = str(ROOT)
+    done = subprocess.run([py, "-B", str(TOOL_ROOT / script_rel), *args],
+                          cwd=str(ROOT), env=env, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise SystemExit(f"{script_rel} failed:\n{done.stdout}\n{done.stderr}".strip())
+    if done.stdout.strip():
+        print(done.stdout.strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=pathlib.Path, help="Output folder (default: board/reports/quote_files/provisional)")
@@ -76,11 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_jlc:
         jlc_args = ["--board", str(board), "--production", str(out_dir), "--base-name", base_name]
         for script in ("scripts/kicad_generate_jlc_source_files.py", "scripts/kicad_finalize_jlc_outputs.py"):
-            res = validate_board.kicad_offline(script, *jlc_args)
-            if res.returncode != 0:
-                raise SystemExit(f"{script} failed:\n{res.stdout}\n{res.stderr}".strip())
-            if res.stdout.strip():
-                print(res.stdout.strip())
+            _run_kicad_python(script, jlc_args)
 
     _, sums = write_checksums(out_dir)
     print(f"wrote {sums}")

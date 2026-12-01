@@ -1,6 +1,0 @@
-# Managed by .github/workflows/refresh-kicad-nightly.yml (smoke-gated KiCad 11 nightly base image)
-# kicad_nightly_dpkg=pending-first-refresh
-# kicad_cli_version=10.99.0
-# ipc_requirements_sha256=pending
-# verified_utc=pending
-ghcr.io/arp-299-org/board-graph-kicad-nightly:verified

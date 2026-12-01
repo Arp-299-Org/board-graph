@@ -1,6 +1,0 @@
-{
-  "state_database": "logs/board-graph/state.sqlite3",
-  "graph_page": {
-    "address": "http://127.0.0.1:8000"
-  }
-}

@@ -51,10 +51,22 @@ def read_bom_rows(path: pathlib.Path, bom_rel: str, columns: tuple[str, ...] = B
         return list(reader)
 
 
+def lcsc_field_findings(parts) -> list[str]:
+    """Each footprint's LCSC Part # names the same part as its Supplier Part."""
+    findings: list[str] = []
+    for ref, factory, lcsc, supplier in parts:
+        lcsc, supplier = (lcsc or "").strip(), (supplier or "").strip()
+        if lcsc and supplier and lcsc != supplier:
+            findings.append(f"{ref}: board LCSC Part # {lcsc} differs from Supplier Part {supplier}")
+        elif factory and lcsc and not supplier:
+            findings.append(f"{ref}: factory part has LCSC Part # {lcsc} and no Supplier Part")
+        elif factory and supplier and not lcsc:
+            findings.append(f"{ref}: factory part has Supplier Part {supplier} and no LCSC Part #")
+    return findings
+
+
 def _pcb_mismatches(pcb_path: pathlib.Path, by_ref: dict[str, dict[str, str]]) -> list[str]:
     """Compare fitted schematic fields against saved PCB footprints and LCSC Part #."""
-    import board_graph_actions
-
     pcb = parse(pcb_path.read_text(encoding="utf-8"))
     fps = {prop(fp, "Reference"): fp for fp in children(pcb, "footprint")}
     mismatches: list[str] = []
@@ -77,7 +89,7 @@ def _pcb_mismatches(pcb_path: pathlib.Path, by_ref: dict[str, dict[str, str]]) -
     for ref in sorted(set(by_ref) - board_parts, key=_ref_sort_key):
         mismatches.append(f"{ref}: fitted schematic symbol missing from board or excluded")
     mismatches.extend(
-        board_graph_actions.lcsc_field_findings(
+        lcsc_field_findings(
             (ref, ref in board_parts and "smd" in (child(fp, "attr") or []), prop(fp, "LCSC Part #"), prop(fp, "Supplier Part"))
             for ref, fp in fps.items()
             if ref

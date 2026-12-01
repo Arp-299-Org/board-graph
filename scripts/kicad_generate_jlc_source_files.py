@@ -3,7 +3,7 @@
 
 These name every fitted part, the hand-soldered ones too, and are never uploaded as they are:
 kicad_finalize_jlc_outputs.py writes the factory's SMT-only files from them. Nothing is written while a
-part's LCSC Part # and Supplier Part disagree (board_graph_actions.lcsc_field_findings).
+part's LCSC Part # and Supplier Part disagree (board_bom_export.lcsc_field_findings).
 
 Placement coordinates intentionally use the board's absolute coordinate system.
 The production Gerbers and Excellon files are exported with an absolute origin,
@@ -22,7 +22,7 @@ import math
 import pathlib
 
 import kicad_sexp as sexp
-from board_graph_actions import lcsc_field_findings
+from board_bom_export import lcsc_field_findings
 
 
 def _fp_fields(fp) -> dict[str, str]:

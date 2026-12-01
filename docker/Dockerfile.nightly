@@ -1,9 +1,0 @@
-ARG BASE_IMAGE=ghcr.io/arp-299-org/board-graph-kicad-nightly:verified
-FROM ${BASE_IMAGE}
-
-WORKDIR /opt/board-graph
-COPY . /opt/board-graph
-
-RUN /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/board-graph
-
-CMD ["/opt/board-graph/.venv-kicad-ipc/bin/python", "/opt/board-graph/docker/smoke_headless_ipc.py"]
