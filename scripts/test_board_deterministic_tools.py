@@ -676,6 +676,25 @@ class DeterministicToolsTests(unittest.TestCase):
             mismatches = board_sync_pcb._check_schematic_parity(self.root, fake_invoke, pcb)
         self.assertEqual(mismatches, ["Exclude from simulation differs (Footprint H1)"])
 
+    def test_models_and_footprints_views_ignore_placement_and_nets(self) -> None:
+        import board_review_inputs as bri
+        b1 = (
+            '(kicad_pcb (footprint "lib:R1" (at 10 10) (attr smd) (property "Reference" "R1")'
+            ' (pad "1" smd rect (at 0 0) (size 1 1) (net 1 "A")) (model "a.step")))'
+        )
+        b2 = (
+            '(kicad_pcb (footprint "lib:R1" (at 20 30) (attr smd) (property "Reference" "R1")'
+            ' (pad "1" smd rect (at 0 0) (size 1 1) (net 2 "B")) (model "a.step")))'
+        )
+        b3 = (
+            '(kicad_pcb (footprint "lib:R1" (at 10 10) (attr smd) (property "Reference" "R1")'
+            ' (pad "1" smd rect (at 0 0) (size 2 1) (net 1 "A")) (model "b.step")))'
+        )
+        self.assertEqual(bri.models_view(b1), bri.models_view(b2))
+        self.assertNotEqual(bri.models_view(b1), bri.models_view(b3))
+        self.assertEqual(bri.footprints_view(b1), bri.footprints_view(b2))
+        self.assertNotEqual(bri.footprints_view(b1), bri.footprints_view(b3))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,7 +196,7 @@
       "stage": "schematic",
       "label": "Schematic",
       "who": "agent",
-      "task": "The parts and connections, built from selected in-stock parts and datasheets. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --export-bom` to push the netlist, footprints, fields (`LCSC Part #`), and nets cleanly into `.kicad_pcb` offline (never click KiCad GUI menus with xdotool) and write the grouped BOM CSV (`Refs,Qty,Value,Manufacturer,MPN,Supplier,Supplier Part`). Next's script runs KiCad's ERC. Render pages and run the schematic critic; resolve or decline each finding with a reason. Cite only immutable schematic artifacts in approval evidence. On a new board, end with the rules file, synced PCB, BOM, and schematic exports.",
+      "task": "The parts and connections, built from selected in-stock parts and datasheets. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --export-bom` to push the netlist, footprints, fields (`LCSC Part #`), `exclude_from_sim` flags, and nets cleanly into `.kicad_pcb` offline (it auto-creates `fp-lib-table`, resolves stock KiCad 11 footprints such as `MountingHole:MountingHole_3.2mm_M3`, checks schematic parity immediately, and writes the grouped BOM CSV `Refs,Qty,Value,Manufacturer,MPN,Supplier,Supplier Part`). Next's script runs KiCad's ERC. Render pages and run the schematic critic; resolve or decline each finding with a reason. Cite only immutable schematic artifacts in approval evidence. On a new board, end with the rules file, synced PCB, BOM, and schematic exports.",
       "pass_when": "ERC reports 0 errors and 0 warnings; schematic critic findings are resolved; the pages read cleanly: signal left to right, power up, ground down, net labels instead of long crossing wires.",
       "docs": [
         "board/DECISIONS.md",
@@ -275,7 +275,8 @@
           "datasheets"
         ]
       },
-      "approval_owned": true
+      "approval_owned": true,
+      "unchanged_pass": "models"
     },
     {
       "id": "footprints",
@@ -296,7 +297,8 @@
           "bom"
         ]
       },
-      "approval_owned": true
+      "approval_owned": true,
+      "unchanged_pass": "footprints"
     },
     {
       "id": "placement",

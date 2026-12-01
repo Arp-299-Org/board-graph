@@ -90,3 +90,40 @@ def routing_project(data):
         nets["classes"] = [{k: v for k, v in group.items() if k not in style} for group in nets["classes"]]
     return {"design_settings": design, "net_settings": nets,
             **{key: data.get(key) for key in ("component_class_settings", "tuning_profiles", "text_variables")}}
+
+
+def _strip_ids(item: list) -> list:
+    return [p for p in item if not (isinstance(p, list) and p and p[0] in ("uuid", "tstamp"))]
+
+
+def models_view(text: str) -> str:
+    """Hash footprint 3D model references on the board, ignoring placement and copper."""
+    import hashlib, json, kicad_sexp
+    rows = []
+    for fp in kicad_sexp.children(kicad_sexp.normalize_angles(kicad_sexp.parse(text)), "footprint"):
+        ref = kicad_sexp.prop(fp, "Reference") or ""
+        fp_id = fp[1] if len(fp) > 1 else ""
+        models = [_strip_ids(m) for m in kicad_sexp.children(fp, "model")]
+        rows.append([ref, fp_id, models])
+    return hashlib.sha256(json.dumps(sorted(rows, key=json.dumps), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def footprints_view(text: str) -> str:
+    """Hash footprint library IDs, pads, geometry, and attributes, ignoring placement and nets."""
+    import hashlib, json, kicad_sexp
+    rows = []
+    for fp in kicad_sexp.children(kicad_sexp.normalize_angles(kicad_sexp.parse(text)), "footprint"):
+        ref = kicad_sexp.prop(fp, "Reference") or ""
+        fp_id = fp[1] if len(fp) > 1 else ""
+        attr = kicad_sexp.child(fp, "attr")
+        pads = [
+            [p for p in pad if not (isinstance(p, list) and p and p[0] in ("net", "uuid", "tstamp"))]
+            for pad in kicad_sexp.children(fp, "pad")
+        ]
+        graphics = [
+            _strip_ids(item)
+            for item in fp[2:]
+            if isinstance(item, list) and item and item[0].startswith("fp_")
+        ]
+        rows.append([ref, fp_id, attr, pads, graphics])
+    return hashlib.sha256(json.dumps(sorted(rows, key=json.dumps), ensure_ascii=False).encode("utf-8")).hexdigest()

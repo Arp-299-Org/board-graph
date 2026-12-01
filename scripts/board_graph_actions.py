@@ -192,6 +192,8 @@ VIEWS = {
     "silkscreen": (silkscreen_view, "printed marks, placement, mask and board edge"),
     "purchasing": (purchasing_view, "board part identities, assembly flags, sides and pin types"),
     "placement": (placement_view, "the board edge and footprints' positions, sides and mating geometry"),
+    "models": (board_review_inputs.models_view, "footprints' 3D model references"),
+    "footprints": (board_review_inputs.footprints_view, "footprints' library IDs, pads, geometry, and attributes"),
     "copper_and_silk": (copper_and_silk_view, "the board without its part fields: copper, zones, graphics, text, "
                                               "rule areas and outline"),
 }
