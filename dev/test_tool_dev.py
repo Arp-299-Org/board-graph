@@ -126,7 +126,7 @@ class ToolDevWorkflowTests(unittest.TestCase):
             self.assertNotEqual(fp0["digest"], fp_code["digest"])
 
     def test_live_smoke_refuses_busy_linux_host_and_skips_when_no_ipc_changed(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"BOARD_GRAPH_DEV_LINUX_HOST": "bench@example"}, clear=False):
             root = pathlib.Path(td)
             with mock.patch.object(tool_actions, "check_linux_idle", return_value=(False, "4321 pcbnew demo-board")):
                 res = tool_actions.run_live_smoke(root)
@@ -187,7 +187,7 @@ class ToolDevWorkflowTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-m", "Implement tool change before release metadata bump"], cwd=str(root), check=True, capture_output=True)
             dev("record", "implement", "pass", "--attempt", att_impl, "--by", "agent:lead", "--note", "Implemented", "--evidence", ev_rel)
 
-            # Stub only live_smoke (no Mac SSH in unit tests); keep real run_tool_checks() active!
+            # Stub the headless KiCad smoke to keep the lifecycle test independent of a Linux host.
             actions_file = root / "dev" / "tool_actions.py"
             orig_actions = actions_file.read_text(encoding="utf-8")
             patched = orig_actions + (

@@ -110,11 +110,10 @@ class CodexRoutingTests(unittest.TestCase):
         refused = shell(lay_cmd, '{"ok": false, "status": "pad_entry"}', code=1)
         laid = shell(lay_cmd, '{"ok": true, "status": "laid"}', code=0)
         read_script = shell("sed -n '1,20p' scripts/kicad_lay.py", "#!/usr/bin/env python3")
-        edit = shell(".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 list --net /MOTOR_A", '{"ok": true}')
-        look = shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look", "/tmp/look.png")
-        idle = shell(".venv-kicad-ipc/bin/python scripts/kicad_ipc_status.py", "idle")
+        edit = shell(".venv-kicad-ipc/bin/python scripts/kicad_edit.py --socket ipc:///tmp/h.sock list --net /MOTOR_A", '{"ok": true}')
+        look = shell(".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock", "/tmp/look.png")
         other = shell("date", "Wed Nov 18 17:40:00 MST 2026")
-        self.assertEqual(self.invoke([refused, laid, read_script, edit, look, idle, other, *self.messages()]), (True, "NOTHING"))
+        self.assertEqual(self.invoke([refused, laid, read_script, edit, look, other, *self.messages()]), (True, "NOTHING"))
         self.assertEqual(self.invoke(self.messages()), (True, "NOTHING"))
         usage = routing.tokens(self.log, self.model)
         self.assertTrue(usage["complete"])
@@ -125,7 +124,7 @@ class CodexRoutingTests(unittest.TestCase):
         self.assertEqual((counts["lay"], counts["lay_laid"], counts["lay_refused"]), (2, 1, 1))
         self.assertEqual(counts["lay_by_status"], {"laid": 1, "pad_entry": 1})
         self.assertEqual((counts["edit"], counts["edit_by_verb"]), (1, {"list": 1}))
-        self.assertEqual((counts["look"], counts["mac"], counts["other"]), (1, 1, 2))
+        self.assertEqual((counts["look"], counts["mac"], counts["other"]), (1, 0, 2))
         self.assertTrue(counts["looked_after_edit"])
         self.assertEqual(counts["repeats"], {lay_cmd: 2})
 
@@ -133,8 +132,8 @@ class CodexRoutingTests(unittest.TestCase):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "completed"}}
-        look = shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look", "/tmp/look.png")
-        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
+        look = shell(".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock", "/tmp/look.png")
+        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --socket ipc:///tmp/h.sock route SP1.1 J1.1",
                      '{"ok": true, "status": "laid"}')
         self.assertEqual(self.invoke([look, laid, *self.messages()]), (True, "NOTHING"))
         counts = routing.calls(self.log)
@@ -145,30 +144,27 @@ class CodexRoutingTests(unittest.TestCase):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "completed"}}
-        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
+        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --socket ipc:///tmp/h.sock route SP1.1 J1.1",
                      '{"ok": true, "status": "laid"}')
         chained = shell(
-            "/bin/bash -lc \".venv-kicad-ipc/bin/python scripts/linux_screen.py look 'PCB Editor'; "
-            ".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 list --net /MOTOR_A; "
-            ".venv-kicad-ipc/bin/python scripts/kicad_ipc_status.py\"",
+            "/bin/bash -lc \".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock; "
+            ".venv-kicad-ipc/bin/python scripts/kicad_edit.py --socket ipc:///tmp/h.sock list --net /MOTOR_A\"",
             "/tmp/look.png",
         )
         self.assertEqual(self.invoke([laid, chained, *self.messages()]), (True, "NOTHING"))
         counts = routing.calls(self.log)
-        self.assertEqual((counts["lay_laid"], counts["look"], counts["edit"], counts["mac"]), (1, 1, 1, 1))
+        self.assertEqual((counts["lay_laid"], counts["look"], counts["edit"], counts["mac"]), (1, 1, 1, 0))
         self.assertTrue(counts["looked_after_edit"])
 
-    def test_failed_or_non_editor_look_does_not_count_as_visual_inspection(self):
+    def test_failed_or_empty_look_does_not_count_as_visual_inspection(self):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
             "type": "command_execution", "command": command, "aggregated_output": output,
             "exit_code": code, "status": "failed" if code else "completed"}}
-        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
+        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --socket ipc:///tmp/h.sock route SP1.1 J1.1",
                      '{"ok": true, "status": "laid"}')
         cases = [
-            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look 'PCB Editor'", "ScreenError: locked", code=1),
-            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look 'PCB Editor'", "", code=0),
-            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look Other", "/tmp/look.png\n100 x 100 px of window #9 (Other: Desktop)", code=0),
-            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#9'", "/tmp/look.png\n100 x 100 px of window #9 (Other: Desktop)", code=0),
+            shell(".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock", "error: no socket", code=1),
+            shell(".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock", "", code=0),
         ]
         for bad_look in cases:
             with self.subTest(bad_look=bad_look["item"]["command"]):
@@ -177,26 +173,6 @@ class CodexRoutingTests(unittest.TestCase):
                 counts = routing.calls(self.log)
                 self.assertEqual(counts["look"], 0)
                 self.assertFalse(counts["looked_after_edit"])
-
-    def test_look_checks_assigned_board_title_and_rejects_other_projects_pcb(self):
-        shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
-            "type": "command_execution", "command": command, "aggregated_output": output,
-            "exit_code": code, "status": "completed"}}
-        laid = shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route SP1.1 J1.1",
-                     '{"ok": true, "status": "laid"}')
-        other_board = shell(
-            ".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#99'",
-            "/tmp/look.png\n1200 x 800 px of window #99 (PCB Editor: other_board \u2014 PCB Editor); 1 px = 1.000 points.",
-        )
-        right_board = shell(
-            ".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
-            "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: *motor_board_v1 [Read Only] \u2014 PCB Editor); 1 px = 1.000 points.",
-        )
-        self.assertEqual(self.invoke([laid, other_board, *self.messages()]), (True, "NOTHING"))
-        self.assertFalse(routing.calls(self.log, board_stem="motor_board_v1")["looked_after_edit"])
-        self.log.unlink(missing_ok=True)
-        self.assertEqual(self.invoke([laid, right_board, *self.messages()]), (True, "NOTHING"))
-        self.assertTrue(routing.calls(self.log, board_stem="motor_board_v1")["looked_after_edit"])
 
     def test_ad_hoc_python_wrapper_around_kipy_or_ipc_is_flagged(self):
         shell = lambda command, output="", code=0: {"type": "item.completed", "item": {
@@ -222,8 +198,8 @@ class CodexRoutingTests(unittest.TestCase):
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 route J1.1 J2.1", '{"ok": false, "status": "drc_failed"}', code=1),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_edit.py --pid 21 delete abc && .venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 batch --stdin", '{"ok": true, "verb": "delete", "status": "done"}\n{"ok": true, "status": "laid"}'),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py batch --help; .venv-kicad-ipc/bin/python scripts/kicad_lay.py route --help", "usage: kicad_lay.py batch [-h]"),
-            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
-                  "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: motor [Read Only] \u2014 PCB Editor); 1 px = 1.000 points."),
+            shell(".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock",
+                  "/tmp/look-top.png\n/tmp/look-bottom.png"),
             *self.messages(),
         ]
         self.assertEqual(self.invoke(events), (True, "NOTHING"))
@@ -290,8 +266,8 @@ class CodexRoutingTests(unittest.TestCase):
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 zones", '{"ok": true, "verb": "zones", "status": "ok"}'),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 pour --layer In1.Cu --net GND --board-outline", '{"ok": true, "verb": "pour", "status": "laid"}'),
             shell(".venv-kicad-ipc/bin/python scripts/kicad_lay.py --pid 21 delete-zones z-1", '{"ok": true, "verb": "delete-zones", "status": "deleted"}'),
-            shell(".venv-kicad-ipc/bin/python scripts/linux_screen.py look '#21'",
-                  "/tmp/look.png\n1200 x 800 px of window #21 (PCB Editor: motor [Read Only] \u2014 PCB Editor); 1 px = 1.000 points."),
+            shell(".venv-kicad-ipc/bin/python scripts/kicad_render_look.py --socket ipc:///tmp/h.sock",
+                  "/tmp/look-top.png\n/tmp/look-bottom.png"),
             *self.messages(),
         ]
         self.assertEqual(self.invoke(events_edit), (True, "NOTHING"))
@@ -441,16 +417,16 @@ class V28TelemetryTests(unittest.TestCase):
 class V281AuditAndVerbTests(unittest.TestCase):
     def test_edit_verb_ignores_truncation_ellipses_and_refused_lay_keeps_looked_after_edit(self) -> None:
         look_ok = (
-            "python3 scripts/linux_screen.py look \"PCB Editor\"",
-            "/tmp/look.png\n1200 x 800 px of window #10 (PCB Editor: base \u2014 PCB Editor); 1 px = 1.000 points.",
+            "python3 scripts/kicad_render_look.py --socket ipc:///tmp/h.sock",
+            "/tmp/look-top.png\n/tmp/look-bottom.png",
             0,
             "completed",
             0.3,
         )
         entries = [
-            ("python3 scripts/kicad_lay.py --pid 10 batch --json '{}'", json.dumps({"status": "laid", "verb": "batch"}), 0, "completed", 1.2),
+            ("python3 scripts/kicad_lay.py --socket ipc:///tmp/h.sock batch --json '{}'", json.dumps({"status": "laid", "verb": "batch"}), 0, "completed", 1.2),
             look_ok,
-            ("python3 scripts/linux_screen.py look \"PCB Editor\"; python3 scripts/kicad_edit.py \u2026", "/tmp/look.png", 0, "completed", 0.4),
+            ("python3 scripts/kicad_render_look.py --socket ipc:///tmp/h.sock; python3 scripts/kicad_edit.py \u2026", "/tmp/look.png", 0, "completed", 0.4),
             ("python3 scripts/kicad_edit.py --pid 10\u2026", "{}", 0, "completed", 0.2),
             ("python3 scripts/kicad_lay.py --pid 10 batch --stdin", json.dumps({"status": "obstacle_collision", "reason": "hits via"}), 1, "failed", 0.2),
             ("python3 scripts/kicad_lay.py --pid 10 \u2026", json.dumps({"status": "bad_request", "reason": "bad"}), 1, "failed", 0.1),
@@ -471,8 +447,8 @@ class V281AuditAndVerbTests(unittest.TestCase):
 
     def test_chained_lay_orders_and_short_circuits_track_each_subcommand(self) -> None:
         look_ok = (
-            'python3 scripts/linux_screen.py look "PCB Editor"',
-            "/tmp/look.png\n1200 x 800 px of window #10 (PCB Editor: base \u2014 PCB Editor); 1 px = 1.000 points.",
+            "python3 scripts/kicad_render_look.py --socket ipc:///tmp/h.sock",
+            "/tmp/look-top.png\n/tmp/look-bottom.png",
             0,
             "completed",
             0.2,

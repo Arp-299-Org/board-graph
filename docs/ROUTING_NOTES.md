@@ -89,7 +89,7 @@ startup so IPC chunks need no discovery calls before planning.
 with its track ends, move a text) and never creates copper.
 
 `scripts/editor_step.py` runs one task, or a folder of tasks one step each, in
-one open editor inside Linux Xvfb, on a disposable copy outside the
+headless KiCad 11 `api-server`, on a disposable copy outside the
 checkout; its docstring has the usage and how a step passes. On the Routing
 batch card the lead does not run it by hand:
 `scripts/routing_run.py` runs a committed folder of tasks through it, adopts
@@ -97,7 +97,7 @@ the board only when tracks, arcs and vias alone changed, and records the
 outcome with the step lines and tokens.
 
 Not finished in the tool: no agreed measure of a better route. `Mode: ipc`
-runs on Linux + `Xvfb` inside Docker or GCE VMs.
+runs on headless Linux KiCad 11 `api-server` inside Docker or GCE VMs.
 
 ## This project
 

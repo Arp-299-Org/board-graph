@@ -2,6 +2,7 @@
 """Repo-local wrapper around scripts/board_graph.py for the tool's own dev/release workflow."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 import pathlib
@@ -108,12 +109,18 @@ def cmd_cycle(
                 )
     records_path.mkdir(parents=True, exist_ok=True)
     CURRENT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    meta: dict[str, object] = {"version": version, "mode": mode}
+    meta: dict[str, object] = {
+        "version": version,
+        "mode": mode,
+        "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
     if from_card:
         meta["from_card"] = from_card
     if board_project:
         meta["board_project"] = board_project
-    CURRENT_FILE.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    meta_text = json.dumps(meta, indent=2) + "\n"
+    CURRENT_FILE.write_text(meta_text, encoding="utf-8")
+    (folder / "meta.json").write_text(meta_text, encoding="utf-8")
     done = _run_bg(["where"], state_path=state_path, records_path=records_path)
     return done.returncode
 

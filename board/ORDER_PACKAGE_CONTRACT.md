@@ -54,7 +54,7 @@ this comparison as approval to change the production BOM or CPL.
 | G8 | Fabrication archive: every copper layer the board has, in stack order (front, any inner layers, back), front and back mask, silk and paste, Edge.Cuts, plated and non-plated drills. The tool's scripts read the copper layers from the saved board | all present, listed in the manifest |
 | G9 | Freshness: every report in G1 to G6 stamped against the SHA-256 of the packaged board; the netlist derives from that board | `kicad_report_freshness.py check`: all fresh |
 | G10 | Independent review of the package: reproduces G1 to G9 from the files in the package, not from the reports | pass |
-| G11 | The owner's eyes: the assembler's placement preview for every polarized or orientation-sensitive part, written in `board/DECISIONS.md` with the date | written by the owner |
+| G11 | The owner's eyes: the assembler's placement preview for every polarized or orientation-sensitive part, recorded in the dedicated `orientation_preview` receipt/record bound to the sealed package archive and supplier preview | recorded by the owner |
 | G12 | No stale export: the production folder holds only this package | true |
 
 Any special factory process (paste deposition, fixtures, plated-slot

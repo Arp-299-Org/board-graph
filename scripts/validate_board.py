@@ -60,6 +60,7 @@ from invoke_kicad_cli import run_kicad_cli  # noqa: E402
 import board_copper_origin  # noqa: E402
 import board_description  # noqa: E402
 import boards  # noqa: E402
+import kicad_report_freshness  # noqa: E402
 import routing_evidence  # noqa: E402
 
 # What the checks read besides the board's own files.
@@ -107,7 +108,7 @@ def run(command: list[str]) -> subprocess.CompletedProcess[str]:
 _PREFLIGHT_LOCK = threading.Lock()
 _PREFLIGHT_CACHE: set[tuple[str, str]] = set()
 _PRERELEASE_RE = re.compile(r"(?:^|[._-])(rc|alpha|beta|dev|pre)(?:\d*|[._+-]|$)", re.IGNORECASE)
-_MIN_KICAD = (10, 0, 8)
+_MIN_KICAD = (10, 99, 0)
 
 
 def _resolve_offline_script(script: str) -> pathlib.Path:
@@ -178,28 +179,24 @@ def _ensure_offline_preflight(kicad_python: str) -> None:
     with _PREFLIGHT_LOCK:
         if cache_key in _PREFLIGHT_CACHE:
             return
-        probe = run([
-            kicad_python, "-c",
-            "import pcbnew,sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}|{pcbnew.GetBuildVersion()}')",
-        ])
+        cli = str(kicad_install.KICAD_CLI)
+        probe = run([cli, "--version"])
         if probe.returncode != 0:
-            raise ValueError(f"KiCad Python could not import pcbnew: {(probe.stdout + probe.stderr).strip()}")
-        parts = probe.stdout.strip().split("|")
-        pattern = r"^(\d+\.\d+\.\d+)(?:[+-].*)?$" if sys.platform.startswith("linux") else r"^(\d+\.\d+\.\d+)$"
-        match = re.match(pattern, parts[1]) if len(parts) == 2 else None
-        if not match or _PRERELEASE_RE.search(parts[1]):
-            raise ValueError(f"Expected KiCad's Python and a stable pcbnew release (X.Y.Z); got '{probe.stdout.strip()}'.")
+            raise ValueError(f"kicad-cli failed --version: {(probe.stdout + probe.stderr).strip()}")
+        match = re.match(r"^(\d+\.\d+\.\d+)", probe.stdout.strip())
+        if not match:
+            raise ValueError(f"Unreadable kicad-cli version: '{probe.stdout.strip()}'.")
         ver = tuple(int(p) for p in match.group(1).split("."))
-        if ver[:2] != _MIN_KICAD[:2] or ver < _MIN_KICAD:
+        if ver < _MIN_KICAD:
             raise ValueError(f"KiCad {match.group(1)} does not satisfy minimum {_MIN_KICAD}.")
         _PREFLIGHT_CACHE.add(cache_key)
 
 
 def kicad_offline(script: str, *script_args: object) -> subprocess.CompletedProcess[str]:
-    """Run a registered Offline pcbnew script directly on KiCad's Python after once-per-process preflight."""
+    """Run a registered Offline script on the configured Python after preflight."""
     try:
         script_path = _resolve_offline_script(script)
-        kicad_python = os.environ.get("KICAD_PYTHON") or str(kicad_install.KICAD_PYTHON)
+        kicad_python = os.environ.get("KICAD_IPC_PYTHON") or os.environ.get("KICAD_PYTHON") or sys.executable
         _ensure_offline_preflight(kicad_python)
     except (OSError, ValueError) as error:
         return subprocess.CompletedProcess([], 1, stdout="", stderr=str(error))
@@ -563,12 +560,16 @@ def board_inputs_changed(base_commit: str | None) -> bool:
 
 def placements(board_text: str) -> dict[str, str]:
     """Each footprint's reference and position, as the saved board writes them."""
+    import kicad_sexp
+
     found = {}
-    for block in re.split(r"(?m)^\s*\(footprint ", board_text)[1:]:
-        at = re.search(r"\(at ([^)]+)\)", block)
-        reference = re.search(r'\(property "Reference" "([^"]+)"', block)
-        if at and reference:
-            found[reference.group(1)] = at.group(1)
+    wrapped = board_text if board_text.lstrip().startswith("(kicad_pcb") else f"(kicad_pcb\n{board_text}\n)"
+    root = kicad_sexp.parse(wrapped)
+    for fp in kicad_sexp.children(root, "footprint"):
+        ref = kicad_sexp.prop(fp, "Reference")
+        at = kicad_sexp.child(fp, "at")
+        if ref and at and len(at) >= 3:
+            found[str(ref)] = " ".join(str(tok) for tok in at[1:])
     return found
 
 
@@ -674,6 +675,9 @@ def main() -> int:
         use(board_description.load(args.board_description))
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    sources = kicad_report_freshness.source_hashes(BOARD)
+    val_inputs = kicad_report_freshness.validation_inputs(DESCRIPTION, board_path=BOARD, tool_root=TOOL_ROOT)
+    val_sha = kicad_report_freshness.validation_digest(val_inputs)
 
     results = []
     base_commit = merge_base(args.base) if args.base else None
@@ -682,13 +686,24 @@ def main() -> int:
     else:
         results.extend(_run_board_checks(out, args.base, base_commit))
 
+    if sources != kicad_report_freshness.source_hashes(BOARD) or val_inputs != kicad_report_freshness.validation_inputs(DESCRIPTION, board_path=BOARD, tool_root=TOOL_ROOT):
+        results.append(result("Board checks", False, "design sources changed during validation"))
     passed = all(item["ok"] for item in results)
-    (out / "summary.json").write_text(json.dumps({"pass": passed, "checks": results}, indent=2) + "\n",
-                                      encoding="utf-8")
     lines = [f"## Board checks: {'pass' if passed else 'FAIL'}", "", "| Check | Result | Detail |", "|---|---|---|"]
     lines += [f"| {item['check']} | {'inherited' if item.get('inherited') else 'pass' if item['ok'] else 'FAIL'} | {item['detail']} |"
               for item in results]
     (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    names = {item["report"] for item in results if item["report"]} | {"summary.md"}
+    summary = {
+        "pass": passed,
+        "checks": results,
+        "source_hashes": sources,
+        "validation_inputs": val_inputs,
+        "validation_sha256": val_sha,
+        "report_sha256s": {name: kicad_report_freshness.sha256(out / name)
+                           for name in sorted(names) if (out / name).is_file()},
+    }
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return 0 if passed else 1
 

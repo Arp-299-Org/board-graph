@@ -25,7 +25,7 @@ ROUTE_QUALITY_SUMMARY = (
     "When `Pad exits: centered` is set, cross each facing short edge at its center within 0.02 mm offset and 1 deg perpendicular."
 )
 
-PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Linux VM (pid {pid}) — do not probe status at startup.
+PROMPT = """{board} is open, idle and verified ready in headless KiCad IPC ({socket}) — do not probe status at startup.
 
 {task}
 
@@ -41,7 +41,7 @@ You have no general shell here, whatever the recipe says. You can read files, an
 
 At {deadline}, leave KiCad idle and return for inspection. Check the time with date. Do not start another edit after the handoff time.
 
-Before you stop, look at what you did with `linux_screen.py look`, and fix what is plainly wrong, such as a needless detour or corner, or a track that now bends badly. The script then runs the design check, route quality and the electrical audit, and another agent reviews the result.{board_context}{recipe}"""
+Before you stop, look at what you did with `kicad_render_look.py --socket {socket}`, and fix what is plainly wrong, such as a needless detour or corner, or a track that now bends badly. The script then runs the design check, route quality and the electrical audit, and another agent reviews the result.{board_context}{recipe}"""
 
 RECIPE_TAIL = """
 
@@ -53,7 +53,7 @@ BACK = """{what}
 
 It is {now}. In {seconds} seconds, at {deadline}, finish and return with KiCad idle.
 
-Keep going. Inspect the geometry brief and exact `kicad_lay.py` failure details, adjust your `"steps"` waypoints, layer, or via positions, and re-check with `linux_screen.py look`."""
+Keep going. Inspect the geometry brief and exact `kicad_lay.py` failure details, adjust your `"steps"` waypoints, layer, or via positions, and re-check with `kicad_render_look.py --socket {socket}`."""
 
 REVIEW = """A routing agent changed {board} in KiCad. Its task: {task}
 
@@ -76,7 +76,7 @@ An earlier review of this step found these, word for word, and the agent was sen
 Check each one in the pictures and the table: it names its places and nets. Answer each first, one line each with its number: FIXED 1: what you see now, or STILL OPEN 1: what you see. One you do not call FIXED stays open. Do not repeat one as a new finding.
 """
 
-CODEX_PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Linux VM (pid {pid}) — do not call kicad_ipc_status.py at startup.
+CODEX_PROMPT = """{board} is open, idle and verified ready in headless KiCad IPC ({socket}).
 
 {task}
 
@@ -85,14 +85,13 @@ The board file is locked. The only way to change the board is in that open edito
 
 Use the right tool for each job:
 {copper_tools}
-- Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --pid {pid}` (`list`, `delete`, `move-via`). It never creates copper.
-- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` and call `view_image` on the PNG it prints. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `linux_screen.py look` after your last edit is sent back.
+- Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --socket {socket}` (`list`, `delete`, `move-via`). It never creates copper.
+- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/kicad_render_look.py --socket {socket}` and call `view_image` on the PNG it prints. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `kicad_render_look.py --socket {socket}` after your last edit is sent back.
 {screen_gui_line}
-- KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` before handoff if you are recovering from a busy error.
 
 At {deadline}, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
 
-GEMINI_PROMPT = """{board} is open, idle and verified ready in the real PCB Editor on this Linux VM (pid {pid}) — do not call kicad_ipc_status.py at startup.
+GEMINI_PROMPT = """{board} is open, idle and verified ready in headless KiCad IPC ({socket}).
 
 {task}
 
@@ -101,16 +100,15 @@ The board file is locked. The only way to change the board is in that open edito
 
 Use the right tool for each job:
 {copper_tools}
-- Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --pid {pid}` (`list`, `delete`, `move-via`). It never creates copper.
-- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` and inspect the PNG it prints using `read_file`. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `linux_screen.py look` after your last edit is sent back.
-- Pass `BypassSandbox: true` when calling `run_command` to reach live KiCad IPC or X11 windows.
+- Exact copper edits where needed: `{python} {scripts_prefix}/kicad_edit.py --socket {socket}` (`list`, `delete`, `move-via`). It never creates copper.
+- Visual inspection (REQUIRED after routing/editing): run `{python} {scripts_prefix}/kicad_render_look.py --socket {socket}` and inspect the PNG it prints using `read_file`. Fix anything that looks wrong (bad pad entry, needless detour, overhang, crowded neighbor) before returning, and briefly state what you saw in the image. A pass without a `kicad_render_look.py --socket {socket}` after your last edit is sent back.
+- Pass `BypassSandbox: true` when calling `run_command` to reach live KiCad IPC.
 {screen_gui_line}
-- KiCad is already ready on startup, and `kicad_lay.py` leaves KiCad idle; only run `{python} {scripts_prefix}/kicad_ipc_status.py` before handoff if you are recovering from a busy error.
 
 At {deadline}, leave KiCad idle and return for inspection. Do not start another edit after the handoff time.{board_context}{recipe}"""
 
 LOOK_ONLY_RETRY_PROMPT = (
-    "The editor already holds your completed edits on `{path}` (PID {pid}).\n"
+    "The editor already holds your completed edits on `{path}` ({socket}).\n"
     "{what}\n"
     "Do NOT re-route or make copper changes unless your visual inspection reveals a real defect."
 )
@@ -139,16 +137,17 @@ def allowed_tools(mode: str, *, python: str | None = None, scripts_prefix: str |
         "Bash(date:*)",
         f"Bash({py} {sp}/kicad_edit.py:*)",
         f"Bash({py} {sp}/kicad_lay.py:*)",
-        f"Bash({py} {sp}/linux_screen.py look:*)",
-        f"Bash({py} {sp}/linux_screen.py windows:*)",
+        f"Bash({py} {sp}/kicad_render_look.py:*)",
     ]
 
 
-def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bool = False) -> str:
+def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bool = False, socket: str | None = None) -> str:
+    del pid
     centered_prop = '"centered_exits":true,' if centered else ""
+    target_flag = f"--socket {socket}" if socket else "--socket $KICAD_API_SOCKET"
     return (
         "  IPC batch syntax (NEVER call write_file or create scratch JSON files; pass specs inline with `--json` or heredoc `--stdin`):\n"
-        f"  `{python} {scripts_prefix}/kicad_lay.py --pid {pid} batch --stdin <<'EOF'\n"
+        f"  `{python} {scripts_prefix}/kicad_lay.py {target_flag} batch --stdin <<'EOF'\n"
         f'  {{"width":0.5,"via_diameter":0.6,"via_drill":0.3,{centered_prop}"routes":[\n'
         '    {"from":"J1.1","to":"J2.1","net":"/N","layer":"F.Cu","steps":[[10.0,20.0],{"via":[15.0,20.0],"layer":"B.Cu"}]},\n'
         '    {"from":"C1.2","to_via":[12.5,18.0],"pour_layer":"In1.Cu","net":"GND","layer":"F.Cu"},\n'
@@ -160,7 +159,7 @@ def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bo
         'instead of putting coordinates in `"from"` or `"to"`. '
         'Use `"to_via": [x, y]` (optional `"pour_layer": "In1.Cu"`) to connect a pad into a filled same-net copper pour without fake inner-layer tie tracks. '
         'Only set `"centered_exits": true` when `Pad exits: centered` is required (pass an initial waypoint in `"steps"` when stacked IC pins share an X or Y column).\n'
-        f"  For copper pours (`Pour:` tasks): `{python} {scripts_prefix}/kicad_lay.py --pid {pid} zones` inspects existing zones and "
+        f"  For copper pours (`Pour:` tasks): `{python} {scripts_prefix}/kicad_lay.py {target_flag} zones` inspects existing zones and "
         "`Edge.Cuts`; `pour --net GND --layer In1.Cu --board-outline --inset 0.3 --connect thermal --thermal-gap 0.25 --thermal-bridge 0.25 --replace` "
         "lays/replaces one plane (`delete-zones ID ...` removes unlocked copper pours; never delete or alter rule areas); "
         "`batch` also accepts `\"pours\":[...]` and standalone stitching `\"vias\":[{\"at\":[x,y],\"net\":\"GND\"}]`.\n"
@@ -174,17 +173,19 @@ def _ipc_cheat_sheet(python: str, scripts_prefix: str, pid: int, *, centered: bo
     )
 
 
-def mode_guidance(mode: str, python: str, scripts_prefix: str, pid: int, *, centered: bool = False) -> str:
+def mode_guidance(mode: str, python: str, scripts_prefix: str, pid: int, *, centered: bool = False, socket: str | None = None) -> str:
+    target_flag = f"--socket {socket}" if socket else "--socket $KICAD_API_SOCKET"
+    look_hint = f"`{python} {scripts_prefix}/kicad_render_look.py {target_flag}`"
     return (
         f"- Routing mode is `ipc` (checked atomic IPC only). Lay clean 45-degree copper chunks atomically with "
-        f"`{python} {scripts_prefix}/kicad_lay.py --pid {pid} batch --json '...'` or `--stdin <<'EOF' ... EOF` (or `route ...`). "
+        f"`{python} {scripts_prefix}/kicad_lay.py {target_flag} batch --json '...'` or `--stdin <<'EOF' ... EOF` (or `route ...`). "
         "NEVER call `write_file` or write scratch JSON files (`--file`), NEVER write temporary Python wrapper scripts, "
         "never call `create_items` directly, and never edit `.kicad_pcb` directly. For visual inspection use "
-        f"`{python} {scripts_prefix}/linux_screen.py look \"PCB Editor\"` and `linux_screen.py windows`. "
+        f"{look_hint}. "
         "If `kicad_lay.py` refuses a batch (`obstacle_collision`, `route_quality`, or DRC), read the exact collision/coordinates, "
         "adjust your `\"steps\"` waypoints, layer, or via positions, and retry within your time window; "
         "only stop for `needs_lead` if no legal path exists after adjusting geometry or if the tool itself crashes.\n"
-        f"{_ipc_cheat_sheet(python, scripts_prefix, pid, centered=centered)}\n"
+        f"{_ipc_cheat_sheet(python, scripts_prefix, pid, centered=centered, socket=socket)}\n"
         f"  {ROUTE_QUALITY_SUMMARY}"
     )
 
@@ -254,12 +255,11 @@ def review_reading() -> dict:
     return {"read": read, "nets": nets}
 
 
-def _screen_prompt_lines(mode: str, python: str, scripts_prefix: str) -> tuple[str, str]:
-    managed = (
-        f'- Viewport inspection when needed (`{python} {scripts_prefix}/linux_screen.py look "PCB Editor"` is required after your last edit; '
-        f'`{python} {scripts_prefix}/linux_screen.py windows` lists open windows).'
-    )
-    legacy = f'{python} {scripts_prefix}/linux_screen.py look or windows'
+def _screen_prompt_lines(mode: str, python: str, scripts_prefix: str, *, socket: str | None = None) -> tuple[str, str]:
+    del mode
+    sock = socket or "$KICAD_API_SOCKET"
+    managed = f"- Headless visual inspection (required after your last edit): `{python} {scripts_prefix}/kicad_render_look.py --socket {sock}`."
+    legacy = f"{python} {scripts_prefix}/kicad_render_look.py --socket {sock}"
     return managed, legacy
 
 
@@ -280,23 +280,26 @@ def format_operator_prompt(
     board_ctx_block: str,
     start_pictures: list,
     recipe_str: str,
+    socket: str | None = None,
 ) -> str:
     """Format the initial operator prompt for codex, gemini, or legacy Claude."""
+    del pid
+    sock = socket or "$KICAD_API_SOCKET"
     if provider == "codex":
         return CODEX_PROMPT.format(
-            board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
+            board=board, socket=sock, python=python, scripts_prefix=scripts_prefix,
             copper_tools=copper_tools, screen_gui_line=screen_gui_line,
             task=task, deadline=deadline_str, board_context=board_ctx_block, recipe=recipe_str,
         )
     if provider == "gemini":
         return GEMINI_PROMPT.format(
-            board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
+            board=board, socket=sock, python=python, scripts_prefix=scripts_prefix,
             copper_tools=copper_tools, screen_gui_line=screen_gui_line,
             task=task, deadline=deadline_str, board_context=board_ctx_block, recipe=recipe_str,
             start_pictures=", ".join(str(p.resolve()) for p in start_pictures),
         )
     return PROMPT.format(
-        board=board, pid=pid, python=python, scripts_prefix=scripts_prefix,
+        board=board, socket=sock, python=python, scripts_prefix=scripts_prefix,
         copper_tools=copper_tools, screen_legacy_line=screen_legacy_line,
         task=task, now=now_str, deadline=deadline_str,
         minutes=minutes, board_context=board_ctx_block, recipe=recipe_str,

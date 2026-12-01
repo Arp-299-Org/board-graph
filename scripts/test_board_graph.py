@@ -2710,7 +2710,14 @@ class CardScriptTests(unittest.TestCase):
         """Stamp the named reports in `folder` against the board and schematic as they are now."""
         import kicad_report_freshness
         board = self.root / board_graph_actions.BOARD
-        stamps = {name: dict(kicad_report_freshness.source_hashes(board), board=board.name) for name in names}
+        stamps = {
+            name: dict(
+                kicad_report_freshness.source_hashes(board),
+                board=board.name,
+                report_sha256=kicad_report_freshness.sha256(self.root / folder / name),
+            )
+            for name in names
+        }
         self.write(f"{folder}/provenance.json", stamps)
 
     # ERC
@@ -2923,6 +2930,7 @@ class CardScriptTests(unittest.TestCase):
             "NAME.zip: changed since the package was sealed",
             "validation/G10_BOARD_CRITIC_REPORT.md: changed since the package was sealed",
             f"OLD_2026-01-01.zip: in {production}, not in the package manifest (the folder holds only this package)",
+            f"{production}/validation: G10_BOARD_CRITIC_REPORT.md is stamped against another board",
             "G10_BOARD_CRITIC_REPORT.md's first line is not PASS: the independent review (G10) has not passed this "
             "package",
             "NAME-complete-package.zip does not match the checksum in NAME-complete-package.sha256"])
@@ -3243,7 +3251,7 @@ class ViewTests(unittest.TestCase):
 
     def test_the_graph_names_views_that_exist(self):
         named = {node.get("unchanged_pass") for node in Graph().data["nodes"] if node.get("unchanged_pass")}
-        self.assertEqual(named, {"placement", "copper_and_silk"})
+        self.assertEqual(named, {"placement", "copper_and_silk", "models", "footprints"})
         self.assertEqual(named - set(board_graph_actions.VIEWS), set())
 
     def test_kicad10_first_save_normalizations_preserve_placement_and_purchasing_views(self):

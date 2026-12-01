@@ -467,7 +467,7 @@ class ExternalRoutingAndServeTests(unittest.TestCase):
                          "input": {"command": f".venv-kicad-ipc/bin/python {ext}/kicad_lay.py --pid 1 route R1.1 R2.1"}},
                         {"type": "tool_result", "tool_use_id": "1", "content": '{"status":"laid"}'},
                         {"type": "tool_use", "id": "2", "name": "Bash",
-                         "input": {"command": f".venv-kicad-ipc/bin/python {ext}/linux_screen.py look"}},
+                         "input": {"command": f".venv-kicad-ipc/bin/python {ext}/kicad_render_look.py --socket ipc:///tmp/h.sock"}},
                         {"type": "tool_result", "tool_use_id": "2", "content": "/tmp/look.png"},
                     ]
                 }
@@ -477,9 +477,9 @@ class ExternalRoutingAndServeTests(unittest.TestCase):
         self.assertEqual((found["lay"], found["lay_laid"], found["look"], found["other"]), (1, 1, 1, 0))
 
         codex_found = routing_codex.audit_commands([
-            (f"/opt/board-graph/.venv-kicad-ipc/bin/python {ext}/kicad_lay.py --pid 1 route R1.1 R2.1",
+            (f"/opt/board-graph/.venv-kicad-ipc/bin/python {ext}/kicad_lay.py --socket ipc:///tmp/h.sock route R1.1 R2.1",
              '{"status":"laid"}', 0, "completed"),
-            (f"/opt/board-graph/.venv-kicad-ipc/bin/python {ext}/linux_screen.py look \"PCB Editor\"",
+            (f"/opt/board-graph/.venv-kicad-ipc/bin/python {ext}/kicad_render_look.py --socket ipc:///tmp/h.sock",
              "/tmp/look.png", 0, "completed"),
         ], board_stem="demo")
         self.assertTrue(codex_found["looked_after_edit"])

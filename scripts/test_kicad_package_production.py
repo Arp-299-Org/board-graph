@@ -2,6 +2,8 @@
 board checks' reports by the names the checks write."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import pathlib
 import re
@@ -11,6 +13,7 @@ import tempfile
 import types
 import unittest
 import zipfile
+from unittest import mock
 
 # Fixture board description and machine settings, read at import so every checkout derives the same names.
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
@@ -78,6 +81,76 @@ def board_text(inner):
             ' (segment (start 2 2) (end 10 2) (width 0.25) (layer "F.Cu") (net 0))\n)\n')
 
 
+class ReproducibleZipTests(unittest.TestCase):
+    def assert_zip_metadata(self, path, names):
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(archive.namelist(), names)
+            for member in archive.infolist():
+                self.assertEqual(member.date_time, (2020, 1, 1, 0, 0, 0))
+                self.assertEqual(member.create_system, 3)
+                self.assertEqual(member.external_attr >> 16, 0o100644)
+                self.assertEqual(member.compress_type, zipfile.ZIP_DEFLATED)
+
+    def test_fabrication_exports_are_identical_across_export_times(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            board = root / "board.kicad_pcb"
+            board.write_text(board_text(0), encoding="utf-8")
+
+            def export_zip(day, mtime):
+                production = root / f"production-{day}"
+                date = f"2026-11-{day}T12:34:56+00:00"
+
+                def fake_cli(command):
+                    output = pathlib.Path(command[command.index("--output") + 1])
+                    if command[3] == "ipcd356":
+                        output.write_bytes(b"end netlist\n")
+                        return
+                    members = {
+                        "gerbers": {
+                            "board.gtl": f"G04 Created by KiCad date {date}*\n%TF.CreationDate,{date}*%\nM02*\n",
+                            "board.gbrjob": '{"Header":{"CreationDate":"' + date + '"},"FilesAttributes":[]}',
+                        },
+                        "drill": {"board.drl": f"; DRILL file KiCad 11 date {date}\n; #@! TF.CreationDate,{date}\nM30\n"},
+                    }
+                    for name, content in members[command[3]].items():
+                        path = output / name
+                        path.write_bytes(content.encode("ascii"))
+                        os.utime(path, (mtime, mtime))
+
+                argv = ["fabrication", "--board", str(board), "--production", str(production), "--base-name", "board"]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(fabrication, "run", fake_cli):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        fabrication.main()
+                return production / "board.zip"
+
+            first = export_zip(19, 1600000000)
+            second = export_zip(20, 1700000000)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            self.assert_zip_metadata(first, ["board.drl", "board.gbrjob", "board.gtl"])
+            with zipfile.ZipFile(first) as archive:
+                self.assertEqual(archive.read("board.gtl").splitlines()[-1], b"M02*")
+                self.assertEqual(archive.read("board.drl").splitlines()[-1], b"M30")
+
+    def test_production_zip_ignores_file_order_and_mtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            production = root / "production"
+            nested = production / "validation"
+            nested.mkdir(parents=True)
+            files = [nested / "report.json", production / "bom.csv"]
+            for path in files:
+                path.write_bytes(b"same snapshot\n")
+                os.utime(path, (1600000000, 1600000000))
+            first, second = root / "first.zip", root / "second.zip"
+            packager._write_package_zip(first, production, files)
+            for path in files:
+                os.utime(path, (1700000000, 1700000000))
+            packager._write_package_zip(second, production, files[::-1])
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            self.assert_zip_metadata(first, ["bom.csv", "validation/report.json"])
+
+
 class CopperLayerTests(unittest.TestCase):
     """The fabrication archive's copper layers are the board's own, two, four or more, and the generator, the
     assembly check and the packager all take them from the one place."""
@@ -132,31 +205,41 @@ class CopperLayerTests(unittest.TestCase):
 
     def test_extra_user_comments_layer_detection_and_suffixes(self):
         base = board_text(0)
+        with_cmts_declared = base.replace(
+            '(25 "Edge.Cuts" user "Multi-Layer")',
+            '(25 "Edge.Cuts" user "Multi-Layer")\n  (40 "Cmts.User" user "User.Comments")',
+        )
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
             plain = root / "plain.kicad_pcb"
-            plain.write_text(base.replace(
-                '(25 "Edge.Cuts" user "Multi-Layer")',
-                '(25 "Edge.Cuts" user "Multi-Layer")\n  (40 "Cmts.User" user)',
-            ), encoding="utf-8")
+            plain.write_text(with_cmts_declared, encoding="utf-8")
             self.assertEqual(fabrication.board_extra_layers(plain), [])
 
             hidden_prop = root / "hidden.kicad_pcb"
-            hidden_prop.write_text(base.replace(
+            hidden_prop.write_text(with_cmts_declared.replace(
                 '(pad "1" smd rect',
                 '(property "Note" "x" (layer "Cmts.User") (effects (hide yes))) (pad "1" smd rect',
             ), encoding="utf-8")
             self.assertEqual(fabrication.board_extra_layers(hidden_prop), [])
 
+            # Stock footprints (e.g. MountingHole_3.2mm_M3) may carry Cmts.User graphics on boards whose
+            # (layers ...) table omits Cmts.User; kicad-cli does not emit a Gerber for disabled layers.
+            disabled_cmts = root / "disabled_cmts.kicad_pcb"
+            disabled_cmts.write_text(base.replace(
+                '(pad "1" smd rect',
+                '(fp_circle (center 0 0) (end 3.2 0) (stroke (width 0.15) (type solid)) (fill no) (layer "Cmts.User")) (pad "1" smd rect',
+            ), encoding="utf-8")
+            self.assertEqual(fabrication.board_extra_layers(disabled_cmts), [])
+
             top_cmts = root / "top_cmts.kicad_pcb"
-            top_cmts.write_text(base.replace(
+            top_cmts.write_text(with_cmts_declared.replace(
                 '(segment ',
                 '(gr_rect (start 1 1) (end 8 8) (stroke (width 0.1) (type default)) (fill no) (layer "Cmts.User"))\n (segment ',
             ), encoding="utf-8")
             self.assertEqual(fabrication.board_extra_layers(top_cmts), ["Cmts.User"])
 
             fp_cmts = root / "fp_cmts.kicad_pcb"
-            fp_cmts.write_text(base.replace(
+            fp_cmts.write_text(with_cmts_declared.replace(
                 '(pad "1" smd rect',
                 '(fp_line (start 0 0) (end 2 2) (layer "User.Comments")) (pad "1" smd rect',
             ), encoding="utf-8")

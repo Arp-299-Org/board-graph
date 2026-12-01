@@ -21,13 +21,9 @@ Commit and push from that worktree, and open its files from there.
 `<checkout>` stays on `main`. The board checks run in the branch's worktree:
 `cd <prefix><name> && python3 scripts/validate_board.py --out /tmp/validate-<name> --base origin/main`.
 
-## Reloading
+## Headless IPC lifecycle
 
-- Reload the open PCB Editor from disk with `scripts/kicad_reload_board.py`
-  through `scripts/kicad_runner.py live`. It prints `status=reloaded` (exit 0)
-  only when the editor matches the file item by item; `status=refused` (exit 2)
-  changed nothing, and `status=verification_failed` (exit 3) means inspect
-  with `python3 scripts/linux_screen.py look`.
+- Copper edits run in pure headless KiCad 11 IPC mode (`kicad-cli-nightly api-server` over a per-run UNIX socket), managed automatically by `scripts/routing_run.py` and `scripts/editor_step_kicad.py`. No X11/Xvfb display or manual editor reload is needed.
 
 ## Checks after the work
 
@@ -70,9 +66,10 @@ looking; a dense sheet makes a file no viewer here renders reliably.
 - **DRC checks a project turns off.** Read the project's rule severities: if
   `track_not_centered_on_via` is off, a track that ends off a via's center
   passes DRC, so compare track endpoints with via centers explicitly.
-- **The editor's socket can vanish.** After a session restarts or closes an
-  editor, `api.sock` can disappear and a Live job fails with "Connection refused";
-  restarting the PCB Editor inside Xvfb brings it back.
+- **The IPC socket is per-run.** `scripts/editor_step_kicad.py` starts a fresh
+  headless `kicad-cli-nightly api-server` on its own socket and tears down its
+  process group + socket file on exit; do not reuse a stale socket path across
+  runs.
 - **Plan one change at a time.** Changes planned in parallel against the same
   board state collide, because none of them can see the others.
 
@@ -97,11 +94,9 @@ tracks and vias by id, `move-via` with the track ends stored at its point, and
 result with before and after; `ok` false means the read-back disagreed. It
 never saves, creates copper, or moves a footprint.
 
-For visual inspection inside Xvfb, run `python3 scripts/linux_screen.py windows`
-and `python3 scripts/linux_screen.py look "PCB Editor"`. On the Routing batch
-card, run committed task files through `board-graph route`
-(`scripts/routing_run.py`), which manages the locked editor, refill, checks,
-and independent review.
+On the Routing batch card, run committed task files through `board-graph route`
+(`scripts/routing_run.py`), which manages the headless IPC server, refill,
+checks, renders, and independent review.
 
 A guarded schematic edit starts from a saved, committed schematic with no
 unsaved editor, names the change, checks the file's hash and stops unless it
@@ -109,7 +104,6 @@ finds exactly that source.
 
 ## Full-file recovery
 
-Outside GUI-only work, `git -C <prefix><name> checkout -- <pcb>` (or the
-schematic) restores the whole file from the index; then reload the editor with
-`scripts/kicad_reload_board.py` (or File > Revert). Check both states first:
-this discards every change to that file, saved and unsaved.
+`git -C <prefix><name> checkout -- <pcb>` (or the schematic) restores the whole
+file from the index. Check git status first: this discards every uncommitted
+change to that file.

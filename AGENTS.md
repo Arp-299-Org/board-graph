@@ -114,11 +114,16 @@ wrong while doing something else, say so with the file and line.
   `docker/watch_benchmark_events.py` (SSE `/events`). Never replace it with
   cron jobs, `sleep` loops, or periodic polling.
 - **Git.** Before editing, check the checkout matches its branch on `origin`.
-  Board changes go on a branch: open a pull request when `origin` is on
-  GitHub; when `origin` is a local bare repository with no GitHub remote
-  (such as `one_machine` autonomous runs), push the branch to `origin` and
-  merge it into `main` locally (`git checkout main && git merge --no-edit <branch> && git push origin main`)
-  instead of calling `gh`. No attribution footers or co-author trailers in commits.
+  Board changes go on a branch. Open a pull request when `origin` is on
+  GitHub. With a local bare `origin`, push the branch, merge it into `main`
+  locally, and push `main` to `origin`. In a `one_machine` run in
+  `Mode: AUTONOMOUS` with a local bare `origin`, create one build branch
+  (for example, `feat/build`) at the first board edit card. Commit each
+  card's changes before recording it so the working tree is clean. Let
+  `board-graph record` push the branch. After recording the configured stop card
+  (for example, `quote_files`), merge the build branch into `main` once
+  and push `main` to `origin`. No attribution footers or co-author trailers
+  in commits.
 
 ## Writing
 

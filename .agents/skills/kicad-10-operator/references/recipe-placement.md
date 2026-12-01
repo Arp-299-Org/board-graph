@@ -33,9 +33,4 @@ Check pin 1, polarity, access, silkscreen readability, and the actual enclosure.
 
 ## Recover
 
-- Restore the board from git with `git checkout -- <pcb>` and reload with
-  `scripts/kicad_reload_board.py` if an open editor holds it.
-- In KiCad 10.0.8, undoing a footprint move regenerated that footprint's
-  Reference, Value, Datasheet and Description UUIDs on a disposable board,
-  whereas a no-edit save preserved them. Recheck field IDs after undo; restored
-  geometry alone is not a byte-identical restore.
+- Restore the board from git with `git checkout -- <pcb>` if an edit went wrong; offline writers (`sync-pcb`, `place-apply`, `sync-models`, `footprints-sync`) write atomically and upgrade via `kicad-cli upgrade --force`.

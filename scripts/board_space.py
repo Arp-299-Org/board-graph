@@ -32,12 +32,13 @@ if __name__ == "__main__":
 import board_description  # noqa: E402
 from kicad_sexp import child, children, parse, prop  # noqa: E402
 
-# Where KiCad 10 installs its own models on the Mac, Windows, and Linux.
-STOCK_MODEL_INSTALLS = (pathlib.Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels"),
+# Where KiCad 10/11 installs its own models on the Mac, Windows, and Linux.
+STOCK_MODEL_INSTALLS = (pathlib.Path("/usr/share/kicad-nightly/3dmodels"),
+                        pathlib.Path("/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels"),
                         pathlib.Path(r"C:\Program Files\KiCad\10.0\share\kicad\3dmodels"),
                         pathlib.Path("/usr/share/kicad/3dmodels"))
-# KiCad's own models: the variable when set, otherwise where KiCad 10 installs them.
-STOCK_MODELS = [pathlib.Path(p) for p in (os.environ.get("KICAD10_3DMODEL_DIR", ""),) if p] + list(STOCK_MODEL_INSTALLS)
+# KiCad's own models: the variable when set, otherwise where KiCad 10/11 installs them.
+STOCK_MODELS = [pathlib.Path(p) for p in (os.environ.get("KICAD11_3DMODEL_DIR", ""), os.environ.get("KICAD10_3DMODEL_DIR", "")) if p] + list(STOCK_MODEL_INSTALLS)
 POINT = re.compile(r"CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([-\dE.+]+)\s*,\s*([-\dE.+]+)\s*,\s*([-\dE.+]+)\s*\)")
 NUMBERED_POINT = re.compile(r"#(\d+)\s*=\s*CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(\s*([-\dE.+]+)\s*,\s*([-\dE.+]+)\s*,\s*([-\dE.+]+)\s*\)")
 VERTEX = re.compile(r"VERTEX_POINT\s*\(\s*'[^']*'\s*,\s*#(\d+)\s*\)")
@@ -173,10 +174,10 @@ def _model_vector(model, name, default):
 
 
 def _snapshot_model_path(board, saved, path):
-    if not (saved.startswith("${KIPRJMOD}/") or saved.startswith("${KICAD10_3DMODEL_DIR}/")):
+    if not (saved.startswith("${KIPRJMOD}/") or saved.startswith("${KICAD11_3DMODEL_DIR}/") or saved.startswith("${KICAD10_3DMODEL_DIR}/")):
         raise ValueError("Model path is not a supported project or pinned stock path")
     root = board.resolve().parent.parent
-    if not path.resolve().is_relative_to(root):
+    if saved.startswith("${KIPRJMOD}/") and not path.resolve().is_relative_to(root):
         raise ValueError("Model path escapes the project snapshot")
     # Walk the path as given and stop at the snapshot as given: on a Mac the resolved root
     # sits under /private/var while the given paths say /var, which is itself a symlink.
@@ -210,11 +211,15 @@ def report(board: pathlib.Path, *, references=None, transformed=False) -> list[d
             rows.append(row)
             continue
         if model:
-            path = pathlib.Path(model[1].replace("${KIPRJMOD}", str(board.parent)))
-            if model[1].startswith("${KICAD10_3DMODEL_DIR}"):
-                rel = model[1].split("}", 1)[1].lstrip("/")
-                path = next((d / rel for d in STOCK_MODELS if (d / rel).exists()),
-                            STOCK_MODELS[-1] / rel if STOCK_MODELS else pathlib.Path(model[1]))
+            import board_review_inputs
+
+            try:
+                resolved, _ = board_review_inputs.resolve_model_path(
+                    model[1], board.parent, board.parent.parent, allowed_suffixes=None, require_exists=False
+                )
+                path = resolved if resolved is not None else pathlib.Path(model[1].replace("${KIPRJMOD}", str(board.parent)))
+            except ValueError:
+                path = pathlib.Path(model[1].replace("${KIPRJMOD}", str(board.parent)))
             if transformed:
                 row["model"] = path.name
                 row["model_path"] = model[1]

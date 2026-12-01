@@ -21,7 +21,7 @@ flowchart LR
   B --> C["Fork board-graph & install -e ."]
   C --> D["Triage -> Fix -> dev/tool_dev checks"]
   D --> E["Push fork & resume board"]
-  E --> F["Open upstream PR -> CI + KiCad 10 smoke"]
+  E --> F["Open upstream PR -> CI + headless KiCad 11 IPC smoke"]
   F --> G["Every board upgrades cleanly"]
 ```
 
@@ -38,7 +38,7 @@ flowchart LR
    contract tests, and walk all 6 cards cleanly.
 4. **Resume your board, then upstream:** Once card 6 passes and unlocks the gate,
    resume the PCB cleanly and open an upstream PR back to `Arp-299-Org/board-graph`
-   so GitHub Actions (Python 3.9/3.12 + Linux `Xvfb` KiCad 10 live IPC smoke)
+   so GitHub Actions (Python 3.9/3.12 and headless Linux KiCad 11 IPC smoke)
    locks the fix in for every project.
 
 Recent bugs from real boards that became permanent engine invariants:
@@ -61,15 +61,15 @@ Recent bugs from real boards that became permanent engine invariants:
 | Need | Why |
 |---|---|
 | `board-graph` installed (`pip install git+https://github.com/Arp-299-Org/board-graph.git@v0.43.0`) on each Linux VM | Runs the `board-graph` CLI against any board project without copying tool scripts into each repo |
-| KiCad 10.0.x (matching `tools/kicad/kicad_install.py`) + `Xvfb` | Editor work, live `Mode: ipc`, ERC, DRC, and fabrication exports |
+| KiCad 11 nightly (10.99.0, configured through `tools/kicad/kicad_install.py`) | Headless `Mode: ipc`, ERC, DRC, and fabrication exports |
 | Python 3 (3.10 or newer on Ubuntu 24.04) | Every script and `kicad_runner.py` preflight/IPC execution |
 | git and the GitHub CLI (`gh`), signed in | Records are committed and pushed; board branches get pull requests |
 
-`board-graph` runs self-contained on **Linux + `Xvfb`** (Ubuntu 24.04 VMs such as
-Google Compute Engine or Docker `docker/Dockerfile`). Run N boards in parallel
-across N VMs and aggregate them from a single central HTTP/SSE Hub
+`board-graph` runs on **Linux with headless KiCad 11 IPC** (Ubuntu 24.04 VMs such
+as Google Compute Engine or Docker images built from `docker/Dockerfile.nightly`).
+Run N boards in parallel across N VMs and aggregate them from a central HTTP/SSE hub
 (`board-graph hub`, `docker/watch_benchmark_events.py`). `Mode: ipc` routing,
-pours, DRC, screenshots, and Gerber exports all run directly on each VM
+pours, DRC, renders, and Gerber exports all run directly on each VM
 (`.github/workflows/linux-kicad-smoke.yml`).
 
 ## Whose files are whose
@@ -123,7 +123,7 @@ Every path is relative to the repository root. `board-graph board-description` p
 
 ## Quick start
 
-### Linux VM + Xvfb (or Docker)
+### Headless Linux VM or Docker
 
 1. Install `board-graph` (pinned tag or editable fork):
    ```sh
@@ -159,7 +159,9 @@ Every path is relative to the repository root. `board-graph board-description` p
    board-graph check
    board-graph where
    ```
-   To run headlessly in Linux Docker with KiCad 10 + `Xvfb` preinstalled, build `docker/Dockerfile` (`docker build -t board-graph-linux -f docker/Dockerfile .`) or provision a GCE VM with `docker/bootstrap_linux_vm.sh`.
+   Build the headless KiCad 11 IPC image from the tool checkout with
+   `docker build -t board-graph-linux -f docker/Dockerfile.nightly .`. Provision
+   a GCE VM with `docker/bootstrap_linux_vm.sh`.
 
 ## Several boards in one repository
 
@@ -410,10 +412,10 @@ graph, board description, machine settings, and frozen routing
 receipts), while `scripts/test_boards.py` builds a two-board repository in a
 temporary directory. Cases that drive real KiCad binaries skip unless
 `BOARD_GRAPH_TEST_KICAD=1` is set (`tools/kicad/test_kicad_semantic_snapshot.py`
-requires Python 3.10 or newer). GitHub Actions (`.github/workflows/test.yml` and
-`.github/workflows/linux-kicad-smoke.yml`) runs hygiene, manifest checks, wheel
-install smoke, Python 3.9/3.12 test suites, and a headless KiCad 10 + `Xvfb`
-live IPC Docker smoke on pull requests and pushes.
+requires Python 3.10 or newer). GitHub Actions runs hygiene, manifest checks,
+wheel install smoke, and Python 3.9/3.12 test suites through
+`.github/workflows/test.yml`. The `.github/workflows/linux-kicad-smoke.yml`
+workflow runs headless KiCad 11 IPC Docker smoke when its watched files change.
 
 ## Current boundaries
 
@@ -421,8 +423,8 @@ live IPC Docker smoke on pull requests and pushes.
   and folders from a pack (`pack: none` runs non-board workflows on a single
   machine). A few UI labels and multi-graph list names still default to `board`
   terminology.
-- **Linux VM + Xvfb runtime.** `Mode: ipc` routing, pours, DRC, renders, and
-  Gerber exports run on Linux + `Xvfb` (GCE VMs or Docker), supervised in parallel
+- **Headless Linux runtime.** `Mode: ipc` routing, pours, DRC, renders, and
+  Gerber exports run on Linux with KiCad 11 (GCE VMs or Docker), supervised in parallel
   via `board-graph hub` and `docker/watch_benchmark_events.py`.
   `scripts/editor_step.py` supports Codex, Gemini (`agy`), and Claude providers.
 - **Routing model choice.** `board-graph` allows any model supported by Claude,

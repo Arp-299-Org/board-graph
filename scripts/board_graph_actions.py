@@ -30,6 +30,7 @@ import tempfile
 import board_bom_export
 import board_copper_origin
 import board_description
+import board_order_supply
 import board_pre_schematic
 import board_review_inputs
 import boards
@@ -56,9 +57,13 @@ PROJECT_FILE = DESCRIPTION.rel("kicad_project")
 PROJECT_DIR = DESCRIPTION.project_folder
 TABLE = DESCRIPTION.rel("footprint_table")
 LIBRARY_DIR = DESCRIPTION.rel("footprint_library")
-# DRC's two library checks: what each says about a board footprint when it fires.
+# DRC's library and footprint-intrinsic checks: what each says when it fires on Footprints.
 LIBRARY_CHECKS = {"lib_footprint_mismatch": "differs from its library copy",
                   "lib_footprint_issues": "is not found in its library"}
+FOOTPRINT_DRC_CHECKS = {"annular_width": "pad annular width below minimum",
+                        "padstack": "questionable padstack",
+                        "hole_clearance": "hole clearance violation",
+                        "drill_clearance": "drill clearance violation"}
 TOOLS = TOOL_ROOT / "tools" / "kicad"
 LIBRARY_HEIGHT_MM = 0.3  # a model's top may sit this far from its datasheet height
 MODEL_DIRS = DESCRIPTION.rels("model_folders")
@@ -92,7 +97,7 @@ FOOTPRINT_READS = (BOARD, PROJECT_FILE, TABLE, LIBRARY_DIR, EXCLUSIONS, PARTS, "
 def placement_view(text):
     """Physical placement, including the mating envelope and the edge it mates with."""
     rows = []
-    board = kicad_rules_geom.normalize_numeric_tokens(normalize_angles(parse(text)))
+    board = kicad_rules_geom.canonicalize_guard_node(normalize_angles(parse(text)), {})
     edges = [[field for field in item if not isinstance(field, list) or field[0] not in ("uuid", "tstamp")]
              for item in board[1:] if isinstance(item, list) and child(item, "layer") == ["layer", "Edge.Cuts"]]
     for fp in children(board, "footprint"):
@@ -114,8 +119,10 @@ def copper_and_silk_view(text):
     drawn, and the file's version and generator lines are left out; copper, vias, zones and their fills,
     graphics, text, rule areas, the outline, the nets and the setup all stay."""
     kept = []
-    for item in normalize_angles(parse(text))[1:]:
-        if isinstance(item, list) and item and item[0] in ("version", "generator", "generator_version"):
+    root = normalize_angles(parse(text))
+    net_map = kicad_rules_geom.board_net_map(root)
+    for item in kicad_rules_geom.canonicalize_guard_node(root, net_map)[1:]:
+        if isinstance(item, list) and item and (item[0] in ("version", "generator", "generator_version", "net") or item == ["embedded_fonts", "no"]):
             continue
         if isinstance(item, list) and item and item[0] == "footprint":
             item = [part for part in item if not (isinstance(part, list) and len(part) > 1 and part[0] == "property"
@@ -134,12 +141,13 @@ def graphic_without_id(item):
 
 
 def copper_view(text):
-    board = normalize_angles(parse(text))
+    root = normalize_angles(parse(text))
+    board = kicad_rules_geom.canonicalize_guard_node(root, kicad_rules_geom.board_net_map(root))
     kept = []
     for item in board[1:]:
         if not isinstance(item, list) or not item:
             continue
-        if item[0] in ("version", "generator", "generator_version") or graphic_layer(item).endswith(".SilkS"):
+        if item[0] in ("version", "generator", "generator_version", "net") or item == ["embedded_fonts", "no"] or graphic_layer(item).endswith(".SilkS"):
             continue
         if item[0] == "footprint":
             fp = []
@@ -161,7 +169,9 @@ def copper_view(text):
 def silkscreen_view(text):
     """Printed geometry and the board features that can clip it."""
     rows = []
-    for item in normalize_angles(parse(text))[1:]:
+    root = normalize_angles(parse(text))
+    board = kicad_rules_geom.canonicalize_guard_node(root, kicad_rules_geom.board_net_map(root))
+    for item in board[1:]:
         if not isinstance(item, list) or not item:
             continue
         if item[0] == "footprint":
@@ -176,14 +186,15 @@ def silkscreen_view(text):
             rows.append(graphic_without_id(item))
         elif item[0] == "via":
             rows.append([child(item, key) for key in ("at", "size", "drill", "layers", "tenting", "covering", "plugging")])
-        elif item[0] in ("setup", "embedded_files", "embedded_fonts"):
+        elif item[0] in ("setup", "embedded_files"):
             rows.append(item)
     return sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8"))
 
 
 def purchasing_view(text):
     """Board inputs used for part identity, assembly side, fit status and hand-soldered pins."""
-    rows = [kicad_rules_geom.purchasing_footprint_row(fp) for fp in children(parse(text), "footprint")]
+    board = kicad_rules_geom.canonicalize_guard_node(normalize_angles(parse(text)), {})
+    rows = [kicad_rules_geom.purchasing_footprint_row(fp) for fp in children(board, "footprint")]
     return sha256(json.dumps(sorted(rows, key=json.dumps), ensure_ascii=False).encode("utf-8"))
 
 
@@ -192,6 +203,8 @@ VIEWS = {
     "silkscreen": (silkscreen_view, "printed marks, placement, mask and board edge"),
     "purchasing": (purchasing_view, "board part identities, assembly flags, sides and pin types"),
     "placement": (placement_view, "the board edge and footprints' positions, sides and mating geometry"),
+    "models": (board_review_inputs.models_view, "footprints' 3D model references"),
+    "footprints": (board_review_inputs.footprints_view, "footprints' library IDs, pads, geometry, and attributes"),
     "copper_and_silk": (copper_and_silk_view, "the board without its part fields: copper, zones, graphics, text, "
                                               "rule areas and outline"),
 }
@@ -310,36 +323,20 @@ class Project:
         return path
 
     def model_files(self):
-        """Each saved model reference, resolved only inside the project's model folders and KiCad's own."""
-        import board_space
-
+        """Each saved model reference, resolved via the shared KiCad 10/11 resolver."""
         board_dir = (self.root / PROJECT_DIR).resolve()
         project_models = [(self.root / name).resolve() for name in MODEL_DIRS]
-        # KiCad's own models are trusted only where KiCad 10 installs them, whatever the variable says.
-        allowed = [*project_models, *(path.resolve() for path in board_space.STOCK_MODEL_INSTALLS)]
         result = {}
         for fp in self.fps.values():
             model = child(fp, "model")
             if not model:
                 continue
             reference = str(model[1])
-            if reference.startswith("${KIPRJMOD}/"):
-                target = pathlib.Path(reference.replace("${KIPRJMOD}", str(board_dir))).resolve()
-                if not any(target.is_relative_to(base) for base in project_models):
-                    raise ValueError(f"Model path leaves the project's model directories: {reference}")
-            elif reference.startswith("${KICAD10_3DMODEL_DIR}/"):
-                relative = reference.split("}", 1)[1].lstrip("/")
-                choices = [(pathlib.Path(base) / relative).resolve() for base in board_space.STOCK_MODELS]
-                target = next((path for path in choices if path.exists()), None)
-                if target is not None and not any(target.is_relative_to(base) for base in allowed):
-                    raise ValueError(f"Stock model leaves trusted roots: {reference}")
-            else:
-                raise ValueError(f"Unsupported saved model path: {reference}")
-            if target is not None and target.suffix.lower() not in (".step", ".stp"):
-                raise ValueError(f"Unsupported model file type: {reference}")
-            if target is not None and target.exists() and not target.is_file():
-                raise ValueError(f"Model is not a regular file: {reference}")
-            result[reference] = target if target is not None and target.is_file() else None
+            target, _ = board_review_inputs.resolve_model_path(
+                reference, board_dir, self.root, project_model_dirs=project_models,
+                allowed_suffixes=(".step", ".stp"), require_exists=False,
+            )
+            result[reference] = target
         return dict(sorted(result.items()))
 
     def model_dependencies(self):
@@ -606,6 +603,9 @@ def library_findings(project):
             findings.append(f"{ref}: footprint {fp[1]} is not from the project library")
         else:
             used.setdefault(name, []).append(fp)
+        if any(isinstance(p, list) and p and str(p[0]).startswith("fp_") and p[0] != "fp_text"
+               and (child(p, "layer") or [None, None])[1] == "Edge.Cuts" for p in fp[2:]):
+            findings.append(f"{ref}: footprint contains Edge.Cuts geometry")
     library, own_models = project.library, []
     for name, fps in sorted(used.items()):
         refs = [str(prop(fp, "Reference")) for fp in fps]
@@ -672,6 +672,9 @@ def drc_library_findings(drc):
             for ref in refs or ["?"]:
                 findings.append(f"{ref}: {LIBRARY_CHECKS[kind]} ({kind})")
                 flagged.setdefault(kind, []).append(ref)
+        elif kind in FOOTPRINT_DRC_CHECKS:
+            findings.append(f"{', '.join(refs) or '?'}: {FOOTPRINT_DRC_CHECKS[kind]} ({kind})")
+            flagged.setdefault(kind, []).extend(refs or ["?"])
         else:
             other[kind].append(", ".join(refs))
     missing = [check for check in LIBRARY_CHECKS if check in drc.get("ignored_checks", [])]
@@ -858,28 +861,28 @@ def footprints(root):
                             "the copy are CI's DRC gate to decide, not this node's."})
 
 
-def placement(root):
-    """placement_findings(): recorded footprint positions, rotations and sides match the owner's approved placement
-    (the description's owner_placement)."""
+def placement(root, *, drc_check=None):
+    """placement_findings() plus pre-routing structural DRC when KiCad is available."""
     missing = not_there_yet(root, BOARD)
     if missing:
         return result(missing + not_there_yet(root, PLACEMENT), {})
     project = Project(root)
     if project.no_parts and not (project.root / PLACEMENT).exists():
-        # Nothing on the board is the owner's to place, so there is no placement file to compare with. A file that
-        # is there is still compared, below.
-        return result([], {"parts_compared": 0,
-                           "notes": [NO_PARTS + f": there is no part to place, so {PLACEMENT} is not needed"],
-                           "scope": "Nothing compared. The owner's approval of a rendered view is still the "
-                                    "card's pass."})
+        return result([], {"parts_compared": 0, "notes": [NO_PARTS + f": there is no part to place, so {PLACEMENT} is not needed"],
+                           "scope": "Nothing compared. The owner's approval of a rendered view is still the card's pass."})
     missing = not_there_yet(root, PLACEMENT)
     if missing:
         return result(missing, {})
     approved = read_json(project.root / PLACEMENT)
-    return result(placement_findings(project),
-                  {"parts_compared": len(approved["parts"]),
-                   "scope": "Recorded footprint positions, rotations and sides only; not the owner's approval of a "
-                            "rendered view."})
+    findings = placement_findings(project)
+    if not findings and (drc_check is not None or (kicad_cli() is not None and (project.root / PROJECT_FILE).is_file())):
+        import board_placement_snapshot
+
+        runner = drc_check or board_placement_snapshot.structural_drc_findings
+        structural_errors, _ = runner(project.root / BOARD)
+        findings.extend(structural_errors)
+    return result(findings, {"parts_compared": len(approved["parts"]),
+                             "scope": "Recorded footprint positions, rotations, sides, and pre-routing structural DRC."})
 
 
 BOARD_CHECK_READS = (*DESIGN, "scripts/validate_board.py", ".github/workflows/validate.yml")
@@ -1131,7 +1134,7 @@ def kicad_report_freshness_verdict(report, board):
     import kicad_report_freshness
     if not report.is_file():
         return "missing"
-    return kicad_report_freshness.classify(report.parent, board).get(report.name, "missing")
+    return kicad_report_freshness.classify(report.parent, board, desc=DESCRIPTION).get(report.name, "missing")
 
 
 def stamp_findings(folder, board, required):
@@ -1141,7 +1144,7 @@ def stamp_findings(folder, board, required):
     import kicad_report_freshness
     if not folder.is_dir():
         return [f"{folder.name}/ is not there: no report is stamped"], [], {}
-    verdicts = kicad_report_freshness.classify(folder, board)
+    verdicts = kicad_report_freshness.classify(folder, board, desc=DESCRIPTION)
     findings = [f"{name} {STAMP_WORDS[verdicts.get(name, 'missing')]}" for name in required
                 if verdicts.get(name, "missing") != "fresh"]
     findings += [f"{name} is stamped against another board" for name, verdict in sorted(verdicts.items())
@@ -1318,6 +1321,7 @@ ACTIONS = {
     "board_checks": Action(board_checks, BOARD_CHECK_READS),
     "erc": Action(erc, (SCHEMATIC, PROJECT_FILE)),
     "supply_receipt": Action(supply_receipt, (BOARD, STOCK_LISTINGS)),
+    "order_supply_receipt": Action(board_order_supply.order_supply_receipt, (BOARD, f"{REPORTS}/order/supply.json")),
     "freshness": Action(freshness, (BOARD, SCHEMATIC, VERIFICATION_CHECKS, EXCLUSIONS, EXCLUSIONS_STAMPS)),
     "package": Action(package, (BOARD, SCHEMATIC, PRODUCTION)),
 }

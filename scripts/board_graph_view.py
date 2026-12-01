@@ -765,6 +765,11 @@ def build(graph, state, section, root=ROOT):
     boards, the name of the board it is the view of and the boards there are."""
     tracks, nodes = node_states(graph, state, root)
     graph_path = pathlib.Path(graph.path).resolve()
+    timing = run_timing(graph, state)
+    run_since = timing.get("started_at")
+    if not run_since:
+        ref_file = state.path if state.path.is_file() else graph_path
+        run_since = datetime.fromtimestamp(ref_file.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
     return {
         **graph_notes(root),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -777,9 +782,17 @@ def build(graph, state, section, root=ROOT):
             "graph_sha256": hashlib.sha256(graph_path.read_bytes()).hexdigest(),
         },
         "tool": tool_paths.tool_status(),
-        "tool_heal": board_heal.tool_heal_summary(),
+        "tool_heal": board_heal.tool_heal_summary(board_project=root, since=run_since),
         "model": graph.data.get("model") or (graph.data.get("autonomy") or {}).get("model") or os.environ.get("BOARD_GRAPH_MODEL") or None,
-        "timing": run_timing(graph, state),
+        "thinking": (
+            graph.data.get("thinking")
+            or graph.data.get("effort")
+            or (graph.data.get("autonomy") or {}).get("thinking")
+            or os.environ.get("BOARD_GRAPH_THINKING")
+            or os.environ.get("BOARD_GRAPH_EFFORT")
+            or None
+        ),
+        "timing": timing,
         "graph": graph.data,
         "autonomy": board_autonomy.summary(graph),
         "where": where(graph, state),

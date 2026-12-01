@@ -15,13 +15,9 @@ import re
 import sys
 import zipfile
 
-try:
-    import pcbnew
-except ImportError:
-    pcbnew = None
-
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import board_description  # noqa: E402
+import kicad_sexp as sexp  # noqa: E402
 from kicad_generate_fabrication_archive import (  # noqa: E402
     board_copper,
     board_extra_layers,
@@ -32,6 +28,89 @@ from kicad_generate_fabrication_archive import (  # noqa: E402
 BOM_FIELDS = ["Designator", "Footprint", "Quantity", "Value", "LCSC Part #"]
 CPL_FIELDS = ["Designator", "Mid X", "Mid Y", "Rotation", "Layer"]
 COLOR_TOKENS = frozenset({"red", "green", "blue", "yellow", "amber", "white", "orange", "purple", "cyan", "uv", "ir"})
+_GRAPHIC_TAGS = frozenset({"fp_line", "fp_rect", "fp_circle", "fp_arc", "fp_poly", "fp_curve"})
+pcbnew = None  # kept for legacy unit tests that monkeypatch finalize.pcbnew
+
+
+def _expand_pad_layers(pad) -> set[str]:
+    node = sexp.child(pad, "layers")
+    if not node:
+        return set()
+    out: set[str] = set()
+    for raw in node[1:]:
+        name = str(raw)
+        if name == "*.Paste":
+            out.update(("F.Paste", "B.Paste"))
+        elif name in ("*.Cu", "F&B.Cu"):
+            out.update(("F.Cu", "B.Cu"))
+        elif name == "*.Mask":
+            out.update(("F.Mask", "B.Mask"))
+        else:
+            out.add(name)
+    return out
+
+
+def _load_board_footprints(board_path: pathlib.Path) -> list[dict]:
+    root = sexp.parse(board_path.read_text(encoding="utf-8"))
+    out: list[dict] = []
+    for fp in sexp.children(root, "footprint"):
+        fields = {str(c[1]): str(c[2]) for c in sexp.children(fp, "property") if len(c) >= 3}
+        ref = fields.get("Reference", "")
+        val = fields.get("Value", "")
+        if not ref or not val:
+            for txt in sexp.children(fp, "fp_text"):
+                if len(txt) >= 3:
+                    if txt[1] == "reference" and not ref:
+                        ref = str(txt[2])
+                    elif txt[1] == "value" and not val:
+                        val = str(txt[2])
+        attr_node = sexp.child(fp, "attr")
+        attrs = {str(tok) for tok in attr_node[1:]} if attr_node else set()
+        layer_node = sexp.child(fp, "layer")
+        layer = str(layer_node[1]) if layer_node and len(layer_node) >= 2 else "F.Cu"
+        at = sexp.child(fp, "at") or ["at", "0", "0", "0"]
+        x, y = float(at[1]), float(at[2])
+        angle = float(at[3]) if len(at) >= 4 else 0.0
+        pads: list[dict] = []
+        for pad in sexp.children(fp, "pad"):
+            sz = sexp.child(pad, "size") or ["size", "0", "0"]
+            dr = sexp.child(pad, "drill")
+            drill_x = 0.0
+            if dr and len(dr) >= 2:
+                tok = dr[2] if str(dr[1]) == "oval" and len(dr) >= 3 else dr[1]
+                try:
+                    drill_x = float(tok)
+                except (TypeError, ValueError):
+                    drill_x = 0.0
+            pads.append({
+                "number": str(pad[1]) if len(pad) >= 2 else "",
+                "kind": str(pad[2]) if len(pad) >= 3 else "",
+                "layers": _expand_pad_layers(pad),
+                "size_x": float(sz[1]),
+                "drill_x": drill_x,
+            })
+        graphic_layers: list[str] = []
+        for item in fp[1:]:
+            if isinstance(item, list) and item and item[0] in _GRAPHIC_TAGS:
+                gl = sexp.child(item, "layer")
+                if gl and len(gl) >= 2:
+                    graphic_layers.append(str(gl[1]))
+        out.append({
+            "ref": ref,
+            "value": val,
+            "layer": layer,
+            "top": layer == "F.Cu",
+            "x": x,
+            "y": y,
+            "angle": angle,
+            "smd": "smd" in attrs,
+            "exclude_from_bom": "exclude_from_bom" in attrs,
+            "dnp": "dnp" in attrs,
+            "fields": fields,
+            "pads": pads,
+            "graphic_layers": graphic_layers,
+        })
+    return out
 
 
 def read_csv_with_fields(
@@ -128,7 +207,7 @@ def jlc_rotation(kicad_angle: float, top: bool) -> float:
 
 
 def validate_positions(
-    rows: list[dict[str, str]], footprints: dict[str, pcbnew.FOOTPRINT]
+    rows: list[dict[str, str]], footprints: dict[str, dict]
 ) -> list[str]:
     errors: list[str] = []
     row_by_ref: dict[str, dict[str, str]] = {}
@@ -151,13 +230,11 @@ def validate_positions(
     for reference in sorted(set(row_by_ref) & set(footprints)):
         row = row_by_ref[reference]
         footprint = footprints[reference]
-        position = footprint.GetPosition()
-        top = footprint.GetLayer() == pcbnew.F_Cu
-        angle = footprint.GetOrientationDegrees()
+        top = bool(footprint["top"])
         expected = {
-            "x": position.x / 1_000_000.0,
-            "y": -position.y / 1_000_000.0,
-            "rotation": jlc_rotation(angle, top),
+            "x": float(footprint["x"]),
+            "y": -float(footprint["y"]),
+            "rotation": jlc_rotation(float(footprint["angle"]), top),
             "layer": "top" if top else "bottom",
         }
         try:
@@ -193,14 +270,12 @@ def validate_positions(
 
 def validate_fabrication_archive(
     archive_path: pathlib.Path,
-    board: pcbnew.BOARD,
+    board_footprints: list[dict],
     copper: list[str],
     extra_layers: list[str] | tuple[str, ...] = (),
 ) -> tuple[list[str], dict[str, int]]:
     """`copper`: the board's copper layers in stack order, read from its saved file (board_copper), so the archive
     must hold a Gerber for each one the board has, two, four or more, and for no other count."""
-    if pcbnew is None:
-        raise RuntimeError("pcbnew is required to validate fabrication archives")
     errors: list[str] = []
     paste_flashes: dict[str, int] = {}
     if not archive_path.is_file():
@@ -226,19 +301,25 @@ def validate_fabrication_archive(
         if not any(name.endswith("-npth.drl") for name in names):
             errors.append("Fabrication archive missing non-plated-hole drill file")
 
-        def pasted(pad, layer) -> bool:
+        def pasted(pad: dict, layer: str) -> bool:
             # SMD pads and paste-bearing copper rings on plain holes can flash.
-            if not pad.IsOnLayer(layer):
+            if layer not in pad["layers"]:
                 return False
-            if pad.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
+            if pad["kind"] == "smd":
                 return True
-            return (pad.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
-                    and pad.GetSize().x > pad.GetDrillSize().x)
+            return pad["kind"] == "np_thru_hole" and pad["size_x"] > pad["drill_x"]
 
-        expected_paste = {
-            ".gtp": sum(1 for footprint in board.GetFootprints() for pad in footprint.Pads() if pasted(pad, pcbnew.F_Paste)),
-            ".gbp": sum(1 for footprint in board.GetFootprints() for pad in footprint.Pads() if pasted(pad, pcbnew.B_Paste)),
-        }
+        if hasattr(board_footprints, "GetFootprints"):
+            fps = list(board_footprints.GetFootprints())
+            expected_paste = {
+                ".gtp": sum(1 for fp in fps for p in fp.Pads() if p.IsOnLayer(getattr(pcbnew, "F_Paste", 0))),
+                ".gbp": sum(1 for fp in fps for p in fp.Pads() if p.IsOnLayer(getattr(pcbnew, "B_Paste", 1))),
+            }
+        else:
+            expected_paste = {
+                ".gtp": sum(1 for fp in board_footprints for pad in fp["pads"] if pasted(pad, "F.Paste")),
+                ".gbp": sum(1 for fp in board_footprints for pad in fp["pads"] if pasted(pad, "B.Paste")),
+            }
         for extension, expected_count in expected_paste.items():
             matching = [
                 info
@@ -263,8 +344,7 @@ def validate_fabrication_archive(
 def smt_manual_through_hole(footprints, smt_refs):
     work = []
     for ref in sorted(smt_refs):
-        pads = [str(p.GetNumber()) for p in footprints[ref].Pads()
-                if p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH]
+        pads = [str(p["number"]) for p in footprints[ref]["pads"] if p["kind"] == "thru_hole"]
         if pads:
             work.append({'ref': ref, 'pad_numbers': pads, 'physical_joints_per_board': len(pads)})
     return work
@@ -284,8 +364,8 @@ def hand_solder_document(base_name, footprints, manual_refs, smt_refs, productio
     smt_work_by_ref = {item['ref']: item for item in smt_manual_work}
     for ref in sorted(manual_refs | set(smt_work_by_ref)):
         fp = footprints[ref]
-        fields = {f.GetName(): f.GetText() for f in fp.GetFields()}
-        part = fields.get('Manufacturer Part') or fields.get('MPN') or fp.GetValue()
+        fields = fp["fields"]
+        part = fields.get('Manufacturer Part') or fields.get('MPN') or fp["value"]
         if ref in smt_work_by_ref:
             item = smt_work_by_ref[ref]
             pth = item['pad_numbers']
@@ -298,12 +378,12 @@ def hand_solder_document(base_name, footprints, manual_refs, smt_refs, productio
             else:
                 note = 'Factory SMT placement. Owner solders the through-hole joints. Confirm assembly scope in the quote.'
         else:
-            pads = list(fp.Pads())
-            pth = sum(p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH for p in pads)
-            smd = sum(p.GetAttribute() == pcbnew.PAD_ATTRIB_SMD for p in pads)
+            pads = fp["pads"]
+            pth = sum(p["kind"] == "thru_hole" for p in pads)
+            smd = sum(p["kind"] == "smd" for p in pads)
             pad_info = ', '.join(f'{n} {kind}' for n, kind in ((pth, 'PTH'), (smd, 'SMD')) if n)
             note = notes['manual'].get(ref, '')
-        hand.append(f"| {ref} | {'front' if fp.GetLayer() == pcbnew.F_Cu else 'back'} | {part} | {pad_info} | {note} |")
+        hand.append(f"| {ref} | {'front' if fp['top'] else 'back'} | {part} | {pad_info} | {note} |")
     if production_dnp:
         hand += ['', 'Leave unpopulated: ' + ', '.join(sorted(production_dnp)) + '.']
     for item in notes['when_unpopulated']:
@@ -322,8 +402,6 @@ def main() -> None:
     parser.add_argument("--base-name", required=True)
     board_description.add_argument(parser)
     args = parser.parse_args()
-    if pcbnew is None:
-        raise RuntimeError("pcbnew is required to run kicad_finalize_jlc_outputs.py")
     description = board_description.load(args.board_description)
 
     board_path = args.board.resolve()
@@ -331,20 +409,20 @@ def main() -> None:
     bom_path = production / f"{args.base_name}_bom.csv"
     cpl_path = production / f"{args.base_name}_positions.csv"
     archive_path = production / f"{args.base_name}.zip"
-    board = pcbnew.LoadBoard(str(board_path))
+    all_footprints = _load_board_footprints(board_path)
 
     footprints = {
-        fp.GetReference(): fp
-        for fp in board.GetFootprints()
-        if not (fp.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_BOM) and not fp.IsDNP()
+        fp["ref"]: fp
+        for fp in all_footprints
+        if not fp["exclude_from_bom"] and not fp["dnp"]
     }
     manual_refs: set[str] = set()
     smt_refs: set[str] = set()
     for reference, footprint in footprints.items():
         # Placement classification is separate from any plated joints on an SMD part.
-        fields = {str(f.GetName()): str(f.GetText()) for f in footprint.GetFields()}
+        fields = footprint["fields"]
         has_part = bool((fields.get("LCSC Part #") or fields.get("Supplier Part") or "").strip())
-        if footprint.GetAttributes() & pcbnew.FP_SMD and has_part:
+        if footprint["smd"] and has_part:
             smt_refs.add(reference)
         else:
             # SMD without an LCSC number is also hand-soldered.
@@ -385,7 +463,7 @@ def main() -> None:
     errors = validate_positions(source_cpl, footprints)
     copper = board_copper(board_path)
     extra_layers = board_extra_layers(board_path)
-    archive_errors, paste_flashes = validate_fabrication_archive(archive_path, board, copper, extra_layers)
+    archive_errors, paste_flashes = validate_fabrication_archive(archive_path, all_footprints, copper, extra_layers)
     errors.extend(archive_errors)
     if bom_refs != cpl_refs:
         errors.append(
@@ -430,7 +508,7 @@ def main() -> None:
         "manual_through_hole_component_count": len(manual_refs),
         "manual_through_hole_references": sorted(manual_refs),
         "owner_manual_through_hole_on_smt": smt_manual_through_hole(footprints, smt_refs),
-        'production_dnp': sorted(fp.GetReference() for fp in board.GetFootprints() if fp.IsDNP()),
+        'production_dnp': sorted(fp["ref"] for fp in all_footprints if fp["dnp"]),
         "smt_bom": smt_bom_path.name,
         "smt_positions": smt_cpl_path.name,
         "all_smt_parts_have_lcsc_numbers": True,
@@ -448,9 +526,9 @@ def main() -> None:
         },
         'paste_region_counts': paste_regions,
         'paste_graphic_items': {
-            side: {fp.GetReference(): sum(g.GetLayer() == layer for g in fp.GraphicalItems())
-                   for fp in board.GetFootprints() if any(g.GetLayer() == layer for g in fp.GraphicalItems())}
-            for side, layer in [('top', pcbnew.F_Paste), ('bottom', pcbnew.B_Paste)]
+            side: {fp["ref"]: sum(gl == layer for gl in fp["graphic_layers"])
+                   for fp in all_footprints if any(gl == layer for gl in fp["graphic_layers"])}
+            for side, layer in [('top', 'F.Paste'), ('bottom', 'B.Paste')]
         },
         'paste_validation_scope': 'Pad flash counts checked here; packager also compares every complete exported fabrication layer, including all paste polygon regions.',
     }

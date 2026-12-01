@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -21,11 +22,12 @@ import time
 import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+for path in (HERE, HERE.parent / "tools" / "kicad"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
+import kicad_install  # noqa: E402
 import kicad_rules_geom as rg  # noqa: E402
-import linux_screen  # noqa: E402
 import tool_paths  # noqa: E402
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
@@ -75,6 +77,41 @@ def invoke_kicad_cli_path() -> pathlib.Path:
     return INVOKE_KICAD_CLI
 
 
+@functools.lru_cache(maxsize=None)
+def _cli_version(cli_path: pathlib.Path) -> str:
+    if cli_path == INVOKE_KICAD_CLI:
+        cli_path = kicad_install.KICAD_CLI
+    elif cli_path.suffix == ".py":
+        # Alternate Python launchers do not identify the binary they wrap.
+        return "unknown"
+    try:
+        result = subprocess.run([str(cli_path), "--version"], capture_output=True, text=True, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+@functools.lru_cache(maxsize=16)
+def _hash_cli_binary(path: pathlib.Path, _identity: tuple[int, ...]) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as binary:
+        for chunk in iter(lambda: binary.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _cli_fingerprint(cli_path: pathlib.Path) -> str:
+    binary = kicad_install.KICAD_CLI if cli_path == INVOKE_KICAD_CLI else cli_path
+    try:
+        resolved = binary.resolve(strict=True)
+        stat = resolved.stat()
+        # Nightly upgrades can replace the file at the same path during a process.
+        identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        return _hash_cli_binary(resolved, identity)
+    except (OSError, RuntimeError):
+        return "unknown"
+
+
 def cached_drc_report(
     project_dir: pathlib.Path,
     board_name: str,
@@ -85,8 +122,14 @@ def cached_drc_report(
 ) -> dict:
     """Run `kicad-cli pcb drc --refill-zones` or return a cached JSON report keyed by inputs SHA-256."""
     project_dir = pathlib.Path(project_dir)
+    cli_path = pathlib.Path(cli_path)
+    version = _cli_version(cli_path)
+    fingerprint = _cli_fingerprint(cli_path)
+    drc_flags = ("--format", "json", "--severity-all", "--refill-zones")
+    schema_tag = "drc-report-v2"
     hasher = hashlib.sha256()
     hasher.update(f"{cli_path}\0{board_name}\0".encode("utf-8"))
+    hasher.update(json.dumps((version, fingerprint, drc_flags, schema_tag)).encode("utf-8") + b"\0")
     for suffix in (".kicad_pro", ".kicad_dru"):
         src = project_dir / f"{board_name}{suffix}"
         hasher.update(suffix.encode("ascii") + b"\0")
@@ -120,19 +163,7 @@ def cached_drc_report(
         pcb.write_text(pcb_text, encoding="utf-8")
         out = tmp_dir / "drc.json"
         done = subprocess.run(
-            [
-                sys.executable,
-                str(cli_path),
-                "pcb",
-                "drc",
-                "--format",
-                "json",
-                "--severity-all",
-                "--refill-zones",
-                "--output",
-                str(out),
-                str(pcb),
-            ],
+            [sys.executable, str(cli_path), "pcb", "drc", *drc_flags, "--output", str(out), str(pcb)],
             capture_output=True,
             text=True,
             check=False,
@@ -304,7 +335,7 @@ class KipyBoardCacheMixin:
         self._raw_zones = {}
 
     def _wait_ready_if_present(self) -> None:
-        if not hasattr(self.board, "get_active_layer"):
+        if not hasattr(self.board, "get_enabled_layers"):
             return
         wait_fn = getattr(self, "wait_ready", None)
         if callable(wait_fn):
@@ -503,27 +534,45 @@ def connected(start: PadInfo, target: PadInfo, items: list[Item]) -> bool:
     return False
 
 
-def pick_editor(pid: str | None) -> dict:
-    """Return the single matching PCB Editor X11 window dict."""
-    editors = [w for w in linux_screen.windows() if w["app"] == "PCB Editor"]
-    if pid:
-        editors = [w for w in editors if str(w["pid"]) == pid]
-    if len(editors) != 1:
-        listing = "; ".join(f'pid {w["pid"]}: {w["title"]}' for w in editors) or "none"
-        raise RouteFailure("bad_request", f"{len(editors)} PCB Editor windows to choose from ({listing}): name one with --pid")
-    return editors[0]
+def normalize_socket_uri(socket_path: str) -> str:
+    """Ensure a KiCad IPC socket path has an `ipc://` scheme prefix."""
+    raw = str(socket_path).strip()
+    return raw if raw.startswith("ipc://") else f"ipc://{raw}"
+
+
+def resolve_explicit_socket(socket_path: str | None = None) -> str | None:
+    """Return an explicit IPC socket URI from `--socket` or `KICAD_API_SOCKET`."""
+    if socket_path:
+        return normalize_socket_uri(socket_path)
+    env_sock = os.environ.get("KICAD_API_SOCKET", "").strip()
+    if env_sock:
+        return normalize_socket_uri(env_sock)
+    return None
+
+
+def report_routing_handoff() -> None:
+    """Emit a soft handoff notice on stderr when ROUTING_HANDOFF_AT has elapsed."""
+    deadline = os.environ.get("ROUTING_HANDOFF_AT")
+    if deadline and time.time() >= float(deadline):
+        print(
+            "Routing handoff requested. Finish or cancel the current gesture, leave KiCad idle "
+            "and return now for inspection.",
+            file=sys.stderr,
+        )
 
 
 class KipyBoard(KipyBoardCacheMixin):
-    """Live open KiCad board over IPC, bound to `pid`'s socket when present."""
+    """Live headless KiCad board over IPC, bound to an explicit socket."""
 
-    def __init__(self, pid: str):
+    def __init__(self, socket_path: str | None = None):
         from kipy import KiCad
         from kipy.util.board_layer import canonical_name, is_copper_layer, layer_from_canonical_name
 
         self.canonical_name, self.layer_id, self.is_copper = canonical_name, layer_from_canonical_name, is_copper_layer
-        own = f"/tmp/kicad/api-{pid}.sock"
-        self.kicad = KiCad(socket_path=f"ipc://{own}" if os.path.exists(own) else None, timeout_ms=60000)
+        uri = resolve_explicit_socket(socket_path)
+        if not uri:
+            raise RouteFailure("bad_request", "no KiCad IPC socket specified: pass --socket or set KICAD_API_SOCKET")
+        self.kicad = KiCad(socket_path=uri, timeout_ms=60000)
         self.board = self.kicad.get_board()
         self.name = pathlib.PurePosixPath(self.board.document.board_filename).stem
         self.project = self.board.document.project.path
@@ -594,13 +643,6 @@ class KipyBoard(KipyBoardCacheMixin):
     def net_names(self) -> list[str]:
         return list(self.net_map())
 
-    def active_layer(self) -> str:
-        return self.canonical_name(self.board.get_active_layer())
-
-    def set_active_layer(self, name: str) -> None:
-        self.wait_ready()
-        self.board.set_active_layer(self.layer_id(name))
-
     def items(self) -> list[Item]:
         self.wait_ready()
         out = []
@@ -624,7 +666,7 @@ class KipyBoard(KipyBoardCacheMixin):
     def wait_ready(self) -> None:
         for _ in range(30):
             try:
-                self.board.get_active_layer()
+                self.board.get_enabled_layers()
                 return
             except Exception as error:
                 if "busy" not in str(error).lower():

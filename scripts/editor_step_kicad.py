@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -23,7 +24,7 @@ from routing_evidence import parse_task_connections, saved_pours, step_connectio
 
 TOOL_ROOT = tool_paths.TOOL_ROOT
 sys.path.insert(0, str(TOOL_ROOT / "tools" / "kicad"))
-from kicad_install import KICAD_PCBNEW as PCBNEW  # noqa: E402
+from kicad_install import KICAD_CLI  # noqa: E402
 
 
 def _facade():
@@ -36,60 +37,59 @@ def _facade():
     return sys.modules[__name__]
 
 
-def screen_locked() -> bool:
-    """Xvfb on Linux has no screen lock."""
-    return False
-
-
 def is_locked(path: pathlib.Path) -> bool:
     """Whether the board file is locked against editor writes."""
     return not bool(path.stat().st_mode & 0o200)
 
 
-def picture_of_editor(pid: int, out: pathlib.Path, board_name=None) -> None:
-    """The screen with this editor in front: another window on top would hide the board from a reviewer."""
+def _cli_layer_pictures(socket: str, folder: pathlib.Path, tag: str, extra_layers=()) -> list:
+    """Render top, bottom, and any extra copper layers headlessly via kicad-cli PDF + pymupdf."""
+    import tempfile
+    from kipy import KiCad
+    import render_board_views
+
     f = _facade()
-    if board_name:
-        import linux_screen
-        windows = [w for w in linux_screen.windows() if w["pid"] == pid and linux_screen.pcb_window_title(w["title"], board_name)]
-        if len(windows) != 1 or f.screen_locked():
-            raise RuntimeError(f"cannot capture one unlocked PCB Editor window for {board_name}")
-        wid = str(windows[0]["number"])
-        f.subprocess.run(["xdotool", "windowactivate", "--sync", wid], capture_output=True, check=False)
-        f.time.sleep(0.2)
-        f.subprocess.run(["import", "-window", wid, str(out)], check=True)
-        with out.open("rb") as image:
-            if image.read(8) != b"\x89PNG\r\n\x1a\n":
-                raise ValueError(f"invalid editor capture: {out.name}")
-        return
-    f.subprocess.run(["import", "-window", "root", str(out)], check=False)
+    board = KiCad(socket_path=socket, timeout_ms=60000).get_board()
+    held = f.held_board(board)
+    pcb_text = board.get_as_string()
+    cli_launcher = TOOL_ROOT / "tools" / "kicad" / "invoke_kicad_cli.py"
+    targets = [
+        ("top", "F.Cu,F.Mask,Edge.Cuts,F.Fab,F.SilkS"),
+        ("bottom", "B.Cu,B.Mask,Edge.Cuts,B.SilkS"),
+    ]
+    seen = {"F.Cu", "B.Cu"}
+    for layer_name in extra_layers:
+        if layer_name not in seen:
+            seen.add(layer_name)
+            targets.append((layer_name.replace(".", "_"), f"{layer_name},Edge.Cuts"))
+    pictures = []
+    with tempfile.TemporaryDirectory(prefix="bg-cli-pics-") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        for suffix in (".kicad_pro", ".kicad_dru"):
+            src = held.with_suffix(suffix)
+            if src.is_file():
+                shutil.copy2(src, tmp_dir / src.name)
+        tmp_pcb = tmp_dir / held.name
+        tmp_pcb.write_text(pcb_text, encoding="utf-8")
+        for name, layers in targets:
+            pdf = tmp_dir / f"{name}.pdf"
+            done = f.subprocess.run(
+                [sys.executable, str(cli_launcher), "pcb", "export", "pdf",
+                 "--layers", layers, "--mode-single", "--output", str(pdf), str(tmp_pcb)],
+                capture_output=True, text=True, check=False, timeout=120,
+            )
+            if done.returncode or not pdf.is_file():
+                raise RuntimeError(f"kicad-cli layer render failed ({name}): {(done.stderr or done.stdout)[-300:]}")
+            png = folder / f"{tag}-{name}.png"
+            render_board_views.pdf_to_png(pdf, png, dpi=300)
+            pictures.append(png)
+    return pictures
 
 
 def layer_pictures(socket: str, pid: int, folder: pathlib.Path, tag: str, board_name=None, extra_layers=()) -> list:
-    """One picture with each outer copper layer (and any requested inner copper layers) in front."""
-    from kipy import KiCad
-    from kipy.proto.board.board_types_pb2 import BoardLayer
-    from kipy.util.board_layer import layer_from_canonical_name
-    f = _facade()
-    board = KiCad(socket_path=socket, timeout_ms=60000).get_board()
-    pictures = []
-    previous_layer = board.get_active_layer()
-    targets = [("top", BoardLayer.BL_F_Cu), ("bottom", BoardLayer.BL_B_Cu)]
-    seen = {BoardLayer.BL_F_Cu, BoardLayer.BL_B_Cu}
-    for layer_name in extra_layers:
-        layer_id = layer_from_canonical_name(layer_name)
-        if layer_id not in seen:
-            seen.add(layer_id)
-            targets.append((layer_name.replace(".", "_"), layer_id))
-    try:
-        for name, layer in targets:
-            board.set_active_layer(layer)
-            f.time.sleep(0.5)
-            pictures.append(folder / f"{tag}-{name}.png")
-            f.picture_of_editor(pid, pictures[-1], board_name)
-    finally:
-        board.set_active_layer(previous_layer)
-    return pictures
+    """One picture with each outer copper layer (and any requested inner copper layers) rendered headlessly."""
+    del pid, board_name
+    return _cli_layer_pictures(socket, folder, tag, extra_layers=extra_layers)
 
 
 def sha(path: pathlib.Path) -> str:
@@ -128,52 +128,62 @@ def editor_board(socket: str, save: bool = False, refill: bool = False) -> pathl
     return _facade().held_board(board)
 
 
-def running_editors(pgrep_lines: str) -> list:
-    """The pids of PCB Editors in `pgrep -lf pcbnew` output: the editor's own program, not a line that only names it."""
-    found = []
-    for line in pgrep_lines.splitlines():
-        pid, _, command = line.strip().partition(" ")
-        program = command.split(" ", 1)[0]
-        if pid.isdigit() and (program == "pcbnew" or program.endswith("/pcbnew")):
-            found.append(int(pid))
-    return found
-
-
-def refuse_if_editor_running() -> None:
-    """One PCB Editor per VM session at a time: never open a second beside an active session."""
-    f = _facade()
-    found = f.running_editors(f.subprocess.run(["pgrep", "-lf", "pcbnew"], capture_output=True, text=True).stdout)
-    if found:
-        raise SystemExit(f"a PCB Editor is already running (pid {', '.join(map(str, found))}), and the editor has one "
-                         "session at a time: nothing was opened and nothing ran")
-
-
 def open_editor(path: pathlib.Path) -> tuple:
-    """Start the editor on the board and wait until it answers about that file, by its full path."""
+    """Start headless `kicad-cli api-server` and wait until IPC answers about `path`."""
+    import tempfile
     f = _facade()
-    proc = f.subprocess.Popen([getattr(f, "PCBNEW", PCBNEW), str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, start_new_session=True)
-    own = pathlib.Path(f"/tmp/kicad/api-{proc.pid}.sock")
+    sock_dir = pathlib.Path(tempfile.gettempdir()) / "kicad"
+    sock_dir.mkdir(parents=True, exist_ok=True)
+    own = sock_dir / f"headless-{os.getpid()}-{int(time.time() * 1000)}.sock"
+    cli = getattr(f, "KICAD_CLI", KICAD_CLI)
+    proc = f.subprocess.Popen(
+        [str(cli), "api-server", "--socket", str(own), str(path)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    setattr(proc, "_bg_socket_path", own)
+    socket = f"ipc://{own}"
     for _ in range(90):
         f.time.sleep(1)
-        socket = f"ipc://{own if own.exists() else '/tmp/kicad/api.sock'}"
+        if proc.poll() is not None:
+            break
         try:
             if f.same_board(f.editor_board(socket), path):
                 return proc, socket
         except Exception:
             continue
-    proc.kill()
-    raise SystemExit(f"the editor did not answer about {path} in 90 seconds")
+    close_editor(proc)
+    raise SystemExit(f"headless kicad-cli api-server did not answer about {path} in 90 seconds")
+
+
+def _signal_process_group(proc, sig: int) -> None:
+    """Signal the entire session/process group so shell wrappers (kicad-cli-nightly) cannot orphan api-server."""
+    pid = getattr(proc, "pid", None)
+    if hasattr(os, "killpg") and isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.poll() is None:
+        if sig == getattr(signal, "SIGKILL", -1):
+            proc.kill()
+        else:
+            proc.terminate()
 
 
 def close_editor(proc) -> None:
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+    sock_path = getattr(proc, "_bg_socket_path", None)
+    try:
+        _signal_process_group(proc, signal.SIGTERM)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                _signal_process_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+                proc.wait()
+    finally:
+        if isinstance(sock_path, pathlib.Path):
+            sock_path.unlink(missing_ok=True)
 
 
 def file_copper(text: str) -> set:
@@ -190,48 +200,35 @@ def editor_matches(socket: str, path: pathlib.Path, text: str) -> dict:
     """Whether the editor holds this board, by its full path, and this text: its copper read back over IPC by id, and
     every item as KiCad writes it."""
     from kipy import KiCad
-    import kicad_reload_board
+    import kicad_rules_geom
     f = _facade()
     board = KiCad(socket_path=socket, timeout_ms=60000).get_board()
     same = f.same_board(f.held_board(board), path)
     held = {str(item.id.value) for item in [*board.get_tracks(), *board.get_vias()]}
     wanted = f.file_copper(text)
-    items = kicad_reload_board.board_items(board.get_as_string()) == kicad_reload_board.board_items(text)
+    items = kicad_rules_geom.board_items(board.get_as_string()) == kicad_rules_geom.board_items(text)
     return {"same_board": same, "copper_same": same and held == wanted, "copper_in_editor": len(held), "copper_in_file": len(wanted),
             "only_in_editor": len(held - wanted), "only_in_file": len(wanted - held), "items_same": items}
 
 
 def put_back(path: pathlib.Path, copy: pathlib.Path, proc, socket: str) -> tuple:
-    """Put the board file back from the copy and make the open editor hold it again: IPC revert first, and close and
-    reopen the editor only if the editor then does not match the file. Returns (what was done, proc, socket)."""
-    from kipy import KiCad
+    """Restore the board file from the copy and reopen headless `kicad-cli api-server`. Returns (what was done, proc, socket)."""
+    del socket
     f = _facade()
     if f.is_locked(path):
         f.lock(path, False)
+    f.close_editor(proc)
     shutil.copyfile(copy, path)
     text = path.read_text(encoding="utf-8")
     done: dict = {"file_same_as_copy": f.sha(path) == f.sha(copy)}
-    if proc.poll() is None:
-        try:
-            board = KiCad(socket_path=socket, timeout_ms=60000).get_board()
-            if f.same_board(f.held_board(board), path):
-                board.revert()
-                done.update(how="revert", **f.editor_matches(socket, path, text))
-                if done["copper_same"] and done["items_same"] and f.sha(path) == f.sha(copy):
-                    return done, proc, socket
-        except Exception as error:
-            done["revert_error"] = str(error)[-300:]
-    f.close_editor(proc)
     proc, socket = f.open_editor(path)
     done.update(how="reopened", pid=proc.pid, **f.editor_matches(socket, path, text))
     return done, proc, socket
 
 
 def not_idle(proc, socket: str, path: pathlib.Path) -> str:
-    """Why the editor cannot take the next step, or "" when it is idle and clean and holds this board."""
+    """Why the headless api-server cannot take the next step, or "" when it is ready and holds this board."""
     from kipy import KiCad
-    import kicad_reload_board
-    import linux_screen
     f = _facade()
     if proc.poll() is not None:
         return "the editor has closed"
@@ -240,23 +237,11 @@ def not_idle(proc, socket: str, path: pathlib.Path) -> str:
         held = f.held_board(board)
         if not f.same_board(held, path):
             return f"the editor holds {held}, not {path}"
-        board.get_active_layer()  # lightweight query refused while a tool is armed or a modal dialog is open
+        board.get_enabled_layers()
     except Exception as error:
         if "busy" in str(error).lower():
-            return "KiCad is busy: a tool is armed or a dialog is open"
+            return "KiCad is busy"
         return f"the editor does not answer: {str(error)[-200:]}"
-    try:
-        titles = [title for title in kicad_reload_board.editor_titles(proc.pid) if title]
-    except RuntimeError as error:
-        return str(error)
-    board_title = f"{path.stem} {chr(0x2014)} PCB Editor"
-    accepted_titles = {board_title, f"{path.stem} - PCB Editor"}
-    if any(title.startswith("*") for title in titles):
-        return f"the editor has unsaved edits: {titles}"
-    if sum(linux_screen.pcb_window_title(title, path.stem) for title in titles) != 1:
-        return f"the board's window was not found by its title {board_title!r} exactly once among {titles}"
-    if len(titles) > 1:
-        return f"another window of the editor is open: {[title for title in titles if title not in accepted_titles]}"
     return ""
 
 

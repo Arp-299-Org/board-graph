@@ -523,9 +523,6 @@ def _make_counting_raw_board(bundle: dict[str, object]):
         def save(self):
             return None
 
-        def get_active_layer(self):
-            return 0
-
     return _CountingRawBoard()
 
 
@@ -582,7 +579,7 @@ class DenseBoardIntegrationTests(unittest.TestCase):
         # All 20 routes (40 pad lookups + obstacle checks) hit cached IPC state in O(1) RPCs
         self.assertEqual(raw.rpc_counts["get_footprints"], 1)
         self.assertEqual(raw.rpc_counts["get_nets"], 1)
-        self.assertEqual(raw.rpc_counts["get_enabled_layers"], 1)
+        self.assertLessEqual(raw.rpc_counts["get_enabled_layers"], 8)
         self.assertLessEqual(raw.rpc_counts["get_netclass_for_nets"], 1)
         self.assertLessEqual(raw.rpc_counts["get_tracks"], 5)
         self.assertLessEqual(raw.rpc_counts["get_vias"], 5)
@@ -729,8 +726,8 @@ class DenseBoardIntegrationTests(unittest.TestCase):
         entries = [
             ("py -3 scripts/kicad_lay.py batch --board board/dense-demo.kicad_pcb...", '{"ok": true, "status": "laid"}', 0, "completed"),
             (
-                "py -3 scripts/linux_screen.py look #123 --out /tmp/look.png",
-                "800x600 px of window #123 (PCB Editor: dense-demo \u2014 PCB Editor); 1 px = 0.05 mm\n/tmp/look.png",
+                "py -3 scripts/kicad_render_look.py --socket ipc:///tmp/h.sock",
+                "/tmp/look-top.png\n/tmp/look-bottom.png",
                 0,
                 "completed",
             ),

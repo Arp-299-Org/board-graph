@@ -1,0 +1,77 @@
+FROM ubuntu:24.04
+
+LABEL org.opencontainers.image.source="https://github.com/Arp-299-Org/board-graph" \
+      org.opencontainers.image.description="Smoke-gated Ubuntu 24.04 + KiCad 11 nightly headless IPC base image for board-graph"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    KICAD_CLI=/usr/bin/kicad-cli-nightly \
+    KICAD_SHARE=/usr/share/kicad-nightly \
+    KICAD_CONFIG_VERSION=10.99 \
+    KICAD_PYTHON=/usr/bin/python3 \
+    KICAD_IPC_PYTHON=/opt/board-graph/.venv-kicad-ipc/bin/python \
+    PATH="/opt/board-graph/.venv-kicad-ipc/bin:${PATH}"
+
+ARG CACHE_BUST=1
+
+RUN echo "cache-bust=${CACHE_BUST}" >/dev/null \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    gnupg \
+    python3 \
+    python3-pip \
+    python3-venv \
+    rsync \
+    software-properties-common \
+    && add-apt-repository -y ppa:kicad/kicad-dev-nightly \
+    && apt-get update \
+    && EXTRA_LIBS="" \
+    && if apt-cache show kicad-nightly-symbols >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-symbols"; fi \
+    && if apt-cache show kicad-nightly-footprints >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-footprints"; fi \
+    && if [ -z "$EXTRA_LIBS" ] && apt-cache show kicad-nightly-libraries >/dev/null 2>&1; then EXTRA_LIBS="kicad-nightly-libraries"; fi \
+    && apt-get install -y --no-install-recommends kicad-nightly $EXTRA_LIBS \
+    && mkdir -p /usr/share/kicad-nightly/template \
+    && for tbl in sym-lib-table fp-lib-table; do \
+         if [ ! -f "/usr/share/kicad-nightly/template/$tbl" ]; then \
+           found="$(find /usr/share/kicad* -name "$tbl" -type f 2>/dev/null | head -n 1)"; \
+           if [ -n "$found" ]; then cp "$found" "/usr/share/kicad-nightly/template/$tbl"; fi; \
+         fi; \
+         test -f "/usr/share/kicad-nightly/template/$tbl" || { find /usr/share/kicad* -name '*-lib-table' 2>/dev/null; exit 1; }; \
+       done \
+    && if [ ! -x /usr/bin/kicad-cli-nightly ] && [ -x /usr/bin/kicad-cli ]; then \
+         ln -s /usr/bin/kicad-cli /usr/bin/kicad-cli-nightly; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/board-graph
+COPY scripts/kicad-ipc-requirements.txt /tmp/kicad-ipc-requirements.txt
+
+RUN /usr/bin/python3 -m venv /opt/board-graph/.venv-kicad-ipc \
+    && /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir \
+       setuptools wheel pymupdf -r /tmp/kicad-ipc-requirements.txt \
+    && /usr/bin/python3 - <<'PY' \
+    && rm -f /tmp/kicad-ipc-requirements.txt
+import datetime, hashlib, json, pathlib, subprocess
+
+def dpkg_ver(pkg: str) -> str | None:
+    res = subprocess.run(["dpkg-query", "-W", "-f=${Version}", pkg], capture_output=True, text=True)
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+cli_ver = subprocess.run(["/usr/bin/kicad-cli-nightly", "--version"], capture_output=True, text=True, check=True).stdout.strip()
+pkgs = {}
+for name in ("kicad-nightly", "kicad-nightly-symbols", "kicad-nightly-footprints", "kicad-nightly-libraries"):
+    ver = dpkg_ver(name)
+    if ver:
+        pkgs[name] = ver
+
+req_sha = hashlib.sha256(pathlib.Path("/tmp/kicad-ipc-requirements.txt").read_bytes()).hexdigest().upper()
+manifest = {
+    "kicad_nightly_dpkg": pkgs.get("kicad-nightly", "unknown"),
+    "kicad_cli_version": cli_ver,
+    "packages": pkgs,
+    "ipc_requirements_sha256": req_sha,
+    "built_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+}
+pathlib.Path("/etc/kicad-nightly-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+PY

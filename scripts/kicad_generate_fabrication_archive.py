@@ -18,8 +18,10 @@ one bundle file that can be checked by content is.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -29,7 +31,7 @@ import zipfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from kicad_sexp import copper_layers, parse  # noqa: E402
 
-KICAD_CLI = pathlib.Path(__file__).resolve().parents[1] / 'tools/kicad/invoke_kicad_cli.py'
+KICAD_CLI = pathlib.Path(__file__).resolve().parents[1] / "tools" / "kicad" / "invoke_kicad_cli.py"
 
 # Every layer the archive holds besides copper, by KiCad's own names, which kicad-cli takes even when a project
 # has renamed a layer (e.g., Edge.Cuts renamed in a legacy library import). Order matters only for readability.
@@ -47,6 +49,11 @@ _BOARD_HEADER_TAGS = frozenset({
     "version", "generator", "generator_version", "general",
     "paper", "title_block", "layers", "setup", "net",
 })
+_EXPORT_CREATION_DATE = b"2020-01-01T00:00:00+00:00"
+_EXPORT_DATE_LINE = re.compile(
+    rb"^(%TF\.CreationDate,|; #@! TF\.CreationDate,|(?:G04 Created by KiCad|; DRILL file KiCad)[^\r\n]*? date )"
+    rb"[^*\r\n]*", re.MULTILINE,
+)
 
 
 def _node_is_hidden(node: list) -> bool:
@@ -92,17 +99,32 @@ def board_copper(board: pathlib.Path) -> list[str]:
     return copper
 
 
+def _declared_layers(parsed: list) -> set[str]:
+    """Layer names and display aliases enabled in the board's top-level (layers ...) table."""
+    declared: set[str] = set()
+    for item in parsed[1:]:
+        if isinstance(item, list) and item and item[0] == "layers":
+            for entry in item[1:]:
+                if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], str):
+                    declared.add(entry[1])
+                    if len(entry) >= 4 and isinstance(entry[3], str):
+                        declared.add(entry[3])
+    return declared
+
+
 def board_extra_layers(board: pathlib.Path) -> list[str]:
-    """Optional fabrication drawing/comment layers populated on the saved board (beyond standard copper/mask/silk/paste/Edge.Cuts)."""
+    """Optional fabrication drawing/comment layers enabled in (layers ...) and populated on the saved board."""
     parsed = parse(pathlib.Path(board).read_text(encoding="utf-8"))
+    declared = _declared_layers(parsed)
     used: set[str] = set()
     for item in parsed[1:]:
         if isinstance(item, list) and item and item[0] not in _BOARD_HEADER_TAGS:
             _collect_used_layers(item, used)
+    # kicad-cli pcb export gerbers skips any optional layer absent from the board's (layers ...) table.
     return [
         layer
         for layer, (aliases, _suffix) in OPTIONAL_USER_LAYERS.items()
-        if any(alias in used for alias in aliases)
+        if any(alias in declared for alias in aliases) and any(alias in used for alias in aliases)
     ]
 
 
@@ -124,10 +146,28 @@ def fabrication_member_suffixes(extra: list[str] | tuple[str, ...] = ()) -> set[
 
 
 def run(cmd: list[str]) -> None:
-    result = subprocess.run([sys.executable, '-X', 'utf8', *cmd], capture_output=True,
-                            text=True, creationflags=0x08000000 if sys.platform == 'win32' else 0)
+    result = subprocess.run([sys.executable, "-X", "utf8", *cmd], capture_output=True, text=True)
     if result.returncode != 0:
         raise SystemExit(f"{cmd[1:3]} failed:\n{result.stdout}\n{result.stderr}")
+
+
+def write_zip_member(archive: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+    info = zipfile.ZipInfo(arcname, date_time=(2020, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = 0o100644 << 16
+    archive.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+
+
+def _reproducible_fabrication_bytes(path: pathlib.Path) -> bytes:
+    data = path.read_bytes()
+    if path.suffix.lower() == ".gbrjob":
+        job = json.loads(data)
+        header = job.get("Header", {})
+        if "CreationDate" in header:
+            header["CreationDate"] = _EXPORT_CREATION_DATE.decode("ascii")
+            return (json.dumps(job, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        return data
+    return _EXPORT_DATE_LINE.sub(lambda match: match[1] + _EXPORT_CREATION_DATE, data)
 
 
 def main() -> None:
@@ -138,7 +178,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if not KICAD_CLI.is_file():
-        raise SystemExit(f"kicad-cli not found at {KICAD_CLI}")
+        raise SystemExit(f"KiCad CLI launcher not found at {KICAD_CLI}")
     board = args.board.resolve()
     try:
         copper = board_copper(board)
@@ -166,12 +206,12 @@ def main() -> None:
              "--generate-map", "--map-format", "gerberx2",
              str(board)])
 
-        produced = sorted(p for p in stage.iterdir() if p.is_file())
+        produced = sorted((p for p in stage.iterdir() if p.is_file()), key=lambda p: p.name)
         if not produced:
             raise SystemExit("kicad-cli produced no fabrication files")
-        with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(out_zip, "w") as archive:
             for path in produced:
-                archive.write(path, path.name)
+                write_zip_member(archive, path.name, _reproducible_fabrication_bytes(path))
 
     with zipfile.ZipFile(out_zip) as archive:
         names = sorted(pathlib.PurePosixPath(n).name for n in archive.namelist())

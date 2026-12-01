@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Unit tests for Linux + Xvfb Mode: ipc runner support across kicad_install, editor_step_kicad, kicad_reload_board, mac, routing providers, and routing_run."""
+"""Unit tests for Linux headless Mode: ipc runner support across kicad_install, editor_step_kicad, routing providers, and routing_run."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
 import pathlib
+import sqlite3
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,18 +19,17 @@ from unittest import mock
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 ROOT = SCRIPTS_DIR.parent
 KICAD_TOOLS_DIR = ROOT / "tools" / "kicad"
-for _p in (SCRIPTS_DIR, KICAD_TOOLS_DIR):
+for _p in (SCRIPTS_DIR, KICAD_TOOLS_DIR, ROOT / "docker"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 sys.modules.setdefault("kipy", SimpleNamespace(KiCad=object))
 
 import editor_step_kicad  # noqa: E402
+import benchmark_report  # noqa: E402
+import board_heal  # noqa: E402
 import kicad_install  # noqa: E402
-import kicad_reload_board  # noqa: E402
-import linux_screen  # noqa: E402
-import routing_codex  # noqa: E402
-import routing_gemini  # noqa: E402
+import kicad_ipc  # noqa: E402
 import routing_run  # noqa: E402
 
 
@@ -37,35 +37,28 @@ class KicadInstallLinuxTests(unittest.TestCase):
     def test_linux_paths_and_env_overrides(self):
         with mock.patch.object(sys, "platform", "linux"):
             with mock.patch.dict(os.environ, {}, clear=False):
-                for key in ("KICAD_CLI", "KICAD_PCBNEW", "KICAD_PYTHON"):
+                for key in ("KICAD_CLI", "KICAD_PYTHON", "KICAD_SHARE"):
                     os.environ.pop(key, None)
-                with mock.patch("shutil.which", return_value=None):
+                with mock.patch("shutil.which", return_value=None), mock.patch.object(pathlib.Path, "is_dir", return_value=False):
                     reloaded = importlib.reload(kicad_install)
                     self.assertEqual(reloaded.KICAD_CLI.as_posix(), "/usr/bin/kicad-cli")
-                    self.assertEqual(reloaded.KICAD_PCBNEW.as_posix(), "/usr/bin/pcbnew")
                     self.assertEqual(reloaded.KICAD_PYTHON.as_posix(), "/usr/bin/python3")
                     self.assertEqual(reloaded.KICAD_SHARE.as_posix(), "/usr/share/kicad")
             with mock.patch.dict(
                 os.environ,
                 {
                     "KICAD_CLI": "/opt/kicad/bin/kicad-cli",
-                    "KICAD_PCBNEW": "/opt/kicad/bin/pcbnew",
                     "KICAD_PYTHON": "/opt/kicad/bin/python3",
                 },
                 clear=False,
             ):
                 reloaded = importlib.reload(kicad_install)
                 self.assertEqual(reloaded.KICAD_CLI.as_posix(), "/opt/kicad/bin/kicad-cli")
-                self.assertEqual(reloaded.KICAD_PCBNEW.as_posix(), "/opt/kicad/bin/pcbnew")
                 self.assertEqual(reloaded.KICAD_PYTHON.as_posix(), "/opt/kicad/bin/python3")
         importlib.reload(kicad_install)
 
 
 class EditorStepKicadLinuxTests(unittest.TestCase):
-    def test_screen_locked_returns_false_on_linux(self):
-        with mock.patch.object(editor_step_kicad.sys, "platform", "linux"):
-            self.assertFalse(editor_step_kicad.screen_locked())
-
     def test_lock_and_is_locked_toggle_write_bits_on_linux(self):
         with tempfile.TemporaryDirectory() as td:
             board = pathlib.Path(td) / "demo.kicad_pcb"
@@ -78,100 +71,90 @@ class EditorStepKicadLinuxTests(unittest.TestCase):
                 editor_step_kicad.lock(board, False)
                 self.assertFalse(editor_step_kicad.is_locked(board))
 
-    def test_picture_of_editor_linux_uses_import_and_checks_png(self):
+
+class DrcCacheTests(unittest.TestCase):
+    def test_cli_version_probes_the_launcher_binary_once_and_handles_errors(self):
+        kicad_ipc._cli_version.cache_clear()
+        self.addCleanup(kicad_ipc._cli_version.cache_clear)
+        launcher = kicad_ipc.invoke_kicad_cli_path()
+        executable = pathlib.Path("kicad-cli-nightly")
+        with (
+            mock.patch.object(kicad_install, "KICAD_CLI", executable),
+            mock.patch.object(kicad_ipc.subprocess, "run", return_value=SimpleNamespace(stdout="10.99.0\n")) as probe,
+        ):
+            self.assertEqual(kicad_ipc._cli_version(launcher), "10.99.0")
+            self.assertEqual(kicad_ipc._cli_version(launcher), "10.99.0")
+            probe.assert_called_once_with([str(executable), "--version"], capture_output=True, text=True, check=True, timeout=10)
+            probe.side_effect = FileNotFoundError
+            self.assertEqual(kicad_ipc._cli_version(pathlib.Path("missing-cli")), "unknown")
+
+    def test_cached_drc_report_separates_versions_at_the_same_cli_path(self):
         with tempfile.TemporaryDirectory() as td:
-            out = pathlib.Path(td) / "editor.png"
-            calls = []
+            root = pathlib.Path(td)
+            cache_dir = root / "cache"
+            cli_path = kicad_ipc.invoke_kicad_cli_path()
+            report = {"violations": [], "unconnected_items": []}
 
-            def fake_run(cmd, **_kwargs):
-                calls.append(cmd)
-                if cmd[0] == "import":
-                    out.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-            with (
-                mock.patch.object(editor_step_kicad.sys, "platform", "linux"),
-                mock.patch.object(editor_step_kicad.time, "sleep"),
-                mock.patch.object(editor_step_kicad.subprocess, "run", side_effect=fake_run),
-                mock.patch.object(
-                    linux_screen,
-                    "windows",
-                    return_value=[{"number": 42, "app": "pcbnew", "pid": 999, "title": "demo - PCB Editor", "bounds": [0, 0, 800, 600]}],
-                ),
-            ):
-                editor_step_kicad.picture_of_editor(999, out, "demo")
-            self.assertEqual(calls[0], ["xdotool", "windowactivate", "--sync", "42"])
-            self.assertEqual(calls[1], ["import", "-window", "42", str(out)])
-
-            def fake_bad_run(cmd, **_kwargs):
-                if cmd[0] == "import":
-                    out.write_bytes(b"not-a-png")
-                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            def write_report(command, **_kwargs):
+                self.assertEqual(command[:2], [sys.executable, str(cli_path)])
+                output = pathlib.Path(command[command.index("--output") + 1])
+                output.write_text(json.dumps(report), encoding="utf-8")
 
             with (
-                mock.patch.object(editor_step_kicad.sys, "platform", "linux"),
-                mock.patch.object(editor_step_kicad.time, "sleep"),
-                mock.patch.object(editor_step_kicad.subprocess, "run", side_effect=fake_bad_run),
-                mock.patch.object(
-                    linux_screen,
-                    "windows",
-                    return_value=[{"number": 42, "app": "pcbnew", "pid": 999, "title": "demo — PCB Editor", "bounds": [0, 0, 800, 600]}],
-                ),
-                self.assertRaisesRegex(ValueError, "invalid editor capture"),
+                mock.patch.object(kicad_ipc, "_cli_version", return_value="10.99.0-first") as version,
+                mock.patch.object(kicad_ipc.subprocess, "run", side_effect=write_report) as drc,
             ):
-                editor_step_kicad.picture_of_editor(999, out, "demo")
+                args = (root, "demo", "(kicad_pcb)", cli_path)
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                first_keys = {entry.name for entry in cache_dir.glob("*.json")}
+                self.assertEqual(len(first_keys), 1)
 
+                version.return_value = "10.99.0-second"
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                second_keys = {entry.name for entry in cache_dir.glob("*.json")}
+                self.assertEqual(len(second_keys - first_keys), 1)
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
 
-class ReloadBoardLinuxTests(unittest.TestCase):
-    def test_editor_titles_requires_display_and_parses_xdotool(self):
-        with mock.patch.object(kicad_reload_board.sys, "platform", "linux"):
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("DISPLAY", None)
-                with self.assertRaisesRegex(RuntimeError, "DISPLAY is not set"):
-                    kicad_reload_board.editor_titles(123)
+            self.assertEqual(version.call_args_list, [mock.call(cli_path)] * 3)
+            self.assertEqual(drc.call_count, 2)
 
-            def fake_xdotool(cmd, **_kwargs):
-                if cmd == ["xdotool", "search", "--onlyvisible", "--pid", "123"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="101\n102\n", stderr="")
-                if cmd == ["xdotool", "getwindowname", "101"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="demo - PCB Editor\n", stderr="")
-                if cmd == ["xdotool", "getwindowname", "102"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
-                raise AssertionError(cmd)
+    def test_cached_drc_report_separates_nightly_binaries_with_the_same_version(self):
+        kicad_ipc._cli_version.cache_clear()
+        kicad_ipc._hash_cli_binary.cache_clear()
+        self.addCleanup(kicad_ipc._cli_version.cache_clear)
+        self.addCleanup(kicad_ipc._hash_cli_binary.cache_clear)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            binary = root / "kicad-cli-nightly"
+            binary.write_bytes(b"first nightly")
+            cache_dir = root / "cache"
+            report = {"violations": [], "unconnected_items": []}
+            args = (root, "demo", "(kicad_pcb)", kicad_ipc.invoke_kicad_cli_path())
+
+            def run_cli(command, **_kwargs):
+                if command == [str(binary), "--version"]:
+                    return SimpleNamespace(stdout="10.99.0\n")
+                output = pathlib.Path(command[command.index("--output") + 1])
+                output.write_text(json.dumps(report), encoding="utf-8")
 
             with (
-                mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False),
-                mock.patch.object(kicad_reload_board.shutil, "which", return_value="/usr/bin/xdotool"),
-                mock.patch.object(kicad_reload_board.subprocess, "run", side_effect=fake_xdotool),
+                mock.patch.object(kicad_install, "KICAD_CLI", binary),
+                mock.patch.object(kicad_ipc.subprocess, "run", side_effect=run_cli) as run,
             ):
-                self.assertEqual(kicad_reload_board.editor_titles(123), ["demo - PCB Editor", ""])
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                first_keys = set(cache_dir.glob("*.json"))
+                self.assertEqual(len(first_keys), 1)
+                binary.write_bytes(b"different nightly at the same path")
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                self.assertEqual(len(set(cache_dir.glob("*.json")) - first_keys), 1)
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
 
-            with (
-                mock.patch.dict(os.environ, {"DISPLAY": ":99"}, clear=False),
-                mock.patch.object(kicad_reload_board.shutil, "which", return_value="/usr/bin/xdotool"),
-                mock.patch.object(
-                    kicad_reload_board.subprocess,
-                    "run",
-                    return_value=subprocess.CompletedProcess([], 1, stdout="", stderr=""),
-                ),
-            ):
-                self.assertEqual(kicad_reload_board.editor_titles(123), [])
+            self.assertEqual(run.call_count, 3)  # One version probe and two DRC runs.
+            self.assertEqual(kicad_ipc._hash_cli_binary.cache_info().hits, 1)
+            self.assertEqual(kicad_ipc._cli_fingerprint(root / "missing-cli"), "unknown")
 
 
-class ScreenAndRoutingLinuxTests(unittest.TestCase):
-    def test_pcb_window_title_accepts_emdash_and_hyphen_and_rejects_unsaved(self):
-        self.assertTrue(linux_screen.pcb_window_title("demo — PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("demo [Read Only] — PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("demo - PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("demo [Read Only] - PCB Editor", "demo"))
-        self.assertTrue(linux_screen.pcb_window_title("*demo - PCB Editor", "demo"))
-        self.assertFalse(linux_screen.pcb_window_title("other - PCB Editor", "demo"))
-
-    def test_operator_env_forwards_display_and_xauthority(self):
-        for mod in (routing_gemini, routing_codex):
-            self.assertIn("DISPLAY", mod.OPERATOR_ENV)
-            self.assertIn("XAUTHORITY", mod.OPERATOR_ENV)
-
+class RoutingLinuxTests(unittest.TestCase):
     def test_wrapper_and_prepare_host_support_linux_vm_and_kicad_ipc_python(self):
         args = argparse.Namespace(
             steps="~/steps",
@@ -203,32 +186,6 @@ class ScreenAndRoutingLinuxTests(unittest.TestCase):
         ensure_mock.assert_called_once()
         self.assertEqual(res["runner_commit"], "abc123")
 
-    def test_linux_screen_lists_windows_cleanly(self):
-        fake = [{"number": 42, "app": "PCB Editor", "pid": 999, "bounds": [0, 0, 1600, 900], "title": "demo — PCB Editor"}]
-        with mock.patch.object(linux_screen, "windows", return_value=fake):
-            self.assertEqual(linux_screen.main(["windows"]), 0)
-
-    def test_audit_commands_accepts_linux_hyphen_pcb_window_titles(self):
-        for title in (
-            "demo - PCB Editor",
-            "demo [Read Only] - PCB Editor",
-            "*demo - PCB Editor",
-            "demo — PCB Editor",
-            "demo [Read Only] — PCB Editor",
-        ):
-            with self.subTest(title=title):
-                out = f"/tmp/look.png\n1600 x 900 px of window #42 (PCB Editor: {title}); 1 px = 1.000 points.\n"
-                entries = [
-                    ("python3 scripts/kicad_lay.py route J1.1 J2.1 --layer F.Cu", '{"ok":true,"status":"laid"}', 0, "completed", 0.5),
-                    ('python3 scripts/linux_screen.py look "PCB Editor"', out, 0, "completed", 0.2),
-                ]
-                audited = routing_codex.audit_commands(entries, board_stem="demo")
-                self.assertEqual(audited["look"], 1)
-                self.assertTrue(audited["looked_after_edit"])
-        bad_out = "/tmp/look.png\n1600 x 900 px of window #42 (PCB Editor: other - PCB Editor); 1 px = 1.000 points.\n"
-        bad = routing_codex.audit_commands([('python3 scripts/linux_screen.py look "PCB Editor"', bad_out, 0, "completed", 0.2)], board_stem="demo")
-        self.assertEqual(bad["look"], 0)
-
     def test_default_claude_bin_and_poll_seconds_and_linux_vm_tools(self):
         import editor_step
         with mock.patch.dict(os.environ, {"BOARD_GRAPH_CLAUDE_BIN": "/opt/claude/bin/claude"}, clear=False):
@@ -245,13 +202,32 @@ class ScreenAndRoutingLinuxTests(unittest.TestCase):
         bootstrap = ROOT / "docker" / "bootstrap_linux_vm.sh"
         self.assertTrue(bootstrap.is_file())
         self.assertNotIn(b"\r\n", bootstrap.read_bytes())
+        self.assertIn("scripts/kicad-ipc-requirements.txt", bootstrap.read_text(encoding="utf-8"))
 
-        import contextlib
-        import sqlite3
-        sys.path.insert(0, str(ROOT / "docker"))
-        import benchmark_report  # noqa: E402
+        base_df = ROOT / "docker" / "Dockerfile.kicad-nightly-base"
+        app_df = ROOT / "docker" / "Dockerfile.nightly"
+        pin_ref = ROOT / "docker" / "kicad-nightly-base.ref"
+        smoke_wf = ROOT / ".github" / "workflows" / "linux-kicad-smoke.yml"
+        refresh_wf = ROOT / ".github" / "workflows" / "refresh-kicad-nightly.yml"
+        for p in (base_df, app_df, pin_ref, smoke_wf, refresh_wf):
+            self.assertTrue(p.is_file(), f"missing {p}")
+        self.assertIn("scripts/kicad-ipc-requirements.txt", base_df.read_text(encoding="utf-8"))
+        app_text = app_df.read_text(encoding="utf-8")
+        self.assertIn("ARG BASE_IMAGE=", app_text)
+        self.assertIn("FROM ${BASE_IMAGE}", app_text)
+        smoke_text = smoke_wf.read_text(encoding="utf-8")
+        self.assertIn("docker/kicad-nightly-base.ref", smoke_text)
+        self.assertIn("docker/Dockerfile.kicad-nightly-base", smoke_text)
+        refresh_text = refresh_wf.read_text(encoding="utf-8")
+        smoke_pos = refresh_text.find("docker run --rm board-graph-linux-nightly:candidate")
+        push_pos = refresh_text.find("docker push")
+        self.assertGreater(smoke_pos, 0)
+        self.assertGreater(push_pos, smoke_pos, "refresh workflow must smoke-test before pushing to GHCR")
+
+class BenchmarkReportTests(unittest.TestCase):
+    def test_benchmark_summary_reports_return_loop_recovery_time(self):
         with tempfile.TemporaryDirectory() as td:
-            repo = pathlib.Path(td)
+            repo = pathlib.Path(td) / "run"
             rec_dir = repo / "tools" / "board_graph_records"
             rec_dir.mkdir(parents=True)
             (rec_dir / "01.json").write_text(json.dumps({
@@ -263,6 +239,13 @@ class ScreenAndRoutingLinuxTests(unittest.TestCase):
                 "at": "2026-11-27T10:01:30+00:00", "track": "board", "node": "routing_batch",
                 "outcome": "needs_lead", "target": "routing_batch", "actor": "agent:codex", "note": "blocked",
                 "evidence": [], "inputs": {},
+            }), encoding="utf-8")
+            (rec_dir / "03.json").write_text(json.dumps({
+                "at": "2026-11-27T10:01:40+00:00", "node": "routing_batch", "outcome": "returned",
+                "target": "placement", "note": "revise placement",
+            }), encoding="utf-8")
+            (rec_dir / "04.json").write_text(json.dumps({
+                "at": "2026-11-27T10:02:00+00:00", "node": "routing_batch", "outcome": "pass",
             }), encoding="utf-8")
             db_path = repo / "logs" / "board-graph" / "state.sqlite3"
             db_path.parent.mkdir(parents=True)
@@ -281,12 +264,86 @@ class ScreenAndRoutingLinuxTests(unittest.TestCase):
                 "refusals": {"by_reason": {"kicad_lay: drc_failed": {"count": 2}}},
             }) + "\n", encoding="utf-8")
             summary = benchmark_report.summarize_run("codex", repo)
-            self.assertEqual(summary["wall_s"], 90.0)
+            self.assertEqual(summary["wall_s"], 120.0)
             self.assertEqual(summary["needs_lead"], 1)
             self.assertEqual(summary["sqlite"]["upkeep_s"], 5.0)
             self.assertEqual(summary["routing"]["timing"]["llm_s"], 12.0)
             md = benchmark_report.format_markdown([summary])
+            self.assertIn("12 / 3 / 4 / 0", md)
             self.assertIn("| codex |", md)
+            self.assertIn("### codex friction and recovery", md)
+            self.assertIn("(30.0s recovery time)", md)
+            self.assertEqual(len(summary["friction"]["needs_lead"]), 1)
+            loop, = summary["friction"]["return_loops"]
+            self.assertEqual(loop["recovery_s"], 30.0)
+            self.assertNotIn("wasted_s", loop)
+
+    def test_benchmark_report_scans_root_routing_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "run"
+            rdir = repo / "routing" / "batch1"
+            rdir.mkdir(parents=True)
+            (rdir / "run-abcdef01.jsonl").write_text(json.dumps({
+                "summary": True,
+                "timing": {"total_s": 10.0, "llm_s": 6.0, "tool_s": 2.0, "review_s": 1.0, "harness_s": 1.0, "refusal_s": 0.0, "thinking_tokens": 100},
+                "tokens_total": {"input": 50, "output": 25, "cache_read": 0, "cache_write": 0},
+            }) + "\n", encoding="utf-8")
+            summary = benchmark_report.summarize_run("r6", repo)
+            self.assertEqual(summary["routing"]["timing"]["llm_s"], 6.0)
+
+    def test_benchmark_self_heals_are_scoped_to_project_and_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            repo = root / "run"
+            tool = root / "tool"
+            rec_dir = repo / "tools" / "board_graph_records"
+            rec_dir.mkdir(parents=True)
+            started = "2026-11-27T10:00:00+00:00"
+            (rec_dir / "01.json").write_text(json.dumps({"at": started, "node": "inventory"}), encoding="utf-8")
+            dev = tool / "dev"
+            dev.mkdir(parents=True)
+            (dev / "tool_dev.py").touch()
+            (dev / "tool_graph.json").write_text('{"nodes": []}', encoding="utf-8")
+            for name, project, at in (
+                ("current-heal", repo, "2026-11-27T10:05:00+00:00"),
+                ("older-heal", repo, "2026-11-27T09:59:00+00:00"),
+                ("other-project-heal", root / "other-run", "2026-11-27T10:04:00+00:00"),
+            ):
+                release = tool / "logs" / "tool-dev" / "releases" / name
+                release.mkdir(parents=True)
+                (release / "meta.json").write_text(json.dumps({
+                    "mode": "heal", "board_project": str(project), "started_at": at,
+                }), encoding="utf-8")
+            for name, project in (("archived-heal", repo), ("unrelated-heal", root / "other-run")):
+                release = root / "tool-dev" / "releases" / name
+                release.mkdir(parents=True)
+                (release / "meta.json").write_text(json.dumps({
+                    "mode": "heal", "board_project": str(project), "started_at": "2026-11-27T10:20:00+00:00",
+                }), encoding="utf-8")
+            (root / "tool-dev" / "releases" / "unattributed-heal").mkdir()
+
+            with mock.patch.object(board_heal.tool_paths, "TOOL_ROOT", tool):
+                summary = benchmark_report.summarize_run("codex", repo)
+                self.assertEqual(benchmark_report._self_heals(repo, "2026-11-27T10:10:00+00:00"), [])
+            self.assertEqual(summary["friction"]["self_heals"], ["current-heal"])
+            self.assertIn("- Self-heals: current-heal", benchmark_report.format_markdown([summary]))
+
+            with mock.patch.object(benchmark_report, "tool_heal_summary", None):
+                summary = benchmark_report.summarize_run("archive", repo)
+            self.assertEqual(summary["friction"]["self_heals"], ["archived-heal"])
+
+    def test_benchmark_parses_agent_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "agy.log"
+            log.write_text(
+                json.dumps({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 42.5, "tool_info": {"parameters": {"CommandLine": "board-graph sync-pcb"}}}}) + "\n"
+                + json.dumps({"event": "step_update", "step_update": {"step_index": 5, "state": "DONE", "step_type": "agent_response", "duration_seconds": 12.0}}) + "\n",
+                encoding="utf-8",
+            )
+            parsed = benchmark_report.parse_agy_log(log)
+            self.assertEqual(parsed["total_steps"], 2)
+            self.assertEqual(parsed["slowest"][0]["step_index"], 4)
+            self.assertEqual(parsed["slowest"][0]["seconds"], 42.5)
 
 
 if __name__ == "__main__":

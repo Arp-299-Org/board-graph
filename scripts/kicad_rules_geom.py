@@ -5,13 +5,31 @@ Zero `kipy` or GUI imports; Python 3.9 compatible.
 """
 from __future__ import annotations
 
+import collections
 import fnmatch
 import json
 import math
 import pathlib
 import re
 
+import kicad_canon
 import kicad_sexp
+from kicad_canon import (  # noqa: F401
+    FOOTPRINT_HEADER,
+    TOP_LEVEL_HEADERS,
+    _KICAD10_SETUP_DEFAULTS,
+    _NUMERIC_SEXP_HEADS,
+    _canonicalize_footprint_transform,
+    _is_hidden_property,
+    board_items,
+    canonical_num_token,
+    canonicalize_guard_node,
+    frozen_sexp,
+    guard_item_frozen,
+    normalize_numeric_tokens,
+    purchasing_footprint_row,
+    skip_guard_top_level,
+)
 
 NM = 1_000_000
 DEFAULT_TRACK_MM = 0.25
@@ -19,21 +37,6 @@ DEFAULT_VIA_DIA_MM = 0.6
 DEFAULT_VIA_DRILL_MM = 0.3
 DEFAULT_CLEARANCE_MM = 0.2
 ENDPOINT_EPS_MM = 1e-4
-
-TOP_LEVEL_HEADERS = ("version", "generator", "generator_version")
-FOOTPRINT_HEADER = {"version", "generator", "generator_version"}
-_NUMERIC_SEXP_HEADS = frozenset({
-    "at", "start", "mid", "end", "center", "size", "drill", "width", "thickness",
-    "roundrect_rratio", "clearance", "solder_mask_margin", "solder_paste_margin",
-    "solder_paste_ratio", "thermal_gap", "thermal_bridge_width", "xyz", "xy",
-})
-_KICAD10_SETUP_DEFAULTS = (
-    ["tenting", ["front", "yes"], ["back", "yes"]],
-    ["covering", ["front", "no"], ["back", "no"]],
-    ["plugging", ["front", "no"], ["back", "no"]],
-    ["capping", "no"],
-    ["filling", "no"],
-)
 
 _MM_OR_MIL_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(mm|mil)?$", re.IGNORECASE)
 
@@ -813,119 +816,3 @@ def canonical_point(node, tag: str) -> tuple[float, float] | None:
         return None
     return (0.0 if x == 0.0 else x, 0.0 if y == 0.0 else y)
 
-
-def frozen_sexp(item):
-    """Convert nested S-expression lists into immutable hashable tuples."""
-    return tuple(frozen_sexp(part) for part in item) if isinstance(item, list) else item
-
-
-def skip_guard_top_level(item) -> bool:
-    """True for non-semantic top-level board declarations safe to ignore in item diffs."""
-    return isinstance(item, list) and bool(item) and (
-        item[0] in TOP_LEVEL_HEADERS or item[0] == "net" or item == ["embedded_fonts", "no"]
-    )
-
-
-def canonical_num_token(raw):
-    """Canonicalize a numeric string token so KiCad 9 '3.0' and KiCad 10 '3' compare equal."""
-    if not isinstance(raw, str):
-        return raw
-    try:
-        val = float(raw)
-    except ValueError:
-        return raw
-    if not math.isfinite(val):
-        return raw
-    val = round(val, 6)
-    if val == 0.0:
-        return "0"
-    return f"{val:.6f}".rstrip("0").rstrip(".") or "0"
-
-
-def _legacy_unfilled_graphic(node, parent_head):
-    return node == ["fill", "none"] and parent_head in ("fp_circle", "fp_rect", "gr_circle", "gr_rect")
-
-
-def normalize_numeric_tokens(node, parent_head: str = ""):
-    """Normalize coordinate and geometry numbers in parsed S-expressions, leaving text and net names untouched."""
-    if not isinstance(node, list) or not node:
-        return canonical_num_token(node) if parent_head in _NUMERIC_SEXP_HEADS else node
-    if _legacy_unfilled_graphic(node, parent_head):
-        return ["fill", "no"]
-    head = str(node[0])
-    return [node[0], *(normalize_numeric_tokens(part, head) for part in node[1:])]
-
-
-def _is_hidden_property(prop_node: list) -> bool:
-    return any(part == "hide" or part == ["hide", "yes"] for part in prop_node[3:])
-
-
-def canonicalize_guard_node(node, net_map: dict[str, str], parent_head: str = "", fp_lib: str = ""):
-    """Normalize KiCad 8/9 vs KiCad 10 harmless serialization diffs after angle normalization."""
-    if not isinstance(node, list) or not node:
-        return canonical_num_token(node) if parent_head in _NUMERIC_SEXP_HEADS else node
-    if _legacy_unfilled_graphic(node, parent_head):
-        return ["fill", "no"]
-    head = node[0]
-    if head == "net" and len(node) >= 3:
-        return ["net", str(node[2])]
-    if head == "net" and len(node) == 2 and parent_head in ("zone", "segment", "arc", "via"):
-        tok = str(node[1])
-        if tok in net_map:
-            return ["net", net_map[tok]]
-    cur_lib = node[1] if head == "footprint" and len(node) > 1 and isinstance(node[1], str) else fp_lib
-    out = [head]
-    hidden = head == "property" and _is_hidden_property(node)
-    for part in node[1:]:
-        if head == "property" and part and isinstance(part, list) and part[0] == "effects":
-            if ["hide", "yes"] in part:
-                hidden = True
-                part = [field for field in part if field != ["hide", "yes"]]
-        if head == "property" and (part == ["hide", "yes"] or part == "hide"):
-            continue
-        if isinstance(part, list) and part:
-            if part[0] in ("uuid", "tstamp"):
-                continue
-            if head == "footprint":
-                if (part[0] in FOOTPRINT_HEADER or part == ["embedded_fonts", "no"]
-                        or part == ["duplicate_pad_numbers_are_jumpers", "no"]):
-                    continue
-                if part[0] == "property" and len(part) >= 3 and _is_hidden_property(part):
-                    if part[1] in ("Description", "Datasheet") and part[2] == "":
-                        continue
-                    if part[1] == "Footprint" and part[2] == cur_lib:
-                        continue
-            if head == "setup":
-                if part == ["zone_defaults"] or part[0] == "pcbplotparams" or part in _KICAD10_SETUP_DEFAULTS:
-                    continue
-        out.append(canonicalize_guard_node(part, net_map, str(head), cur_lib))
-    if hidden:
-        out.append(["hide", "yes"])
-    if head == "attr" and len(out) > 2:
-        out = [head] + sorted(out[1:], key=repr)
-    elif head == "fp_text" and len(out) > 3:
-        out = out[:3] + sorted(out[3:], key=repr)
-    elif head == "footprint" and len(out) > 2:
-        out = out[:2] + sorted(out[2:], key=repr)
-    return out
-
-
-def guard_item_frozen(item, net_map: dict[str, str]):
-    """Angle-normalize, canonicalize KiCad 8->10 diffs, and freeze one board S-expression item."""
-    return frozen_sexp(canonicalize_guard_node(kicad_sexp.normalize_angles(item), net_map))
-
-
-def purchasing_footprint_row(fp: list) -> list:
-    """Return canonical purchasing row for one footprint, ignoring KiCad 10 boilerplate."""
-    lib_id = fp[1] if len(fp) > 1 else None
-    fields = sorted(
-        (p[1], p[2]) for p in kicad_sexp.children(fp, "property")
-        if len(p) >= 3 and not (p[1] == "Description" and p[2] == "")
-        and not (p[1] == "Datasheet" and p[2] == "" and _is_hidden_property(p))
-        and not (p[1] == "Footprint" and p[2] == lib_id)
-    )
-    attr = kicad_sexp.child(fp, "attr")
-    if attr and len(attr) > 2:
-        attr = [attr[0], *sorted(attr[1:], key=repr)]
-    pins = sorted((pad[1], pad[2]) for pad in kicad_sexp.children(fp, "pad") if len(pad) > 2)
-    return [lib_id, fields, attr, kicad_sexp.child(fp, "layer"), pins]

@@ -707,11 +707,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return found
 
 
-_LIVE_SCREEN_LOCK = threading.Lock()
-_LIVE_SCREEN_AT = 0.0
-_LIVE_SCREEN_PATH = pathlib.Path(tempfile.gettempdir()) / "board-graph-live-pcb.png"
-
-
 def _newest_png(folder: pathlib.Path, *, min_mtime: float = 0.0) -> pathlib.Path | None:
     if not folder.is_dir():
         return None
@@ -728,32 +723,8 @@ def _newest_png(folder: pathlib.Path, *, min_mtime: float = 0.0) -> pathlib.Path
     return best[1] if best else None
 
 
-def _capture_linux_pcbnew() -> pathlib.Path | None:
-    global _LIVE_SCREEN_AT
-    if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
-        return None
-    if subprocess.run(["pgrep", "-x", "pcbnew"], capture_output=True, check=False).returncode != 0:
-        return None
-    with _LIVE_SCREEN_LOCK:
-        now = time.time()
-        if _LIVE_SCREEN_PATH.is_file() and (now - _LIVE_SCREEN_AT) < 2.0:
-            return _LIVE_SCREEN_PATH
-        cmd = (["import", "-window", "root", str(_LIVE_SCREEN_PATH)] if shutil.which("import")
-               else (["scrot", "-o", str(_LIVE_SCREEN_PATH)] if shutil.which("scrot") else None))
-        if not cmd:
-            return None
-        try:
-            done = subprocess.run(cmd, capture_output=True, timeout=4, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if done.returncode == 0 and _LIVE_SCREEN_PATH.is_file():
-            _LIVE_SCREEN_AT = time.time()
-            return _LIVE_SCREEN_PATH
-    return None
-
-
 def latest_live_pcb(repo_root: pathlib.Path) -> tuple[pathlib.Path | None, str, str]:
-    """Return (png_path, kind, label) from recent routing steps, live Linux pcbnew X11, or board/reports."""
+    """Return (png_path, kind, label) from recent routing steps or board/reports."""
     steps_dir = pathlib.Path(SITE.steps).expanduser()
     if steps_dir.is_dir():
         cutoff = time.time() - 900.0
@@ -767,9 +738,6 @@ def latest_live_pcb(repo_root: pathlib.Path) -> tuple[pathlib.Path | None, str, 
                 best_step = (ns, png)
         if best_step is not None:
             return best_step[1], "routing_step", best_step[1].name
-    screen = _capture_linux_pcbnew()
-    if screen is not None:
-        return screen, "live_screen", "KiCad live screen"
     reports_dir = pathlib.Path(repo_root) / "board" / "reports"
     report_png = _newest_png(reports_dir)
     if report_png is not None:

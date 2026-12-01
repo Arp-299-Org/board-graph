@@ -305,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--datasheets-dir", type=pathlib.Path, help="Datasheets folder")
     parser.add_argument("--skip-pdf", action="store_true", help="Do not download datasheet PDFs")
     parser.add_argument("--render", action="store_true", help="Render datasheet text and page PNGs via pdftotext/pdftoppm")
+    parser.add_argument("--eda", action="store_true", help="Import EasyEDA symbols, footprints, and 3D models")
     parser.add_argument("--render-dir", type=pathlib.Path, help="Output folder for rendered datasheet views")
     parser.add_argument("--dpi", type=int, default=200, help="PNG render DPI (default 200)")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
@@ -332,12 +333,25 @@ def main(argv: list[str] | None = None) -> int:
         for part, pdf_name in pdf_map.items():
             if pdf_name:
                 renders[part] = render_datasheet(sheets_dir / pdf_name, render_dir, dpi=args.dpi)
+    summary = {"listings": listings_out, "parts": parts_out, "pdfs": pdf_map, "renders": renders}
+    if args.eda:
+        import board_part_eda
+
+        try:
+            imported = board_part_eda.fetch_eda_parts([rec["part"] for rec in records], desc)
+        except ValueError as error:
+            print(f"part-fetch: {error}", file=sys.stderr)
+            return 1
+        summary["eda"] = imported
     if args.json:
-        print(json.dumps({"listings": listings_out, "parts": parts_out, "pdfs": pdf_map, "renders": renders}, indent=2))
+        print(json.dumps(summary, indent=2))
     else:
         for rec in records:
             extra = f" rendered={len(renders.get(rec['part'], {}).get('pages', []))}p" if rec["part"] in renders else ""
             print(f"{rec['part']}: {rec['listed_manufacturer']} {rec['listed_mpn']} stock={rec['stock']} price=${rec['unit_price_usd']} pdf={pdf_map[rec['part']]}{extra}")
+        if args.eda:
+            for part in imported:
+                print(board_part_eda.format_part(part))
     return 0
 
 

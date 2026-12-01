@@ -1,4 +1,4 @@
-# KiCad 10 IPC operation
+# KiCad 11 Headless IPC operation
 
 ## The routes
 
@@ -7,17 +7,17 @@ Choose a method for the task and pair it with checks for what it misses.
 
 | Route | Best use | Misses, and what covers it |
 |---|---|---|
-| Saved files read as s-expressions | Read saved-state questions when useful | Unsaved edits: inspect the editor, or use IPC `get_as_string` if allowed. How it looks: `linux_screen.py look` |
+| Saved files read as s-expressions | Read saved-state questions when useful | Unsaved edits: inspect the editor, or use IPC `get_as_string` if allowed. How it looks: `scripts/kicad_render_look.py` |
 | Guarded schematic edit | Repeated or exact changes in the schematic | Whether the sheet still reads well: render and look. Electrical intent: netlist, ERC and the project's required review |
-| Checked IPC (`Mode: ipc`) | Atomic copper laying (`kicad_lay.py`), exact edits (`kicad_edit.py`), unsaved-state queries, refill, save | Obstacle pathfinding: explicit waypoints in `kicad_lay.py`. Rules: CLI DRC. Judgment: `linux_screen.py look` + independent review |
-| Offline `pcbnew` script on a copy | A batch the owner chose to run as a re-runnable transform | The open editor: reload only when authorized and safe |
+| Checked IPC (`Mode: ipc`) | Atomic copper laying (`kicad_lay.py`), exact edits (`kicad_edit.py`), unsaved-state queries, refill, save | Obstacle pathfinding: explicit waypoints in `kicad_lay.py`. Rules: CLI DRC. Judgment: `scripts/kicad_render_look.py` + independent review |
+| Offline pure-Python + `kicad-cli` | Deterministic transforms (`sync-pcb`, `place-apply`, `sync-models`, `footprints-sync`) with native `kicad-cli upgrade --force` | Live unsaved state: run offline before opening headless `kicad-cli api-server` |
 | Isolated KiCad CLI | ERC, DRC, netlists, plots, renders, repeatable exports | Visual readability, placement quality, return paths: render and look |
 
 Use complementary tools; do not count the same underlying check multiple times.
 
 ## What IPC can and cannot do
 
-`kicad-python` 0.7.1 on KiCad 10.0.8+. "Run" was verified on a disposable copy
+`kicad-python` 0.8.0 on KiCad 11 nightly (`10.99.0+`) via headless `kicad-cli api-server`. "Run" was verified on a disposable copy
 with the saved file compared; "source" is read from the library.
 
 | Job | IPC | Evidence | Pair with |
@@ -44,7 +44,7 @@ with the saved file compared; "source" is read from the library.
 
 "KiCad is busy" (`AS_BUSY`), or no answer while a chooser is open, means a
 dialog or an armed tool in the editor, not a hung API: diagnose with
-`scripts/kicad_ipc_status.py`. `run_action` is documented as unstable: leave it.
+headless `kicad-cli api-server`. `run_action` is documented as unstable: leave it.
 
 ## Guarded schematic edits
 

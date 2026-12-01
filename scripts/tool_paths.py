@@ -276,7 +276,7 @@ def tool_status(tool_root: pathlib.Path = TOOL_ROOT) -> dict:
     commit = _git_out(tool_root, "rev-parse", "--short", "HEAD")
     commits_ahead: list[dict[str, str]] = []
     ahead = 0
-    for base in ("origin/main", "main"):
+    for base in ("@{u}", "origin/main", "main"):
         if _git_out(tool_root, "rev-parse", "--verify", "-q", base) is not None:
             log = _git_out(tool_root, "log", "--format=%h%x09%s", f"{base}..HEAD")
             if log is not None:

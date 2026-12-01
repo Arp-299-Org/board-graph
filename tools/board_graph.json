@@ -118,7 +118,7 @@
       "stage": "requirements",
       "label": "Constraints",
       "who": "agent",
-      "task": "Review the circuit, datasheets and actual firmware interface settings, where the board runs firmware, against the electrical contract and the decisions. Justify spacing, return paths, the timing of each bus the board carries, decoupling and power widths; separate source-backed requirements from local choices. Define the first routing batch: its nets, routing mode (`ipc` for clean open channels/buses, `hybrid` for mixed, `interactive` for dense Push-and-Shove), and stop.",
+      "task": "Review the circuit, datasheets and actual firmware interface settings, where the board runs firmware, against the electrical contract and the decisions. Justify spacing, return paths, the timing of each bus the board carries, decoupling and power widths; separate source-backed requirements from local choices. Define the nets and stop for the first routing batch in Mode: ipc.",
       "pass_when": "Every rule in the electrical contract is current for this revision, and the first routing batch is defined with nets, routing mode and stop.",
       "docs": [
         "board/ELECTRICAL_AUDIT_CONTRACT.md",
@@ -148,7 +148,7 @@
       "stage": "requirements",
       "label": "Parts & stock",
       "who": "agent",
-      "task": "Choose exact in-stock factory parts for the design and verify supply before schematic work. Use `board-graph part-search --query \"<terms>\"` to find in-stock SMT candidates, then run `board-graph part-fetch --lcsc <ID> --render` for each chosen part to record dated listings (`board/reports/stock/listings.json`), download datasheets, and render page PNGs/text; record delegated part selections in those files rather than rewriting `board/DECISIONS.md` mid-run. When recording `stock` pass, cite `board/reports/stock/listings.json` (do NOT cite `hardware/reference/parts.json` on `stock`, because `datasheets` updates `parts.json` with heights). For a shortage or preorder, record the owner's accepted plan in the owner's words; a plan is not confirmed fulfillment.",
+      "task": "Choose exact in-stock factory parts for the design and verify supply before schematic work. Use `board-graph part-search --query \"<terms>\"` to find candidates. Run `board-graph part-fetch --lcsc <CODE> --render --eda` to save dated listings, download and render datasheets, and import EasyEDA symbols, footprints, and 3D models for the selected parts. Record delegated selections in the card files. Cite only `board/reports/stock/listings.json` for the stock pass so the Datasheets card can add heights to `parts.json`. For a shortage or preorder, record the owner's accepted plan in the owner's words and verify fulfillment separately.",
       "pass_when": "Every intended factory part has a dated in-stock listing at most 30 days old in board/reports/stock/listings.json; any shortage has an owner-accepted plan.",
       "docs": [
         "board/DECISIONS.md"
@@ -175,7 +175,7 @@
       "stage": "requirements",
       "label": "Datasheets",
       "who": "agent",
-      "task": "Download every selected part's datasheet into hardware/reference and record its package and height taken from it into hardware/reference/parts.json before drawing schematic symbols or footprints.",
+      "task": "Use the PDFs from `board-graph part-fetch --lcsc <CODE> --render --eda` or download any missing datasheets into hardware/reference. Record each part's package and height from the datasheet in hardware/reference/parts.json, and use the datasheet to check the imported symbol and footprint.",
       "pass_when": "Every selected part is in parts.json with its datasheet on hand in hardware/reference and a height taken from it.",
       "owns": [
         "hardware/reference/parts.json",
@@ -196,7 +196,7 @@
       "stage": "schematic",
       "label": "Schematic",
       "who": "agent",
-      "task": "The parts and connections, built from selected in-stock parts and datasheets. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --export-bom` to push the netlist, footprints, fields (`LCSC Part #`), and nets cleanly into `.kicad_pcb` offline (never click KiCad GUI menus with xdotool) and write the grouped BOM CSV (`Refs,Qty,Value,Manufacturer,MPN,Supplier,Supplier Part`). Next's script runs KiCad's ERC. Render pages and run the schematic critic; resolve or decline each finding with a reason. Cite only immutable schematic artifacts in approval evidence. On a new board, end with the rules file, synced PCB, BOM, and schematic exports.",
+      "task": "Use `board-graph part-eda --lcsc <CODE>` for any missing EasyEDA symbols and footprints. Verify pin numbers, pin names, and pad mappings against the datasheets before wiring the selected parts. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --localize-stock --export-bom` to localize stock footprints into the project library, sync nets, footprints, part fields (including `LCSC Part #`), and `exclude_from_sim` flags offline, check schematic parity, and write the grouped BOM CSV. Next runs KiCad ERC. Render the pages and run the schematic critic. Resolve or decline each finding with a reason and cite only immutable schematic artifacts. On a new board, finish with the rules file, synced PCB, BOM, and schematic exports.",
       "pass_when": "ERC reports 0 errors and 0 warnings; schematic critic findings are resolved; the pages read cleanly: signal left to right, power up, ground down, net labels instead of long crossing wires.",
       "docs": [
         "board/DECISIONS.md",
@@ -211,6 +211,7 @@
         "board/example.kicad_dru"
       ],
       "action": "erc",
+      "pass_check": "erc",
       "outcomes": {
         "pass": "bom",
         "returned": [
@@ -231,6 +232,9 @@
     {
       "id": "bom",
       "approval_view": "purchasing",
+      "requires_current": [
+        "schematic"
+      ],
       "approval_files": [
         "board/example.kicad_sch",
         "board/exports/example-bom.csv"
@@ -258,11 +262,15 @@
     },
     {
       "id": "models",
+      "approval_files": [
+        "hardware/reference/parts.json",
+        "board/exports/example-bom.csv"
+      ],
       "track": "board",
       "stage": "footprints",
       "label": "Models",
       "who": "agent",
-      "task": "Every part's 3D model loads, and its top matches the datasheet height. Make or check the model against the datasheet (use `board-graph make-step --spec <spec.json> --sync` or `board-graph sync-models` to build AP214 STEP prisms and attach + sync `.pretty/` offline, avoiding KiCad GUI 'Loading Footprint Libraries' races), and verify with the models check.",
+      "task": "Check STEP models imported by `board-graph part-eda --lcsc <CODE>` against the datasheets. Where an imported model is unavailable or unsuitable, use `board-graph make-step --spec <spec.json> --sync` or `board-graph sync-models` to build or attach a verified model and sync the footprint library offline. Run the models check to verify loading and height.",
       "pass_when": "Every part's 3D model loads and its top is within 0.3 mm of the datasheet height.",
       "owns": [
         "board/models"
@@ -275,15 +283,21 @@
           "datasheets"
         ]
       },
-      "approval_owned": true
+      "approval_owned": true,
+      "unchanged_pass": "models"
     },
     {
       "id": "footprints",
+      "approval_files": [
+        "hardware/reference/parts.json",
+        "board/reports/documented-drc-exclusions.json",
+        "board/example.kicad_pro"
+      ],
       "track": "board",
       "stage": "footprints",
       "label": "Footprints",
       "who": "agent",
-      "task": "Every board footprint is identical to its library copy, and the library holds nothing the board does not use. Every joint soldered by hand is shown buildable from the maker's data by scripts/board_manual_joints.py, which writes board/reports/footprints/manual_joints.md: the real pin, from its datasheet in hardware/reference/parts.json, passes the smallest finished hole, or the hole is as the maker draws it; the pad has a mask opening on both faces; it joins no plane solid. A joint with neither a pin nor a maker's hole on record is not proven and keeps this card open. A repair changes only what the finding names.",
+      "task": "Every board footprint is identical to its library copy (`board-graph footprints-sync --apply`), and the library holds nothing the board does not use. Every joint soldered by hand is shown buildable from the maker's data by scripts/board_manual_joints.py, which writes board/reports/footprints/manual_joints.md: the real pin, from its datasheet in hardware/reference/parts.json, passes the smallest finished hole, or the hole is as the maker draws it; the pad has a mask opening on both faces; it joins no plane solid. A joint with neither a pin nor a maker's hole on record is not proven and keeps this card open. A repair changes only what the finding names.",
       "pass_when": "Every board footprint matches its library copy; the library has no unused footprint; DRC's accepted library-mismatch list is empty; every hand-soldered joint fits its pin or is as the maker draws it, has mask openings and thermal relief, and none is unproven.",
       "owns": [
         "board/example.pretty",
@@ -296,10 +310,15 @@
           "bom"
         ]
       },
-      "approval_owned": true
+      "approval_owned": true,
+      "unchanged_pass": "footprints"
     },
     {
       "id": "placement",
+      "requires_current": [
+        "models",
+        "footprints"
+      ],
       "approval_files": [
         "board/owner_placement.json",
         "board/SPACE.md"
@@ -308,7 +327,7 @@
       "stage": "footprints",
       "label": "Placement",
       "who": "owner",
-      "task": "Compare recorded footprint positions, rotations and sides with the owner's approved placement (`board-graph placement-snapshot` normalizes the PCB to native KiCad 10 format, writes `board/owner_placement.json`, checks JLCPCB `1.0 mm / 0.15 mm` silkscreen minimums and `silk_overlap`/`silk_over_copper` DRC, and renders views), and get the owner's approval on a rendered view. The approval covers which way each part faces and whether a human can operate it cleanly, so before asking, look at every part with a direction or human contact on the rendered view: connectors toward their edge or their mate, a cable connector's latch toward its cable, switches, lights and knobs toward the hand and eye that use them, ergonomic finger/thumb touch clearance around every tactile control against tall parts, sockets, overhanging displays/modules and board edges, 2-pin passives and small ICs oriented so signal/power pads directly face their targets, plus pin 1 and polarity marks. Changed placement needs a new approval; never route ahead of it.",
+      "task": "Compare recorded footprint positions, rotations and sides with the owner's approved placement (use `board-graph place-apply --spec <file> --snapshot` or `board-graph placement-snapshot` to apply outline/placement/silkscreen declaratively, write `board/owner_placement.json`, check JLCPCB `1.0 mm / 0.15 mm` silkscreen minimums and `silk_overlap`/`silk_over_copper` DRC, and render views), and get the owner's approval on a rendered view. The approval covers which way each part faces and whether a human can operate it cleanly, so before asking, look at every part with a direction or human contact on the rendered view: connectors toward their edge or their mate, a cable connector's latch toward its cable, switches, lights and knobs toward the hand and eye that use them, ergonomic finger/thumb touch clearance around every tactile control against tall parts, sockets, overhanging displays/modules and board edges, 2-pin passives and small ICs oriented so signal/power pads directly face their targets, plus pin 1 and polarity marks. Changed placement needs a new approval; never route ahead of it.",
       "pass_when": "Recorded positions, rotations and sides match board/owner_placement.json, and the owner has approved the rendered view.",
       "docs": [
         "board/SPACE.md",
@@ -323,7 +342,9 @@
         "pass": "routing_batch",
         "returned": [
           "schematic",
-          "bom"
+          "bom",
+          "models",
+          "footprints"
         ]
       },
       "unchanged_pass": "placement"
@@ -339,7 +360,7 @@
       "stage": "layout",
       "label": "Routing batch",
       "who": "agent",
-      "task": "Start from the latest incoming graph record and its evidence to define this visit. On a review return, inspect findings without editing copper: separate accepted geometry and checker artifacts, repair checker defects, and bring conflicting rules or owner tradeoffs to the owner with a recommendation and cost. Plan the next bounded copper batch and each task file's `Mode:` (`ipc` for clean channels/buses, `hybrid` default, `interactive` for dense Push-and-Shove) only after those dispositions and owner authorization. Work in the KiCad machine's editor. Commit task files (`routing/<batch>/*.txt` with `Mode: ipc` and `Connection: <net> <ref>.<pad> -> <ref>.<pad>` lines) for the named connections; keep <=16-connection 1-layer boards in one file. Use the Tool command in this brief, which runs the locked KiCad editor, verifies the saved board and records the result. Before a copper batch, its nets must be clear of open issues. That run is the only way copper is laid: never lay copper via ad-hoc scripts (`wrapper_calls`), raw `create_items`, direct `.kicad_pcb` edits, unauthorized routers, or by hand outside the run. On failure, record needs_lead with its output (supervised: stop for lead; Mode: AUTONOMOUS: revise geometry and retry as delegated lead); pass and more_work refuse uncommitted copper. Refill zones and save. Run the copper diff against origin/main with the batch nets, declaring earlier copper or part shifts with reasons. Render and inspect the pictures. Run fresh saved-fill, DRC/parity, route-quality, electrical, pad-mask, thermal-relief, hand-solder-joint, exhaustive and relevant track-craft checks. Resolve or explain each finding and obtain the targeted board critic. Record more_work with the batch nets until the whole board is routed. Preserve accepted placements, labels and waivers unless changed.",
+      "task": "Start from the latest incoming graph record and its evidence to define this visit. On a review return, inspect findings without editing copper: separate accepted geometry and checker artifacts, repair checker defects, and bring conflicting rules or owner tradeoffs to the owner with a recommendation and cost. Plan the next bounded copper batch (`Mode: ipc`) only after those dispositions and owner authorization. Work in the KiCad machine's editor. Commit task files (`board-graph route-tasks --out routing/<batch>` generates and validates `Mode: ipc` and `Connection: <net> <ref>.<pad> -> <ref>.<pad>` files; keep <=16-connection 1-layer boards in one file). Use the Tool command in this brief, which runs the locked KiCad editor, verifies the saved board and records the result. Before a copper batch, its nets must be clear of open issues. That run is the only way copper is laid: never lay copper via ad-hoc scripts (`wrapper_calls`), raw `create_items`, direct `.kicad_pcb` edits, unauthorized routers, or by hand outside the run. On failure, record needs_lead with its output (supervised: stop for lead; Mode: AUTONOMOUS: revise geometry and retry as delegated lead); pass and more_work refuse uncommitted copper. Refill zones and save. Run `board-graph routing-finish --base origin/main --tasks routing/<batch>` (cleans stray `.review-*` temps, runs copper diff against origin/main with the batch nets, renders post-route views, and checks track craft). Run fresh saved-fill, DRC/parity, route-quality, electrical, pad-mask, thermal-relief, hand-solder-joint, exhaustive and relevant track-craft checks. Resolve or explain each finding and obtain the targeted board critic. Record more_work with the batch nets until the whole board is routed. Preserve accepted placements, labels and waivers unless changed.",
       "pass_when": "All intended connections are routed; saved-state connectivity, return paths and relevant checks inspected on the current revision.",
       "docs": [
         "docs/ROUTING_NOTES.md",
@@ -487,8 +508,8 @@
       "stage": "package",
       "label": "Quote",
       "who": "owner",
-      "task": "Refresh stock for the final BOM. Obtain the assembler's quotes at each service level it offers for the same board, quantity and assembly scope, at each quantity the owner names, itemized as PCB fabrication, components, setup and stencil, feeder loading, minimum quantities and attrition, SMT assembly, through-hole or hand assembly, special inspection or processes, sourcing or consignment, and shipping and taxes, including any factory-soldered through-hole parts. Show total delivered cost and the incremental cost of fuller assembly. Run docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md on the final files; its rows on hand-soldered joints are checked first at the Footprints card and by CI on every board change, and are read again here. The owner chooses assembly scope and quantity.",
-      "pass_when": "Stock is current for the final BOM; the quotes are itemized; the checklist passes with direct evidence; the owner has chosen assembly scope and quantity.",
+      "task": "Refresh stock for the final BOM. Obtain the assembler's quotes at each service level it offers for the same board, quantity and assembly scope, at each quantity the owner names, itemized as PCB fabrication, components, setup and stencil, feeder loading, minimum quantities and attrition, SMT assembly, through-hole or hand assembly, special inspection or processes, sourcing or consignment, and shipping and taxes, including any factory-soldered through-hole parts. Show total delivered cost and the incremental cost of fuller assembly. Review the hand-soldered joint evidence from Footprints and CI when pricing assembly. The owner chooses assembly scope and quantity. Sign off G1 to G12 and the full order checklist at Order, after Package and Orientation preview pass.",
+      "pass_when": "Stock is current for the final BOM, the quotes are itemized, and the owner has chosen assembly scope and quantity.",
       "docs": [
         "docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md",
         "board/DECISIONS.md"
@@ -547,11 +568,8 @@
       "stage": "package",
       "label": "Orientation preview",
       "who": "owner",
-      "task": "Gate G11: the owner looks at the assembler's placement preview for every polarized or orientation-sensitive part and writes the result in board/DECISIONS.md with the date.",
-      "pass_when": "The owner has written the preview result for every polarized part in DECISIONS with the date.",
-      "docs": [
-        "board/DECISIONS.md"
-      ],
+      "task": "For gate G11, the owner reviews the assembler's placement preview for every polarized or orientation-sensitive part from the exact sealed archive. Record the dated results on this Orientation preview card and cite the supplier preview images for that archive.",
+      "pass_when": "The owner's Orientation preview record gives the dated result for every polarized or orientation-sensitive part and binds the supplier preview evidence to the sealed archive SHA-256.",
       "owns": [],
       "action": null,
       "outcomes": {
@@ -578,8 +596,8 @@
       "stage": "order",
       "label": "Order",
       "who": "owner",
-      "task": "Present the exact files, quantity, total cost, manual work and known tradeoffs. List what the owner buys apart from the factory order, set against the parts on hand recorded in board/DECISIONS.md: modules, displays, cables and enclosure hardware the board needs, and the bench items to have before the boards arrive: a power source with current limiting, cables, and loads and measurement equipment for the first-article tests. Recheck the exact BOM's availability after the quote. Place the order only with the owner's explicit authorization.",
-      "pass_when": "The owner authorized; the order number, quantity, cost and supplier confirmation are recorded.",
+      "task": "After Package and Orientation preview pass, sign off gates G1 to G12 and docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md with direct evidence for the sealed archive and its supplier preview. Present the exact files, quantity, total cost, manual work and known tradeoffs. List what the owner buys apart from the factory order, set against the parts on hand recorded in board/DECISIONS.md: modules, displays, cables and enclosure hardware the board needs, and the bench items to have before the boards arrive: a power source with current limiting, cables, and loads and measurement equipment for the first-article tests. Recheck the exact BOM's availability after the quote. Place the order only with the owner's explicit authorization.",
+      "pass_when": "G1 to G12 and the order checklist are signed off for the sealed archive. The owner authorized the order, and the order number, quantity, cost and supplier confirmation are recorded.",
       "docs": [
         "docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md",
         "board/ORDER_PACKAGE_CONTRACT.md",
@@ -599,7 +617,7 @@
           "orientation_preview"
         ]
       },
-      "pass_check": "supply_receipt"
+      "pass_check": "order_supply_receipt"
     },
     {
       "id": "delivery",

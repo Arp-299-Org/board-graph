@@ -8,6 +8,11 @@ tools and workflow the builder actually has.
 Every applicable item must be marked **PASS** with direct evidence.
 **UNKNOWN**, **ASSUMED** or **NOT CHECKED** means **DO NOT ORDER**.
 
+Sign off this checklist and all gates G1 to G12 on the Order card, after
+Package seals the archive and Orientation preview records the owner's G11
+review. The Quote card collects stock, cost, quantity and assembly scope
+evidence for that sign-off.
+
 This applies to the evidence available before ordering: the design, drawings,
 manufacturing outputs and quote. Items the owner explicitly deferred until
 after the order (an enclosure, a fixture, a physical dry fit, first-article
@@ -30,15 +35,17 @@ does not prove a mating order, and a 3D render does not prove a part fits.
 Nothing on an earlier revision is evidence that a joint or hole on this one is
 right.
 
-No package is ready until:
+The Order card requires all of the following.
 
-- the owner has approved placement on a rendered view;
-- schematic, board, firmware (where there is firmware) and connector mappings
-  agree;
-- gates G1 to G12 of `board/ORDER_PACKAGE_CONTRACT.md` pass on the exact files;
-- this checklist passes;
-- the owner has looked at the assembler's placement preview for every
-  polarized or orientation-sensitive part.
+- The owner has approved placement on a rendered view.
+- The schematic, board, firmware (where there is firmware) and connector
+  mappings agree.
+- Gates G1 to G12 of `board/ORDER_PACKAGE_CONTRACT.md` pass on the exact files.
+- This checklist passes with direct evidence.
+- The owner has reviewed the assembler's placement preview for every polarized
+  or orientation-sensitive part. The dated G11 results go in the dedicated
+  Orientation preview card record, with the sealed archive SHA-256 and the
+  supplier preview images as evidence.
 
 ## 1. The board can actually be assembled
 

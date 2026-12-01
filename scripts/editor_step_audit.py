@@ -392,7 +392,7 @@ def calls(lines) -> dict:
         return None
 
     route, edit, lay, other_by_cmd = collections.Counter(), collections.Counter(), collections.Counter(), collections.Counter()
-    looks = other = ipc_copper_calls = gui_copper_calls = 0
+    looks = other = ipc_copper_calls = 0
     for call_id, command in commands:
         words = command.split()
         if (idx := _find_script(words, "kicad_lay.py")) is not None:
@@ -404,7 +404,7 @@ def calls(lines) -> dict:
         elif (idx := _find_script(words, "kicad_edit.py")) is not None:
             verb = _edit_verb(words[idx + 1:])
             edit[verb] += 1
-        elif (idx := _find_script(words, "linux_screen.py")) is not None and words[idx + 1:][:1] == ["look"]:
+        elif _find_script(words, "kicad_render_look.py") is not None:
             looks += 1
         else:
             other += 1
@@ -416,7 +416,7 @@ def calls(lines) -> dict:
             "lay": sum(lay.values()), "lay_laid": lay["laid"] + lay["deleted"],
             "lay_refused": sum(n for status, n in lay.items() if status not in ("laid", "deleted", "done", "ok", "usage", "no_result")),
             "lay_by_status": dict(sorted(lay.items())),
-            "ipc_copper_calls": ipc_copper_calls, "gui_copper_calls": gui_copper_calls,
+            "ipc_copper_calls": ipc_copper_calls,
             "edit": sum(edit.values()), "edit_by_verb": dict(sorted(edit.items())),
             "look": looks, "other": other, "other_by_cmd": dict(sorted(other_by_cmd.items())),
             "repeats": {command: n for command, n in repeated.most_common() if n > 1}}

@@ -32,7 +32,6 @@ SUBCOMMANDS = {
     "view": "scripts/board_graph_view.py",
     "serve": "scripts/board_graph_serve.py",
     "hub": "scripts/board_graph_hub.py",
-    "screen": "scripts/linux_screen.py",
     "tidy": "scripts/tidy.py",
     "boards": "scripts/boards.py",
     "tool": "scripts/board_graph_tool.py",
@@ -43,11 +42,16 @@ SUBCOMMANDS = {
     "board-description": "scripts/board_description.py",
     "part-search": "scripts/board_part_search.py",
     "part-fetch": "scripts/board_part_fetch.py",
+    "part-eda": "scripts/board_part_eda.py",
     "export-bom": "scripts/board_bom_export.py",
     "sync-pcb": "scripts/board_sync_pcb.py",
     "make-step": "scripts/board_make_step.py",
     "sync-models": "scripts/board_sync_models.py",
+    "footprints-sync": "scripts/kicad_footprints_to_library.py",
+    "place-apply": "scripts/board_place_apply.py",
     "placement-snapshot": "scripts/board_placement_snapshot.py",
+    "route-tasks": "scripts/board_route_tasks.py",
+    "routing-finish": "scripts/board_routing_finish.py",
     "verify-prepare": "scripts/board_verify_prepare.py",
     "quote-package": "scripts/board_quote_package.py",
     "heal": "scripts/board_heal.py",
@@ -55,7 +59,7 @@ SUBCOMMANDS = {
 }
 TOOL_ROOT_COMMANDS = frozenset({"check", "update", "starter", "unvendor", "sync-agents"})
 BOARD_HOIST_COMMANDS = frozenset({"route", "run-checks", "track-craft", "view"})
-BOARD_ENV_COMMANDS = frozenset({"validate", "board-description"})
+BOARD_ENV_COMMANDS = frozenset({"validate", "board-description", "footprints-sync", "part-fetch", "part-eda"})
 VALUE_FLAGS = frozenset({
     tool_paths.ARGUMENT,
     boards.ARGUMENT,
@@ -70,6 +74,7 @@ VALUE_FLAGS = frozenset({
     "--track", "--node", "--output", "--json", "--timeout", "--exclusions", "--production", "--base-name", "--name",
     "--fab", "--spec", "--size", "--offset", "--color", "--sch", "--board",
     "--from-card", "--mode", "--tool-dev", "--pid", "--exit-code", "--notify-url",
+    "--explain", "--nets", "--exclude-nets", "--pour", "--pad-exits", "--check", "--fix", "--tasks", "--diff-json",
 })
 
 
@@ -78,7 +83,7 @@ def usage(out=None) -> None:
     stream.write(
         "usage: board-graph [--project DIR] [--board NAME] <command> [args...]\n\n"
         "For multi-board repos, --board NAME works before or after the command\n"
-        "(where, next, record, check, route, validate, run-checks, view, board-description).\n\n"
+        "(where, next, record, check, route, validate, run-checks, view, board-description, part-fetch, part-eda).\n\n"
         "Commands (run against the active project):\n"
         "  init [--skip PATH ...] [--board-name SLUG] [--project-title TITLE] [--model NAME] [--fab PRESET] [--autonomous [--until CARD] [--reason TEXT]]\n"
         "                         copy starter files, .gitattributes, and .gitignore into this folder\n"
@@ -92,7 +97,6 @@ def usage(out=None) -> None:
         "  view ...               scripts/board_graph_view.py\n"
         "  serve ...              scripts/board_graph_serve.py\n"
         "  hub ...                scripts/board_graph_hub.py (multi-run flat 2D dashboard)\n"
-        "  screen ...             scripts/linux_screen.py (X11/Xvfb windows and screenshots)\n"
         "  tidy ...               scripts/tidy.py\n"
         "  boards ...             scripts/boards.py\n"
         "  tool ...               scripts/board_graph_tool.py (auto-adds --root DIR)\n"
@@ -104,12 +108,17 @@ def usage(out=None) -> None:
         "  site-settings ...      scripts/site_settings.py\n"
         "  board-description ...  scripts/board_description.py\n"
         "  part-search ...        scripts/board_part_search.py (search in-stock JLCPCB SMT parts)\n"
-        "  part-fetch ...         scripts/board_part_fetch.py (JLCPCB stock & datasheets)\n"
+        "  part-fetch ...         scripts/board_part_fetch.py (JLCPCB stock, datasheets, and optional --eda import)\n"
+        "  part-eda ...           scripts/board_part_eda.py (import LCSC symbols, footprints, and 3D models)\n"
         "  export-bom ...         scripts/board_bom_export.py (export & validate schematic BOM CSV)\n"
         "  sync-pcb ...           scripts/board_sync_pcb.py (sync schematic netlist/fields into PCB offline)\n"
         "  make-step ...          scripts/board_make_step.py (parametric STEP 3D model generator)\n"
         "  sync-models ...        scripts/board_sync_models.py (attach STEP models & sync .pretty/ offline)\n"
-        "  placement-snapshot ... scripts/board_placement_snapshot.py (normalize, check silkscreen, snapshot & render)\n"
+        "  footprints-sync ...    scripts/kicad_footprints_to_library.py (sync board footprints <-> .pretty/)\n"
+        "  place-apply ...        scripts/board_place_apply.py (apply outline, placements & silkscreen from JSON)\n"
+        "  placement-snapshot ... scripts/board_placement_snapshot.py (check silkscreen, snapshot & render)\n"
+        "  route-tasks ...        scripts/board_route_tasks.py (generate & validate Mode: ipc routing task files)\n"
+        "  routing-finish ...     scripts/board_routing_finish.py (clean temps, copper diff, renders & track craft)\n"
         "  verify-prepare ...     scripts/board_verify_prepare.py (run checks & stamp reports + exclusions)\n"
         "  quote-package ...      scripts/board_quote_package.py (Gerbers, IPC netlist, BOM/CPL, checksums)\n"
         "  heal ...               scripts/board_heal.py (6-card tool self-healing workflow & gate)\n"
@@ -228,6 +237,7 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
     project_title: str | None = None
     model_name: str | None = None
     fab_preset: str | None = None
+    thinking: str | None = None
     forwarded: list[str] = []
     i = 0
     while i < len(tail):
@@ -235,7 +245,7 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
         if word == "--autonomous":
             autonomous = True
             i += 1
-        elif word in ("--until", "--reason", "--board-name", "--project-title", "--model", "--fab"):
+        elif word in ("--until", "--reason", "--board-name", "--project-title", "--model", "--fab", "--thinking", "--effort"):
             if i + 1 >= len(tail) or not tail[i + 1].strip():
                 raise ValueError(f"{word} requires a value")
             val = tail[i + 1]
@@ -249,10 +259,12 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
                 project_title = val
             elif word == "--model":
                 model_name = val
+            elif word in ("--thinking", "--effort"):
+                thinking = val
             else:
                 fab_preset = val
             i += 2
-        elif word.startswith(("--until=", "--reason=", "--board-name=", "--project-title=", "--model=", "--fab=")):
+        elif word.startswith(("--until=", "--reason=", "--board-name=", "--project-title=", "--model=", "--fab=", "--thinking=", "--effort=")):
             flag, val = word.split("=", 1)
             if not val.strip():
                 raise ValueError(f"{flag} requires a value")
@@ -266,13 +278,15 @@ def _split_init_args(tail: list[str]) -> tuple[bool, str, str, str | None, str |
                 project_title = val
             elif flag == "--model":
                 model_name = val
+            elif flag in ("--thinking", "--effort"):
+                thinking = val
             else:
                 fab_preset = val
             i += 1
         else:
             forwarded.append(word)
             i += 1
-    return autonomous, until, reason, board_name, project_title, model_name, fab_preset, forwarded
+    return autonomous, until, reason, board_name, project_title, model_name, fab_preset, thinking, forwarded
 
 
 def _rewrite_example_value(value, board_name: str):
@@ -288,13 +302,17 @@ def _rewrite_example_value(value, board_name: str):
 
 
 def _apply_board_identity(
-    target: pathlib.Path, board_name: str | None, project_title: str | None, model: str | None = None
+    target: pathlib.Path,
+    board_name: str | None,
+    project_title: str | None,
+    model: str | None = None,
+    thinking: str | None = None,
 ) -> str | None:
-    """Update starter board/board.json and tools/board_graph.json paths, project title, and model."""
+    """Update starter board/board.json and tools/board_graph.json paths, project title, model, and thinking level."""
     import json
     import re
 
-    if not board_name and not project_title and not model:
+    if not board_name and not project_title and not model and not thinking:
         return None
     if board_name and not re.fullmatch(r"[A-Za-z0-9_-]+", board_name):
         return f"--board-name must match [A-Za-z0-9_-]+, got {board_name!r}"
@@ -311,7 +329,7 @@ def _apply_board_identity(
         board_file.write_text(json.dumps(bdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     graph_file = target / "tools" / "board_graph.json"
-    if graph_file.is_file() and (board_name or model):
+    if graph_file.is_file() and (board_name or model or thinking):
         gdata = json.loads(graph_file.read_text(encoding="utf-8"))
         if board_name:
             gdata = _rewrite_example_value(gdata, board_name)
@@ -322,6 +340,8 @@ def _apply_board_identity(
                     integ["boards"][board_name] = val
         if model:
             gdata["model"] = model
+        if thinking:
+            gdata["thinking"] = thinking
         graph_file.write_text(json.dumps(gdata, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return None
 
@@ -382,7 +402,7 @@ def _seed_exclusions_file(target: pathlib.Path) -> None:
 def _run_init(explicit_project: pathlib.Path | None, tail: list[str]) -> int:
     """Scaffold starter project files, .gitattributes, and .gitignore into target directory."""
     try:
-        autonomous, until, reason, board_name, project_title, model_name, fab_preset, starter_args = _split_init_args(tail)
+        autonomous, until, reason, board_name, project_title, model_name, fab_preset, thinking, starter_args = _split_init_args(tail)
     except ValueError as error:
         print(f"board-graph: {error}", file=sys.stderr)
         return 2
@@ -401,7 +421,7 @@ def _run_init(explicit_project: pathlib.Path | None, tail: list[str]) -> int:
     done = subprocess.run(cmd, cwd=str(target), check=False)
     if done.returncode != 0:
         return done.returncode
-    identity_err = _apply_board_identity(target, board_name, project_title, model_name)
+    identity_err = _apply_board_identity(target, board_name, project_title, model_name, thinking)
     if identity_err:
         print(f"board-graph: {identity_err}", file=sys.stderr)
         return 2

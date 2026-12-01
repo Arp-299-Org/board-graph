@@ -19,16 +19,10 @@
     "scripts/kicad_generate_jlc_source_files.py": [
       "Offline"
     ],
-    "scripts/kicad_ipc_status.py": [
-      "Live"
-    ],
     "scripts/kicad_package_production.py": [
       "Offline"
     ],
     "scripts/kicad_refill_zones.py": [
-      "Live"
-    ],
-    "scripts/kicad_reload_board.py": [
       "Live"
     ],
     "scripts/kicad_report_freshness.py": [

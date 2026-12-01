@@ -90,10 +90,39 @@ def mcp_restrictions(executable, root, env):
     return switches
 
 
+def _proc_descendants(root_pid: int) -> list[int]:
+    """Return descendant PIDs of `root_pid` on Linux `/proc` (including children in new sessions)."""
+    proc_root = pathlib.Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    children: dict[int, list[int]] = {}
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(encoding="ascii", errors="ignore")
+            tail = stat_text.rsplit(")", 1)[1].split()
+            ppid = int(tail[1])
+            children.setdefault(ppid, []).append(int(entry.name))
+        except (OSError, IndexError, ValueError):
+            continue
+    found, stack = [], [root_pid]
+    seen = {root_pid}
+    while stack:
+        cur = stack.pop()
+        for child in children.get(cur, ()):
+            if child not in seen:
+                seen.add(child)
+                found.append(child)
+                stack.append(child)
+    return found
+
+
 def stop_tree(process):
-    """Stop the POSIX process group."""
+    """Stop the POSIX process group and any escaped descendant processes."""
     errors = []
     end = time.monotonic() + 10
+    descendants = _proc_descendants(process.pid) if hasattr(os, "killpg") else []
     if hasattr(os, "killpg"):
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -101,6 +130,19 @@ def stop_tree(process):
             pass
         except OSError as error:
             errors.append(str(error))
+        for dpid in descendants:
+            try:
+                pgid = os.getpgid(dpid)
+                if pgid != process.pid:
+                    os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                os.kill(dpid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError as error:
+                errors.append(str(error))
     else:
         try:
             process.kill()
@@ -115,11 +157,18 @@ def stop_tree(process):
     if hasattr(os, "killpg"):
         while True:
             try:
+                active = 0
                 try:
                     os.killpg(process.pid, 0)
-                    active = 1
+                    active += 1
                 except ProcessLookupError:
-                    active = 0
+                    pass
+                for dpid in descendants:
+                    try:
+                        os.kill(dpid, 0)
+                        active += 1
+                    except ProcessLookupError:
+                        pass
                 if not active:
                     break
             except BaseException as error:

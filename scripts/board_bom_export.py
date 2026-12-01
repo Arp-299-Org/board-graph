@@ -14,6 +14,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import board_description  # noqa: E402
+import kicad_upgrade  # noqa: E402
 import tool_paths  # noqa: E402
 from kicad_sexp import child, children, parse, prop  # noqa: E402
 
@@ -90,13 +91,17 @@ def export_bom(
     *,
     out: pathlib.Path | None = None,
     check_pcb: bool = False,
+    sch_path: pathlib.Path | None = None,
+    pcb_path: pathlib.Path | None = None,
     board_description_path: pathlib.Path | None = None,
 ) -> dict:
     """Export grouped BOM CSV from the schematic and validate required purchasing properties."""
+    import io
+
     desc = board_description.load(board_description_path, root=root) if board_description_path else board_description.load(root=root)
-    sch_path = desc.path("schematic").resolve()
+    resolved_sch = (sch_path or desc.path("schematic")).resolve()
     out_path = (out or desc.path("bom_export")).resolve()
-    sch = parse(sch_path.read_text(encoding="utf-8"))
+    sch = parse(resolved_sch.read_text(encoding="utf-8"))
 
     by_ref: dict[str, dict[str, str]] = {}
     missing_fields: list[str] = []
@@ -122,24 +127,24 @@ def export_bom(
         key = tuple(vals[col] for col, _ in BOM_FIELDS)
         groups.setdefault(key, []).append(ref)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.StringIO()
     rows: list[dict[str, str]] = []
-    with out_path.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(BOM_COLUMNS), lineterminator="\n")
-        writer.writeheader()
-        for key, group_refs in groups.items():
-            row = {
-                "Refs": ",".join(group_refs),
-                "Qty": str(len(group_refs)),
-                **{col: val for (col, _), val in zip(BOM_FIELDS, key)},
-            }
-            writer.writerow(row)
-            rows.append(row)
+    writer = csv.DictWriter(buf, fieldnames=list(BOM_COLUMNS), lineterminator="\n")
+    writer.writeheader()
+    for key, group_refs in groups.items():
+        row = {
+            "Refs": ",".join(group_refs),
+            "Qty": str(len(group_refs)),
+            **{col: val for (col, _), val in zip(BOM_FIELDS, key)},
+        }
+        writer.writerow(row)
+        rows.append(row)
+    kicad_upgrade.atomic_write_text(out_path, buf.getvalue())
 
     pcb_mismatches: list[str] = []
     if check_pcb:
-        pcb_path = desc.path("pcb").resolve()
-        pcb_mismatches = _pcb_mismatches(pcb_path, by_ref)
+        resolved_pcb = (pcb_path or desc.path("pcb")).resolve()
+        pcb_mismatches = _pcb_mismatches(resolved_pcb, by_ref)
 
     try:
         rel_out = out_path.relative_to(pathlib.Path(root).resolve()).as_posix()

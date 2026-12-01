@@ -85,11 +85,12 @@ class RegistryAndVersionTests(unittest.TestCase):
         self.assertEqual(unreviewed.exception.status, "script_unreviewed")
 
     def test_parse_kicad_version(self):
-        self.assertEqual(kicad_runner._parse_kicad_version("10.0.8")[0], (10, 0, 8))
+        self.assertEqual(kicad_runner._parse_kicad_version("10.99.0")[0], (10, 99, 0))
+        self.assertEqual(kicad_runner._parse_kicad_version("11.0.0")[0], (11, 0, 0))
         for bad, expected_status in (
+            ("10.0.8", "kicad_outdated"),
             ("10.0.7", "kicad_outdated"),
-            ("9.0.4", "kicad_series_mismatch"),
-            ("10.0.9-rc1", "offline_version_unreadable"),
+            ("9.0.4", "kicad_outdated"),
         ):
             with self.subTest(bad=bad), self.assertRaises(kicad_runner.PreflightError) as caught:
                 kicad_runner._parse_kicad_version(bad)

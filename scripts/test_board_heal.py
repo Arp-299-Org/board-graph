@@ -181,6 +181,61 @@ class BoardHealTests(unittest.TestCase):
             self.assertIn("Updated rule v2.", synced)
             self.assertNotIn("Stale rule v1.", synced)
 
+    def test_tool_heal_summary_scopes_count_and_isolates_prior_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td).resolve()
+            proj_a = root / "proj-a"
+            proj_b = root / "proj-b"
+            proj_a.mkdir()
+            proj_b.mkdir()
+            tool = root / "tool"
+            (tool / "dev").mkdir(parents=True)
+            (tool / "dev" / "tool_dev.py").write_text("# dev\n", encoding="utf-8")
+            (tool / "dev" / "tool_graph.json").write_text(
+                json.dumps({"nodes": [{"id": "triage", "track": "tool"}, {"id": "release", "track": "tool"}]}),
+                encoding="utf-8",
+            )
+            rel_dir = tool / "logs" / "tool-dev" / "releases"
+
+            def write_cycle(slug: str, bp: pathlib.Path, ts: str, done: bool = True) -> None:
+                cdir = rel_dir / slug
+                cdir.mkdir(parents=True)
+                (cdir / "meta.json").write_text(
+                    json.dumps({"version": slug, "mode": "heal", "from_card": "placement", "board_project": str(bp), "started_at": ts}),
+                    encoding="utf-8",
+                )
+                import sqlite3
+                conn = sqlite3.connect(str(cdir / "state.sqlite3"))
+                conn.execute("CREATE TABLE transitions(seq INTEGER PRIMARY KEY, at TEXT, track TEXT, node TEXT, outcome TEXT, target TEXT, actor TEXT, note TEXT, evidence_json TEXT, inputs_json TEXT)")
+                conn.execute("CREATE TABLE attempts(run_id TEXT, node TEXT, actor TEXT, started_at TEXT, finished_at TEXT, note TEXT)")
+                target = "done" if done else "release"
+                conn.execute("INSERT INTO transitions VALUES(1,?,'tool','release','pass',?,'agent:gemini','ok','[]','{}')", (ts, target))
+                conn.commit()
+                conn.close()
+
+            write_cycle("old-heal", proj_a, "2026-11-30T10:00:00+00:00")
+            write_cycle("other-proj", proj_b, "2026-11-30T12:00:00+00:00")
+            write_cycle("run2-heal-1", proj_a, "2026-11-30T12:05:00+00:00")
+            write_cycle("run2-heal-2", proj_a, "2026-11-30T12:10:00+00:00")
+            (tool / "logs" / "tool-dev" / "current.json").write_text(
+                json.dumps({"version": "old-heal", "mode": "heal", "board_project": str(proj_a), "started_at": "2026-11-30T10:00:00+00:00"}),
+                encoding="utf-8",
+            )
+            clean_status = {"dirty": False, "ahead": 0, "branch": "main", "commit": "abc1234", "commits_ahead": []}
+            with mock.patch.object(board_heal.tool_paths, "tool_status", return_value=clean_status), \
+                    mock.patch.object(board_heal, "tool_code_hash", return_value="deadbeef"):
+                # Run 3 started at 13:00 -> 0 heals, stale current.json suppressed
+                r3 = board_heal.tool_heal_summary(tool, board_project=proj_a, since="2026-11-30T13:00:00+00:00")
+                self.assertEqual(r3["heal_count"], 0)
+                self.assertFalse(r3["active"])
+                self.assertIsNone(r3["version"])
+                self.assertTrue(r3["gate_ok"])
+                # Run 2 started at 12:00 -> exactly 2 heals for proj_a (excludes old-heal and other-proj)
+                r2 = board_heal.tool_heal_summary(tool, board_project=proj_a, since="2026-11-30T12:00:00+00:00")
+                self.assertEqual(r2["heal_count"], 2)
+                self.assertEqual(r2["completed_heals"], 2)
+                self.assertEqual([h["version"] for h in r2["run_heals"]], ["run2-heal-1", "run2-heal-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

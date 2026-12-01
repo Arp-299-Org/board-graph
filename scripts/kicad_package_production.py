@@ -30,7 +30,9 @@ CLI_WRAPPER = pathlib.Path(__file__).resolve().parents[1] / 'tools/kicad/invoke_
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import board_description  # noqa: E402
 import routing_evidence  # noqa: E402
-from kicad_generate_fabrication_archive import board_copper, board_extra_layers, fabrication_layers  # noqa: E402
+from kicad_generate_fabrication_archive import (  # noqa: E402
+    board_copper, board_extra_layers, fabrication_layers, write_zip_member,
+)
 from kicad_sexp import children, parse  # noqa: E402
 
 # The board checks' reports, by the names scripts/validate_board.py writes (its gates G1 to G6); drc.json carries
@@ -51,9 +53,17 @@ CRITIC_REPORT = 'G10_BOARD_CRITIC_REPORT.md'
 
 def run_cli(*arguments) -> None:
     result = subprocess.run([sys.executable, '-X', 'utf8', str(CLI_WRAPPER), *map(str, arguments)],
-                            capture_output=True, text=True, creationflags=0x08000000 if sys.platform == 'win32' else 0)
+                            capture_output=True, text=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
         raise RuntimeError(f'Isolated KiCad export failed: {result.stderr}\n{result.stdout}')
+
+
+def _write_package_zip(output: pathlib.Path, production: pathlib.Path, files: list[pathlib.Path]) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    names = sorted(path.relative_to(production).as_posix() for path in files)
+    with zipfile.ZipFile(output, "w") as archive:
+        for name in names:
+            write_zip_member(archive, name, (production / name).read_bytes())
 
 
 def normalized_fabrication(name: str, data: bytes) -> object:
@@ -507,7 +517,7 @@ def main() -> None:
     manifest_path = production / "package-manifest.json"
     files = [
         path
-        for path in sorted(production.rglob("*"))
+        for path in sorted(production.rglob("*"), key=lambda p: p.as_posix())
         if path.is_file() and path != manifest_path
         and "superseded" not in path.relative_to(production).parts
     ]
@@ -573,14 +583,11 @@ def main() -> None:
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    package_files = sorted(
+    package_files = [
         path for path in production.rglob("*")
         if path.is_file() and "superseded" not in path.relative_to(production).parts
-    )
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for path in package_files:
-            archive.write(path, path.relative_to(production).as_posix())
+    ]
+    _write_package_zip(output, production, package_files)
 
     checksum = sha256(output).upper()
     checksum_output.write_text(f"{checksum}  {output.name}\n", encoding="ascii")

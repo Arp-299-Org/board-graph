@@ -224,11 +224,13 @@ CREATE TABLE IF NOT EXISTS checks (
     passed INTEGER,
     open INTEGER,
     checks_json TEXT NOT NULL,
-    note TEXT
+    note TEXT,
+    artifact_json TEXT
 );
 """
 COLUMNS = ("seq", "at", "track", "node", "outcome", "target", "actor", "note", "evidence_json", "inputs_json",
            "record_name")
+CHECKS_COLUMNS = ("artifact_json",)
 # Added after the attempts table first shipped; older rows hold NULL. checkout: where the attempt ran. report_json:
 # the parts of its report the view shows (kept_report), so a view written on another machine has them without
 # the file. brief: the card's brief as next printed it when it started the card, recording what context was fed in.

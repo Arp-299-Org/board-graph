@@ -13,6 +13,7 @@ Python, when it is available), 3d_top.png and 3d_bottom.png.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import importlib.util
 import json
@@ -120,15 +121,71 @@ def export_layer_view(board: pathlib.Path, layers: str, png: pathlib.Path) -> No
 
 
 def strip_zones(board: pathlib.Path, out: pathlib.Path) -> bool:
-    code = (
-        "import pcbnew,sys\n"
-        f"b=pcbnew.LoadBoard(r'{board}')\n"
-        "for z in list(b.Zones()):\n"
-        "    if not z.GetIsRuleArea(): b.Remove(z)\n"
-        f"pcbnew.SaveBoard(r'{out}', b)\n"
-    )
-    r = subprocess.run([str(KICAD_PY), "-c", code], capture_output=True, text=True, **HIDDEN)
-    return r.returncode == 0
+    """Write a copy of `board` to `out` with copper pour `(zone ...)` blocks removed, preserving rule areas."""
+    text = board.read_text(encoding="utf-8")
+    out_parts: list[str] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    in_str = False
+    stripped = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out_parts.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                out_parts.append(text[i])
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out_parts.append(ch)
+            i += 1
+            continue
+        if ch == "(" and depth == 1 and text[i : i + 6] in ("(zone ", "(zone\n", "(zone\r", "(zone\t"):
+            start = i
+            zdepth = 0
+            zin_str = False
+            j = i
+            while j < n:
+                c = text[j]
+                if zin_str:
+                    if c == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == '"':
+                        zin_str = False
+                else:
+                    if c == '"':
+                        zin_str = True
+                    elif c == "(":
+                        zdepth += 1
+                    elif c == ")":
+                        zdepth -= 1
+                        if zdepth == 0:
+                            j += 1
+                            break
+                j += 1
+            block = text[start:j]
+            if "(keepout" in block:
+                out_parts.append(block)
+            else:
+                stripped = True
+            i = j
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        out_parts.append(ch)
+        i += 1
+    if not stripped:
+        return False
+    out.write_text("".join(out_parts), encoding="utf-8")
+    return True
 
 
 def resolve_board_arg(raw: str, root: pathlib.Path = ROOT) -> pathlib.Path:
@@ -155,9 +212,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--board", type=str, required=True)
     ap.add_argument("--out", type=pathlib.Path, required=True)
-    default_quality = "basic" if os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1" else "high"
-    ap.add_argument("--quality", choices=("basic", "high"), default=default_quality,
-                    help="KiCad 3D render quality. Defaults to basic when LIBGL_ALWAYS_SOFTWARE=1.")
+    ap.add_argument("--quality", choices=("basic", "high"), default="basic",
+                    help="KiCad 3D render quality (default: basic).")
     args = ap.parse_args()
     board = resolve_board_arg(args.board)
     if not board.is_file():
@@ -167,7 +223,7 @@ def main() -> None:
     render_snapshot(board, out, quality=args.quality)
 
 
-def render_snapshot(board, out, root=None, *, quality="high"):
+def render_snapshot(board, out, root=None, *, quality="basic"):
     # Keep the source beside its models, with a private filename throughout this render.
     with tempfile.TemporaryDirectory(prefix="board-views-") as folder:
         stage = pathlib.Path(folder)
@@ -193,35 +249,53 @@ def render_snapshot(board, out, root=None, *, quality="high"):
                 print("Render cannot establish placement approval. Unverified models: " + ", ".join(missing), file=sys.stderr)
             for name in images:
                 shutil.copyfile(stage / name, out / name)
+            for view in (*VIEWS, "front_no_pour", "back_no_pour", "3d_top", "3d_bottom"):
+                name = f"{view}.png"
+                if name not in images:
+                    (out / name).unlink(missing_ok=True)
             (out / "board-render.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         finally:
             for path in (saved, project, saved.with_suffix(".kicad_prl")):
                 path.unlink(missing_ok=True)
 
 
-def render_views(board, out, *, quality="high"):
+def render_views(board, out, *, quality="basic"):
     four_layer = '"In1.Cu"' in board.read_text(encoding="utf-8")
+    jobs: list[tuple[pathlib.Path, object]] = []
     for name, layers in VIEWS.items():
         if not four_layer:
             if name.startswith("in"):
                 continue
             if name == "all_copper_stack":
                 layers = "F.Cu,B.Cu,Edge.Cuts"
-        export_layer_view(board, layers, out / f"{name}.png")
-        print("wrote", out / f"{name}.png")
+        png = out / f"{name}.png"
+        jobs.append((png, lambda b=board, ly=layers, p=png: export_layer_view(b, ly, p)))
     nz = out / "_no_zones.kicad_pcb"
-    if strip_zones(board, nz):
+    has_nz = strip_zones(board, nz)
+    if has_nz:
         for name, layers in (("front_no_pour", "F.Cu,Edge.Cuts,F.Fab"), ("back_no_pour", "B.Cu,Edge.Cuts")):
-            export_layer_view(nz, layers, out / f"{name}.png")
-            print("wrote", out / f"{name}.png")
-        nz.unlink()
-        for stray in (nz.with_suffix('.kicad_pro'), nz.with_suffix('.kicad_prl')):
-            if stray.exists():
-                stray.unlink()
+            png = out / f"{name}.png"
+            jobs.append((png, lambda b=nz, ly=layers, p=png: export_layer_view(b, ly, p)))
     for side in ("top", "bottom"):
         png = out / f"3d_{side}.png"
-        cli("pcb", "render", "--side", side, "--zoom", "0.9", "--width", "1600", "--height", "1600", "--quality", quality, "--output", str(png), str(board))
-        print("wrote", png)
+        jobs.append((
+            png,
+            lambda s=side, p=png: cli(
+                "pcb", "render", "--side", s, "--zoom", "0.9", "--width", "1600", "--height", "1600",
+                "--quality", quality, "--output", str(p), str(board),
+            ),
+        ))
+    workers = max(1, min(4, os.cpu_count() or 2))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [(png, pool.submit(fn)) for png, fn in jobs]
+            for png, fut in futures:
+                fut.result()
+                print("wrote", png)
+    finally:
+        if has_nz:
+            for stray in (nz, nz.with_suffix(".kicad_pro"), nz.with_suffix(".kicad_prl")):
+                stray.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

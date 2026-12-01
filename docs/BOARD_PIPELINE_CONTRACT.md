@@ -106,7 +106,7 @@ the VM's `checkout`, the `steps` folder a routing run works in, `editor_lock`,
 `worktree_prefix`, `cache`, `disposable_copies`, `state_database` (under the
 checkout), and optional `graph_page.address`.
 Two boards or worktrees on the same VM share the same `editor_lock`, because
-that VM has one active Xvfb PCB Editor screen at a time.
+that VM runs one active headless KiCad 11 `api-server` session at a time.
 
 `scripts/site_settings.py` finds the file, checks it and gives its values:
 the environment variable `BOARD_GRAPH_SITE` first, else
@@ -300,7 +300,7 @@ in the board description. Use the started brief's Tool command. Top lines name
 endpoints and nets (`Connection: J1.1 J1.2 /NET`),
 `Mode: ipc` (via `scripts/kicad_lay.py` IPC + `scripts/kicad_edit.py`), or
 `Repair:`. Ad-hoc wrapper scripts remain forbidden.
-The locked Linux Xvfb editor runs at the same commit. KiCad checks the saved pair
+The locked headless KiCad 11 `api-server` runs at the same commit. KiCad checks the saved pair
 before and after. The run commits accepted tracks, arcs and vias with its
 manifest and step evidence in `run-<attempt>.jsonl`. All steps kept records
 `more_work`. A stopped batch records `needs_lead`. Passing needs a board

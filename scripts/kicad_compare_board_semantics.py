@@ -116,18 +116,7 @@ def _normalize_block(block: str, head: str) -> str:
         else parsed
     )
     if isinstance(node, list):
-        strip_heads: frozenset[str] = frozenset()
-        if head == "footprint":
-            strip_heads = rg.FOOTPRINT_HEADER
-        elif head == "setup":
-            strip_heads = frozenset({"zone_defaults"})
-        if strip_heads:
-            node = [node[0]] + [
-                item
-                for item in node[1:]
-                if not (isinstance(item, list) and item and str(item[0]) in strip_heads)
-            ]
-        node = kicad_sexp.normalize_angles(node)
+        node = rg.canonicalize_guard_node(kicad_sexp.normalize_angles(node), {})
     return json.dumps(node, separators=(",", ":"))
 
 

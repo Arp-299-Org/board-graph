@@ -252,6 +252,7 @@ def summarize_source(src: dict, timeout: float = 3.0) -> dict:
         "online": True,
         "project": view.get("project") or src["name"],
         "model": model,
+        "thinking": view.get("thinking"),
         "autonomy_until": (view.get("autonomy") or {}).get("until"),
         "position": position,
         "passed_count": passed_count,

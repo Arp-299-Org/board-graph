@@ -257,61 +257,131 @@ def write_closeup(path, w, h, segments, crossings, corner_radius=0.0):
                      + chunk(b"PLTE", palette) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-def _pad_corner_radius(name, pad, layer, sx, sy, pcbnew):
-    if pad.GetAttribute() != pcbnew.PAD_ATTRIB_SMD:
+def _pad_corner_radius(name, pad, sx, sy):
+    if pad["kind"] != "smd":
         raise ValueError(f"{name}: centered exits require an SMD pad")
-    shape = pad.GetShape(layer)
-    if shape == pcbnew.PAD_SHAPE_RECTANGLE:
+    shape = pad["shape"]
+    if shape == "rect":
         return 0.0
-    if shape == pcbnew.PAD_SHAPE_ROUNDRECT:
-        ratio = pad.GetRoundRectRadiusRatio(layer)
+    if shape == "roundrect":
+        ratio = pad["round_ratio"]
         if not (0.0 <= ratio <= 0.5):
             raise ValueError(f"{name}: unsupported rounded-rectangle radius ratio {ratio}")
         return min(sx, sy) * ratio
-    if shape == pcbnew.PAD_SHAPE_OVAL:
+    if shape == "oval":
         return min(sx, sy) / 2.0
     raise ValueError(f"{name}: centered exits require a rectangular, rounded-rectangle or oval SMD pad")
 
 
+def _as_pad_dict(pad, pcbnew_mod):
+    if isinstance(pad, dict):
+        return pad
+    to_mm = pcbnew_mod.ToMM if pcbnew_mod is not None else (lambda v: float(v) / 1_000_000.0)
+    layer = pad.GetLayer()
+    pos, sz = pad.ShapePos(layer), pad.GetSize(layer)
+    attr = pad.GetAttribute()
+    kind = "smd" if attr == getattr(pcbnew_mod, "PAD_ATTRIB_SMD", 1) else str(attr)
+    raw_shape = pad.GetShape(layer)
+    shape_map = {
+        getattr(pcbnew_mod, "PAD_SHAPE_RECTANGLE", 1): "rect",
+        getattr(pcbnew_mod, "PAD_SHAPE_ROUNDRECT", 4): "roundrect",
+        getattr(pcbnew_mod, "PAD_SHAPE_OVAL", 2): "oval",
+        getattr(pcbnew_mod, "PAD_SHAPE_CIRCLE", 0): "circle",
+    }
+    shape = shape_map.get(raw_shape, str(raw_shape))
+    rr = pad.GetRoundRectRadiusRatio(layer) if shape == "roundrect" else 0.0
+    return {
+        "layer": layer,
+        "center": (to_mm(pos.x), to_mm(pos.y)),
+        "size": (to_mm(sz.x), to_mm(sz.y)),
+        "kind": kind,
+        "shape": shape,
+        "round_ratio": rr,
+        "angle_deg": pad.GetOrientationDegrees(),
+    }
+
+
+def _as_board_dict(board, pcbnew_mod, pads_by_name, raw_pads):
+    if isinstance(board, dict):
+        return board
+    to_mm = pcbnew_mod.ToMM if pcbnew_mod is not None else (lambda v: float(v) / 1_000_000.0)
+    track_cls = getattr(pcbnew_mod, "PCB_TRACK", None)
+    pad_layers = {p["layer"] for p in pads_by_name.values()}
+    segments, vias = [], []
+    for item in board.GetTracks():
+        layers = [item.GetLayer()] if hasattr(item, "GetLayer") else [ly for ly in pad_layers if item.IsOnLayer(ly)]
+        if track_cls is not None and type(item) is not track_cls:
+            if hasattr(item, "GetBoundingBox"):
+                ibb = item.GetBoundingBox()
+                for pname, rpad in raw_pads.items():
+                    if hasattr(rpad, "GetBoundingBox") and ibb.Intersects(rpad.GetBoundingBox()):
+                        vias.append({"net": item.GetNetname(), "layers": set(layers),
+                                     "center": pads_by_name[pname]["center"], "size": 0.1})
+            continue
+        st, en = item.GetStart(), item.GetEnd()
+        for ly in layers:
+            segments.append({
+                "net": item.GetNetname(),
+                "layer": ly,
+                "a": (to_mm(st.x), to_mm(st.y)),
+                "b": (to_mm(en.x), to_mm(en.y)),
+                "width": to_mm(item.GetWidth()),
+            })
+    return {"segments": segments, "vias": vias, "arcs": []}
+
+
 def measure(board, pads, net, output):
     """Use KiCad's absolute pad copper centers, rotation, size and copper layer."""
-    import pcbnew
-    def mm(vec):
-        return pcbnew.ToMM(vec.x), pcbnew.ToMM(vec.y)
+    import sys
+    pcbnew_mod = sys.modules.get("pcbnew")
+    raw_pads = pads
+    pads = {k: _as_pad_dict(v, pcbnew_mod) for k, v in pads.items()}
+    board = _as_board_dict(board, pcbnew_mod, pads, raw_pads)
     reports = []
     for i, (name, pad) in enumerate(pads.items()):
-        layer = pad.GetLayer()
-        cx, cy = mm(pad.ShapePos(layer))
-        sx, sy = mm(pad.GetSize(layer))
-        corner_radius = _pad_corner_radius(name, pad, layer, sx, sy, pcbnew)
+        layer = pad["layer"]
+        cx, cy = pad["center"]
+        sx, sy = pad["size"]
+        corner_radius = _pad_corner_radius(name, pad, sx, sy)
         if abs(sx - sy) < EPS or min(sx, sy) <= 0:
             raise ValueError(f"{name}: pad has no unique short edge")
-        angle_deg = pad.GetOrientationDegrees()
+        angle_deg = pad["angle_deg"]
         def local(x, y):
             u, v = rg.world_to_local(cx, cy, angle_deg, x, y)
             return (u, v) if sy > sx else (-v, u)
         other = next(p for key, p in pads.items() if key != name)
-        toward = local(*mm(other.ShapePos(other.GetLayer())))[1]
+        toward = local(*other["center"])[1]
         if abs(toward) < EPS:
             raise ValueError(f"{name}: neither short edge faces the other pad")
         sign = 1 if toward > 0 else -1
-        def position(vec):
-            x, y = local(*mm(vec))
-            return sign*x, sign*y
-        w, h = sorted((sx/2, sy/2))
+        def position(pt):
+            x, y = local(pt[0], pt[1])
+            return sign * x, sign * y
+        w, h = sorted((sx / 2, sy / 2))
         radius = max(w, h) * 1.75
         segments = []
         extra_issues = []
-        for track in board.GetTracks():
-            if track.GetNetname() != net or not track.IsOnLayer(layer):
+        for via in board.get("vias", ()):
+            if via["net"] != net or layer not in via["layers"]:
                 continue
-            if type(track) is not pcbnew.PCB_TRACK:
-                if track.GetBoundingBox().Intersects(pad.GetBoundingBox()):
+            vx, vy = position(via["center"])
+            vr = via["size"] * 0.5
+            if abs(vx) <= w + vr and abs(vy) <= h + vr:
+                extra_issues.append("via or curved track touches the pad; move it clear of the pad edge")
+        for arc in board.get("arcs", ()):
+            if arc["net"] != net or arc["layer"] != layer:
+                continue
+            for pt in (arc["a"], arc["mid"], arc["b"]):
+                ax, ay = position(pt)
+                if abs(ax) <= w + arc["width"] * 0.5 and abs(ay) <= h + arc["width"] * 0.5:
                     extra_issues.append("via or curved track touches the pad; move it clear of the pad edge")
+                    break
+        for seg in board.get("segments", ()):
+            if seg["net"] != net or seg["layer"] != layer:
                 continue
-            a, b = position(track.GetStart()), position(track.GetEnd())
-            width = pcbnew.ToMM(track.GetWidth())
-            margin = radius + width/2
+            a, b = position(seg["a"]), position(seg["b"])
+            width = seg["width"]
+            margin = radius + width / 2
             if any(min(a[k], b[k]) > margin or max(a[k], b[k]) < -margin for k in (0, 1)):
                 continue
             segments.append((a, b, width))
