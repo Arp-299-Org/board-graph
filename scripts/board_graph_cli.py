@@ -438,7 +438,14 @@ def _run_init(explicit_project: pathlib.Path | None, tail: list[str]) -> int:
         print(f"  enabled autonomous mode (delegated through {until}; order always requires owner)")
     gitattributes = target / ".gitattributes"
     if not gitattributes.exists():
-        gitattributes.write_bytes(b"* text=auto eol=lf\n")
+        gitattributes.write_bytes(
+            b"* text=auto eol=lf\n"
+            b"*.step -text\n"
+            b"*.stp -text\n"
+            b"*.wrl -text\n"
+            b"*.pdf -text\n"
+            b"*.zip -text\n"
+        )
         print("  wrote .gitattributes")
     gitignore = target / ".gitignore"
     if not gitignore.exists():

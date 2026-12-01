@@ -57,6 +57,53 @@ def infer_added_nets(base_ref: str, board_path: pathlib.Path) -> list[str]:
     return sorted(set(added))
 
 
+def resolve_base_ref(base_ref: str, board_path: pathlib.Path, root: pathlib.Path) -> str:
+    """Resolve --base, falling back from origin/main to the pre-routing commit on single-branch builds."""
+    if pathlib.Path(base_ref).is_file():
+        return base_ref
+    try:
+        board_rel = board_path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return base_ref
+    has_base = subprocess.run(
+        ["git", "cat-file", "-e", f"{base_ref}:{board_rel}"],
+        cwd=str(root), capture_output=True, text=True, check=False,
+    )
+    if has_base.returncode == 0:
+        return base_ref
+    if base_ref != "origin/main":
+        return base_ref
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--", board_rel],
+        cwd=str(root), capture_output=True, text=True, check=False,
+    )
+    fallback: str | None = None
+    if status.returncode == 0 and status.stdout.strip():
+        has_head = subprocess.run(
+            ["git", "cat-file", "-e", f"HEAD:{board_rel}"],
+            cwd=str(root), capture_output=True, text=True, check=False,
+        )
+        if has_head.returncode == 0:
+            fallback = "HEAD"
+    if fallback is None:
+        rev = subprocess.run(
+            ["git", "rev-list", "--max-count=2", "HEAD", "--", board_rel],
+            cwd=str(root), capture_output=True, text=True, check=False,
+        )
+        commits = [line.strip() for line in rev.stdout.splitlines() if line.strip()] if rev.returncode == 0 else []
+        if len(commits) >= 2:
+            fallback = commits[1]
+        elif commits:
+            fallback = commits[0]
+    if fallback:
+        print(
+            f"routing-finish: {base_ref} does not contain {board_rel}; using {fallback[:12]} as --base",
+            file=sys.stderr,
+        )
+        return fallback
+    return base_ref
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--board", type=pathlib.Path, help="Input .kicad_pcb file")
@@ -75,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     root = tool_paths.project_root()
     desc = board_description.load(args.board_description, root=root) if args.board_description else board_description.load(root=root)
     board = (args.board or desc.path("pcb")).resolve()
+    base_ref = resolve_base_ref(args.base, board, root)
     render_dir = (args.render_dir or (desc.path("reports") / "routing")).resolve()
     diff_json = (args.diff_json or (render_dir / "copper_diff.json")).resolve()
 
@@ -85,15 +133,15 @@ def main(argv: list[str] | None = None) -> int:
         nets_arg = ",".join(infer_nets_from_tasks(args.tasks.resolve()))
     if not nets_arg:
         try:
-            nets_arg = ",".join(infer_added_nets(args.base, board))
+            nets_arg = ",".join(infer_added_nets(base_ref, board))
         except Exception as exc:
-            print(f"error: could not infer --nets from {args.base}: {exc}", file=sys.stderr)
+            print(f"error: could not infer --nets from {base_ref}: {exc}", file=sys.stderr)
             return 1
 
     diff_json.parent.mkdir(parents=True, exist_ok=True)
     diff_cmd = [
         sys.executable, "-B", str(TOOL_ROOT / "scripts" / "board_copper_diff.py"),
-        "--base", args.base, "--nets", nets_arg, "--board", str(board), "--json", str(diff_json),
+        "--base", base_ref, "--nets", nets_arg, "--board", str(board), "--json", str(diff_json),
     ]
     for fix in args.fix:
         diff_cmd.extend(["--fix", fix])
@@ -118,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = {
         "cleaned_temps": cleaned,
-        "base": args.base,
+        "base": base_ref,
         "nets": [n for n in nets_arg.split(",") if n],
         "diff_json": str(diff_json),
         "render_dir": None if args.no_render else str(render_dir),
