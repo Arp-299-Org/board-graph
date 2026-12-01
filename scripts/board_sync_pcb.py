@@ -37,10 +37,23 @@ SYNC_FIELDS = (
     "Datasheet",
 )
 STOCK_FP_CANDIDATES = (
+    "/usr/share/kicad-nightly/footprints",
     "/usr/share/kicad/footprints",
     "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
     "C:/Program Files/KiCad/10.0/share/kicad/footprints",
 )
+
+
+def _stock_fp_root() -> str:
+    try:
+        sys.path.insert(0, str(TOOL_ROOT / "tools" / "kicad"))
+        import kicad_install
+        candidate = pathlib.Path(kicad_install.KICAD_SHARE) / "footprints"
+        if candidate.is_dir():
+            return str(candidate)
+    except Exception:
+        pass
+    return next((p for p in STOCK_FP_CANDIDATES if pathlib.Path(p).is_dir()), STOCK_FP_CANDIDATES[0])
 
 
 def _sch_symbol_overlay(sch_text: str) -> dict[str, dict]:
@@ -60,6 +73,7 @@ def _sch_symbol_overlay(sch_text: str) -> dict[str, dict]:
             "fields": fields,
             "dnp": kicad_sexp.child(sym, "dnp") == ["dnp", "yes"],
             "exclude_from_bom": kicad_sexp.child(sym, "in_bom") == ["in_bom", "no"],
+            "exclude_from_sim": kicad_sexp.child(sym, "exclude_from_sim") == ["exclude_from_sim", "yes"],
         }
     return overlay
 
@@ -113,6 +127,7 @@ def parse_netlist(netlist_text: str, sch_text: str | None = None) -> dict:
             fields["Value"] = value
         dnp = bool(ov.get("dnp") or kicad_sexp.child(comp, "dnp") is not None)
         ex_bom = bool(ov.get("exclude_from_bom") or kicad_sexp.child(comp, "exclude_from_bom") is not None)
+        ex_sim = bool(ov.get("exclude_from_sim") or kicad_sexp.child(comp, "exclude_from_sim") is not None)
         if not dnp and not ex_bom and fields.get("Supplier Part") and not fields.get("LCSC Part #"):
             fields["LCSC Part #"] = fields["Supplier Part"]
         components.append({
@@ -124,6 +139,7 @@ def parse_netlist(netlist_text: str, sch_text: str | None = None) -> dict:
             "fields": fields,
             "dnp": dnp,
             "exclude_from_bom": ex_bom,
+            "exclude_from_sim": ex_sim,
         })
 
     nets: dict[str, list[list[str]]] = {}
@@ -149,7 +165,7 @@ def parse_fp_lib_table(
     default_lib: tuple[str, pathlib.Path] | None = None,
 ) -> dict[str, pathlib.Path]:
     """Resolve footprint library nicknames to directories from `fp-lib-table`."""
-    stock_root = next((p for p in STOCK_FP_CANDIDATES if pathlib.Path(p).is_dir()), STOCK_FP_CANDIDATES[0])
+    stock_root = _stock_fp_root()
     libs: dict[str, pathlib.Path] = {}
     if table_path.is_file():
         tree = kicad_sexp.parse(table_path.read_text(encoding="utf-8"))
@@ -159,7 +175,7 @@ def parse_fp_lib_table(
             if not n_node or len(n_node) < 2 or not u_node or len(u_node) < 2:
                 continue
             raw_uri = str(u_node[1]).replace("${KIPRJMOD}", str(board_dir))
-            for var in ("${KICAD10_FOOTPRINT_DIR}", "${KICAD9_FOOTPRINT_DIR}"):
+            for var in ("${KICAD11_FOOTPRINT_DIR}", "${KICAD10_FOOTPRINT_DIR}", "${KICAD9_FOOTPRINT_DIR}"):
                 raw_uri = raw_uri.replace(var, stock_root)
             libs[str(n_node[1])] = pathlib.Path(os.path.expandvars(raw_uri)).expanduser().resolve()
     if default_lib and default_lib[0] not in libs:
@@ -241,16 +257,25 @@ def _set_fp_property(fp: list, name: str, value: str, *, fab_layer: str, hidden:
     fp.append(prop)
 
 
-def _sync_fp_attrs(fp: list, *, dnp: bool, exclude_from_bom: bool) -> None:
+def _default_mount_type(fp: list) -> str:
+    for pad in kicad_sexp.children(fp, "pad"):
+        if len(pad) >= 3 and str(pad[2]) in ("thru_hole", "np_thru_hole"):
+            return "through_hole"
+    return "smd"
+
+
+def _sync_fp_attrs(fp: list, *, dnp: bool, exclude_from_bom: bool, exclude_from_sim: bool = False) -> None:
     attr = kicad_sexp.child(fp, "attr")
     if attr is None:
-        if not (dnp or exclude_from_bom):
+        if not (dnp or exclude_from_bom or exclude_from_sim):
             return
-        attr = ["attr", "smd"]
+        attr = ["attr", _default_mount_type(fp)]
         fp.append(attr)
-    tokens = [t for t in attr[1:] if t not in ("dnp", "exclude_from_bom")]
+    tokens = [t for t in attr[1:] if t not in ("dnp", "exclude_from_bom", "exclude_from_sim")]
     if exclude_from_bom:
         tokens.append("exclude_from_bom")
+    if exclude_from_sim:
+        tokens.append("exclude_from_sim")
     if dnp:
         tokens.append("dnp")
     attr[1:] = tokens
@@ -334,7 +359,12 @@ def _sync_pcb_sexp(spec: dict) -> dict:
                 _set_fp_property(fp, "LCSC Part #", supplier, fab_layer=fab_layer, hidden=True)
             else:
                 fp[:] = [c for c in fp if not (isinstance(c, list) and len(c) >= 3 and c[0] == "property" and c[1] == "LCSC Part #")]
-        _sync_fp_attrs(fp, dnp=bool(comp["dnp"]), exclude_from_bom=bool(comp["exclude_from_bom"]))
+        _sync_fp_attrs(
+            fp,
+            dnp=bool(comp["dnp"]),
+            exclude_from_bom=bool(comp["exclude_from_bom"]),
+            exclude_from_sim=bool(comp.get("exclude_from_sim")),
+        )
         for pad in kicad_sexp.children(fp, "pad"):
             pad[:] = [c for c in pad if not (isinstance(c, list) and c and c[0] == "net")]
             target = pad_net.get((ref, str(pad[1])))
@@ -348,6 +378,50 @@ def _sync_pcb_sexp(spec: dict) -> dict:
     return {"added": added, "updated": updated, "nets": len(spec["nets"])}
 
 
+def _ensure_fp_lib_table(table: pathlib.Path, fp_lib: pathlib.Path) -> None:
+    if table.is_file():
+        return
+    table.parent.mkdir(parents=True, exist_ok=True)
+    text = (
+        "(fp_lib_table\n"
+        "  (version 7)\n"
+        f"  (lib (name \"{fp_lib.stem}\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/{fp_lib.name}\")(options \"\")(descr \"Project footprints\"))\n"
+        ")\n"
+    )
+    table.write_text(text, encoding="utf-8")
+
+
+def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: pathlib.Path) -> list[str]:
+    if not pcb.with_suffix(".kicad_sch").is_file():
+        return []
+    with tempfile.TemporaryDirectory() as tmp:
+        out_json = pathlib.Path(tmp) / "drc-parity.json"
+        cmd = [
+            sys.executable, "-B", str(invoke_cli),
+            "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity",
+            "--output", str(out_json), str(pcb),
+        ]
+        done = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+        if done.returncode != 0 or not out_json.is_file():
+            return []
+        try:
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+    mismatches: list[str] = []
+    for item in report.get("schematic_parity", []):
+        if not isinstance(item, dict):
+            continue
+        desc = str(item.get("description") or item.get("type") or "schematic parity mismatch").strip()
+        where = "; ".join(
+            str(part.get("description") or "").strip()
+            for part in item.get("items", [])
+            if isinstance(part, dict) and part.get("description")
+        )
+        mismatches.append(f"{desc} ({where})" if where else desc)
+    return mismatches
+
+
 def sync_pcb(
     root: pathlib.Path,
     *,
@@ -356,6 +430,7 @@ def sync_pcb(
     replace_footprints: bool = False,
     prune: bool = False,
     export_bom: bool = False,
+    check_parity: bool = True,
     board_description_path: pathlib.Path | None = None,
 ) -> dict:
     """Export schematic netlist via kicad-cli and sync footprints, fields, and nets into PCB offline."""
@@ -368,6 +443,7 @@ def sync_pcb(
     if not invoke_cli.is_file():
         raise RuntimeError(f"missing {invoke_cli}")
 
+    _ensure_fp_lib_table(table, fp_lib)
     with tempfile.TemporaryDirectory() as tmp:
         net_file = pathlib.Path(tmp) / "netlist.net"
         cli_cmd = [sys.executable, "-B", str(invoke_cli), "sch", "export", "netlist", "--format", "kicadsexpr", "--output", str(net_file), str(sch)]
@@ -387,6 +463,8 @@ def sync_pcb(
         }
         summary = _sync_pcb_sexp(spec)
 
+    if check_parity:
+        summary["parity_mismatches"] = _check_schematic_parity(root, invoke_cli, pcb)
     if export_bom:
         bom = board_bom_export.export_bom(root, check_pcb=True, board_description_path=board_description_path)
         summary["bom"] = {"fitted_components": bom["fitted_components"], "pcb_mismatches": bom["pcb_mismatches"]}
@@ -400,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replace-footprints", action="store_true", help="Reload matching footprints from library")
     parser.add_argument("--prune", action="store_true", help="Remove PCB footprints absent from schematic")
     parser.add_argument("--export-bom", action="store_true", help="Also run board-graph export-bom --check-pcb")
+    parser.add_argument("--no-parity-check", action="store_true", help="Skip KiCad schematic-parity DRC check after syncing")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     board_description.add_argument(parser)
     args = parser.parse_args(argv)
@@ -412,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             replace_footprints=args.replace_footprints,
             prune=args.prune,
             export_bom=args.export_bom,
+            check_parity=not args.no_parity_check,
             board_description_path=args.board_description,
         )
     except (OSError, ValueError, RuntimeError) as error:
@@ -422,7 +502,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
     else:
         print(f"synced PCB: added={summary['added']} updated={summary['updated']} nets={summary['nets']}")
-    return 1 if summary.get("bom", {}).get("pcb_mismatches") else 0
+        for item in summary.get("parity_mismatches", []):
+            print(f"parity mismatch: {item}", file=sys.stderr)
+    return 1 if (summary.get("bom", {}).get("pcb_mismatches") or summary.get("parity_mismatches")) else 0
 
 
 if __name__ == "__main__":

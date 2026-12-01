@@ -610,6 +610,72 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(snap["parts"]["R1"], {"x": 15.0, "y": 10.0, "rotation": 90.0, "side": "back"})
         self.assertEqual(board_placement_snapshot.silkscreen_minimum_findings(updated), [])
 
+    def test_sync_pcb_exclude_from_sim_kicad11_lib_table_and_parity(self) -> None:
+        sch = (
+            '(kicad_sch (version 20231120)\n'
+            '  (symbol (lib_id "Mechanical:MountingHole") (at 10 10 0) (in_bom no) (on_board yes) (exclude_from_sim yes)\n'
+            '    (property "Reference" "H1" (at 0 0 0))\n'
+            '    (property "Value" "M3" (at 0 0 0))\n'
+            '  )\n'
+            ')\n'
+        )
+        net = '(export (components (comp (ref "H1") (value "M3") (footprint "proj:MH_M3"))) (nets))'
+        parsed = board_sync_pcb.parse_netlist(net, sch)
+        self.assertTrue(parsed["components"][0]["exclude_from_bom"])
+        self.assertTrue(parsed["components"][0]["exclude_from_sim"])
+
+        lib = self.root / "proj.pretty"
+        lib.mkdir()
+        (lib / "MH_M3.kicad_mod").write_text(
+            '(footprint "MH_M3" (layer "F.Cu")\n'
+            '  (property "Reference" "REF**" (at 0 0) (layer "F.SilkS"))\n'
+            '  (pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers "*.Cu" "*.Mask"))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        pcb = self.root / "mh.kicad_pcb"
+        board_sync_pcb._sync_pcb_sexp({
+            "pcb_path": str(pcb),
+            "copper_layers": 2,
+            "components": parsed["components"],
+            "nets": {},
+            "lib_dirs": {"proj": str(lib)},
+            "replace_footprints": False,
+            "prune": False,
+        })
+        text = pcb.read_text(encoding="utf-8")
+        self.assertIn("(attr through_hole exclude_from_bom exclude_from_sim)", text)
+
+        table = self.root / "fp-lib-table"
+        board_sync_pcb._ensure_fp_lib_table(table, lib)
+        self.assertTrue(table.is_file())
+        self.assertIn('${KIPRJMOD}/proj.pretty', table.read_text(encoding="utf-8"))
+        table.write_text(
+            '(fp_lib_table (version 7)\n'
+            '  (lib (name "MountingHole")(type "KiCad")(uri "${KICAD11_FOOTPRINT_DIR}/MountingHole.pretty")(options "")(descr ""))\n'
+            ')\n',
+            encoding="utf-8",
+        )
+        libs = board_sync_pcb.parse_fp_lib_table(table, self.root)
+        self.assertNotIn("${KICAD11_FOOTPRINT_DIR}", str(libs["MountingHole"]))
+
+        pcb.with_suffix(".kicad_sch").write_text(sch, encoding="utf-8")
+        fake_invoke = self.root / "fake_invoke.py"
+        fake_invoke.write_text("", encoding="utf-8")
+
+        def fake_run(cmd, **kwargs):
+            out = pathlib.Path(cmd[cmd.index("--output") + 1])
+            out.write_text(json.dumps({
+                "schematic_parity": [
+                    {"type": "footprint_symbol_mismatch", "description": "Exclude from simulation differs", "items": [{"description": "Footprint H1"}]}
+                ]
+            }), encoding="utf-8")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch("board_sync_pcb.subprocess.run", side_effect=fake_run):
+            mismatches = board_sync_pcb._check_schematic_parity(self.root, fake_invoke, pcb)
+        self.assertEqual(mismatches, ["Exclude from simulation differs (Footprint H1)"])
+
 
 if __name__ == "__main__":
     unittest.main()
