@@ -4,7 +4,7 @@ import pathlib
 import tempfile
 import unittest
 
-from board_space import body_extent, measure_model, report, transform_point
+from board_space import body_extent, measure_model, model_bounds, report, transform_point
 
 
 STEP_HEADER = "ISO-10303-21;DATA;#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n"
@@ -214,6 +214,26 @@ class TransformedPointTests(unittest.TestCase):
             sample = report(board, references={'J1'}, transformed=True)[0]['point_measurement']
             self.assertEqual(sample['status'], 'unavailable')
             self.assertIn('hidden', sample['reason'])
+
+    def test_model_bounds_returns_transformed_xyz_and_assembly_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'box.step'
+            path.write_text(box_step((-8.8, 8.8), (-6.675, 6.675), (-11.55, 0.0)))
+            bounds = model_bounds(path, scale=(1, 1, 1), rotate=(0, 0, 0), offset=(0, -6.35, 8.75))
+            self.assertEqual(bounds['method'], 'step_vertex_points')
+            self.assertFalse(bounds['has_assembly_transform'])
+            self.assertAlmostEqual(bounds['x_min_mm'], -8.8)
+            self.assertAlmostEqual(bounds['x_max_mm'], 8.8)
+            self.assertAlmostEqual(bounds['y_min_mm'], -13.025)
+            self.assertAlmostEqual(bounds['y_max_mm'], 0.325)
+            self.assertAlmostEqual(bounds['z_min_mm'], -2.8)
+            self.assertAlmostEqual(bounds['z_max_mm'], 8.75)
+            self.assertEqual((bounds['bottom_mm'], bounds['body_top_mm']), (-2.8, 8.75))
+
+            asm_path = pathlib.Path(directory) / 'asm.step'
+            asm_path.write_text(STEP_HEADER + "#42=MAPPED_ITEM('',#1,#2);\n" + STEP_POINTS)
+            asm_bounds = model_bounds(asm_path)
+            self.assertTrue(asm_bounds['has_assembly_transform'])
 
 
 if __name__ == "__main__":

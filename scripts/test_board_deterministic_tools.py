@@ -1234,6 +1234,79 @@ class DeterministicToolsTests(unittest.TestCase):
         fresh_mock.assert_called_once_with(self.root)
         self.assertEqual(json.loads(out.getvalue())["freshness_findings"], [])
 
+    def test_verify_prepare_preserves_exclusions_bytes_and_sha256_while_bumping_mtime(self) -> None:
+        board = self.root / "board" / "b.kicad_pcb"
+        board.parent.mkdir(parents=True)
+        board.write_text("(kicad_pcb (version 20260306))\n", encoding="utf-8")
+        checks_dir = self.root / "board" / "reports" / "verification" / "checks"
+        checks_dir.mkdir(parents=True)
+        (checks_dir / "summary.json").write_text('{"pass": true}\n', encoding="utf-8")
+        excl = self.root / "board" / "reports" / "documented-drc-exclusions.json"
+        original_bytes = b'{"accepted_warning_refs": []}\n'
+        excl.write_bytes(original_bytes)
+        # Backdate exclusions older than board.kicad_pcb to force mtime refresh
+        older = board.stat().st_mtime - 60
+        os.utime(excl, (older, older))
+        before_sha = kicad_report_freshness.sha256(excl)
+
+        board_verify_prepare.stamp_verification_outputs(checks_dir, excl, board)
+        self.assertEqual(excl.read_bytes(), original_bytes)
+        self.assertEqual(kicad_report_freshness.sha256(excl), before_sha)
+        self.assertGreaterEqual(excl.stat().st_mtime, board.stat().st_mtime)
+        self.assertEqual(kicad_report_freshness.classify(excl.parent, board)[excl.name], "fresh")
+
+    def test_sync_pcb_export_bom_creates_missing_exports_directory(self) -> None:
+        bdir = self.root / "board"
+        bdir.mkdir(parents=True, exist_ok=True)
+        sch = bdir / "demo.kicad_sch"
+        sch.write_text(
+            '(kicad_sch (version 20250114)\n'
+            '  (symbol (lib_id "Conn:J") (at 10 10 0)\n'
+            '    (property "Reference" "J1") (property "Value" "HDR")\n'
+            '    (property "Manufacturer" "Acme") (property "Manufacturer Part" "HDR-1")\n'
+            '    (property "Supplier" "LCSC") (property "Supplier Part" "C12345")))\n',
+            encoding="utf-8",
+        )
+        fp_lib = bdir / "demo.pretty"
+        fp_lib.mkdir()
+        (fp_lib / "HDR.kicad_mod").write_text(
+            '(footprint "HDR" (layer "F.Cu") (attr smd)\n'
+            '  (property "Reference" "REF**" (at 0 0) (layer "F.SilkS"))\n'
+            '  (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste")))\n',
+            encoding="utf-8",
+        )
+        pcb = bdir / "demo.kicad_pcb"
+        bom_target = bdir / "exports" / "demo-bom.csv"
+        self.assertFalse(bom_target.parent.exists())
+        paths = {
+            "schematic": sch,
+            "pcb": pcb,
+            "footprint_table": bdir / "fp-lib-table",
+            "footprint_library": fp_lib,
+            "bom_export": bom_target,
+        }
+        desc = types.SimpleNamespace(path=paths.__getitem__)
+
+        def fake_run(cmd, **kwargs):
+            if "upgrade" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            output = pathlib.Path(cmd[cmd.index("--output") + 1])
+            if "netlist" in cmd:
+                output.write_text(
+                    '(export (components (comp (ref "J1") (value "HDR") (footprint "demo:HDR") '
+                    '(fields (field (name "Manufacturer") "Acme") (field (name "Manufacturer Part") "HDR-1") '
+                    '(field (name "Supplier") "LCSC") (field (name "Supplier Part") "C12345")))) (nets))',
+                    encoding="utf-8",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(board_sync_pcb.board_description, "load", return_value=desc), \
+                mock.patch.object(board_sync_pcb.subprocess, "run", side_effect=fake_run):
+            summary = board_sync_pcb.sync_pcb(self.root, export_bom=True, check_parity=False)
+        self.assertTrue(bom_target.is_file())
+        self.assertEqual(summary["bom"]["fitted_components"], 1)
+        self.assertEqual(summary["bom"]["pcb_mismatches"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,9 @@ SYMBOL_HEADER = '(kicad_symbol_lib\n  (version 20231120)\n  (generator "board-gr
 ATOM = r'"(?:\\.|[^"\\])*"|[^\s()]+'
 FOOTPRINT_VALUE = re.compile(rf'\(property\s+(?:"Footprint"|Footprint)\s+({ATOM})')
 MODEL_PATH = re.compile(rf"\(model\s+({ATOM})")
+MODEL_OFFSET = re.compile(r"\(offset\s+\(xyz\s+[^)]+\)\s*\)")
+_WRL_POINT_BLOCK = re.compile(r"\bpoint\s*\[([^\]]+)\]", re.S)
+_FLOAT_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 _FP_GRAPHIC_TAGS = frozenset({"fp_line", "fp_arc", "fp_rect", "fp_circle", "fp_poly"})
 _MIN_MODEL_HEIGHT_MM = 0.05
 
@@ -133,21 +136,143 @@ def _choose_model(folder: pathlib.Path, reference: str) -> pathlib.Path | None:
     return None
 
 
-def _validate_model(model: pathlib.Path | None) -> tuple[pathlib.Path | None, str, float | None, list[str]]:
-    if model is None:
-        return None, "missing", None, ["No 3D STEP model in EasyEDA output; build or attach one in Models with make-step."]
-    if model.suffix.lower() == ".wrl":
-        return None, "rejected_wrl_only", None, [f"EasyEDA only provided VRML ({model.name}); rejected so Models builds a verified STEP with make-step."]
+def _fmt_mm(value: float) -> str:
+    clean = 0.0 if abs(value) < 1e-4 else round(float(value), 4)
+    return f"{clean:.4f}".rstrip("0").rstrip(".") or "0"
+
+
+def _wrl_bounds(path: pathlib.Path, *, scale, rotate, offset) -> dict | None:
+    """Return transformed XYZ bounds in mm for a VRML 2.0 file (1 WRL unit = 2.54 mm)."""
     try:
-        measured = board_space.model_height(model, scale=(1, 1, 1), rotate=(0, 0, 0), offset=(0, 0, 0))
-    except (OSError, ValueError):
-        measured = None
-    top = measured.get("body_top_mm") if isinstance(measured, dict) else None
-    if top is None or top <= _MIN_MODEL_HEIGHT_MM:
-        return None, "rejected_flat_or_unmeasurable", top, [
-            f"EasyEDA STEP {model.name} measured {top} mm (<= {_MIN_MODEL_HEIGHT_MM} mm); rejected so Models builds a verified STEP with make-step."
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    pts: list[tuple[float, float, float]] = []
+    for match in _WRL_POINT_BLOCK.finditer(text):
+        nums = [float(v) for v in _FLOAT_RE.findall(match.group(1))]
+        for idx in range(0, len(nums) - 2, 3):
+            raw = (nums[idx] * 2.54, nums[idx + 1] * 2.54, nums[idx + 2] * 2.54)
+            pts.append(board_space.transform_point(raw, scale, rotate, offset))
+    if not pts:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    zs = [p[2] for p in pts]
+    return {
+        "x_min_mm": min(xs), "x_max_mm": max(xs),
+        "y_min_mm": min(ys), "y_max_mm": max(ys),
+        "z_min_mm": min(zs), "z_max_mm": max(zs),
+    }
+
+
+def _find_sibling_wrl(folder: pathlib.Path, step_path: pathlib.Path, reference: str) -> pathlib.Path | None:
+    wrls = sorted(p for p in folder.glob("*") if p.is_file() and p.suffix.lower() == ".wrl")
+    if not wrls:
+        return None
+    for stem in (step_path.stem, pathlib.PureWindowsPath(reference).stem):
+        if stem:
+            matched = [p for p in wrls if p.stem == stem]
+            if len(matched) == 1:
+                return matched[0]
+    return wrls[0] if len(wrls) == 1 else None
+
+
+def _model_transform(model_sexp: list | None) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+    if model_sexp is None:
+        return (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+    try:
+        scale = tuple(float(v) for v in board_space._model_vector(model_sexp, "scale", (1, 1, 1)))
+        rotate = tuple(float(v) for v in board_space._model_vector(model_sexp, "rotate", (0, 0, 0)))
+        offset = tuple(float(v) for v in board_space._model_vector(model_sexp, "offset", (0, 0, 0)))
+        return scale, rotate, offset
+    except (ValueError, TypeError):
+        return (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+
+
+def _replace_offset(block: str, offset: tuple[float, float, float]) -> str:
+    xyz = f"(offset (xyz {_fmt_mm(offset[0])} {_fmt_mm(offset[1])} {_fmt_mm(offset[2])}))"
+    if MODEL_OFFSET.search(block):
+        return MODEL_OFFSET.sub(xyz, block, count=1)
+    match = MODEL_PATH.match(block)
+    if match is None:
+        return block
+    return block[:match.end(1)] + " " + xyz + block[match.end(1):]
+
+
+def _validate_and_align_model(
+    model: pathlib.Path | None,
+    *,
+    models_dir: pathlib.Path | None = None,
+    reference: str = "",
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    rotate: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    existing_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> tuple[pathlib.Path | None, str, float | None, tuple[float, float, float], bool, list[str]]:
+    if model is None:
+        return None, "missing", None, existing_offset, False, [
+            "No 3D STEP model in EasyEDA output; build or attach one in Models with make-step."
         ]
-    return model, "ok", round(float(top), 2), []
+    if model.suffix.lower() == ".wrl":
+        return None, "rejected_wrl_only", None, existing_offset, False, [
+            f"EasyEDA only provided VRML ({model.name}); rejected so Models builds a verified STEP with make-step."
+        ]
+    try:
+        raw_bounds = board_space.model_bounds(model, scale=scale, rotate=rotate, offset=(0.0, 0.0, 0.0))
+    except (OSError, ValueError):
+        raw_bounds = None
+    if raw_bounds is None:
+        return None, "rejected_flat_or_unmeasurable", None, existing_offset, False, [
+            f"EasyEDA STEP {model.name} could not be measured; rejected so Models builds a verified STEP with make-step."
+        ]
+    z_span = raw_bounds["body_top_mm"] - raw_bounds["bottom_mm"]
+    if z_span <= _MIN_MODEL_HEIGHT_MM:
+        return None, "rejected_flat_or_unmeasurable", round(float(raw_bounds["body_top_mm"]), 2), existing_offset, False, [
+            f"EasyEDA STEP {model.name} has Z thickness {z_span:.2f} mm (<= {_MIN_MODEL_HEIGHT_MM} mm); rejected so Models builds a verified STEP with make-step."
+        ]
+
+    warnings: list[str] = []
+    aligned_offset = existing_offset
+    offset_changed = False
+    if models_dir is not None and not raw_bounds["has_assembly_transform"]:
+        wrl = _find_sibling_wrl(models_dir, model, reference)
+        wrl_bounds = _wrl_bounds(wrl, scale=scale, rotate=rotate, offset=existing_offset) if wrl else None
+        if wrl_bounds is not None:
+            w_span = (
+                wrl_bounds["x_max_mm"] - wrl_bounds["x_min_mm"],
+                wrl_bounds["y_max_mm"] - wrl_bounds["y_min_mm"],
+                wrl_bounds["z_max_mm"] - wrl_bounds["z_min_mm"],
+            )
+            s_span = (
+                raw_bounds["x_max_mm"] - raw_bounds["x_min_mm"],
+                raw_bounds["y_max_mm"] - raw_bounds["y_min_mm"],
+                raw_bounds["z_max_mm"] - raw_bounds["z_min_mm"],
+            )
+            if all(abs(w_span[i] - s_span[i]) <= max(0.5, 0.15 * max(w_span[i], s_span[i])) for i in range(3)):
+                dx = ((wrl_bounds["x_min_mm"] + wrl_bounds["x_max_mm"]) - (raw_bounds["x_min_mm"] + raw_bounds["x_max_mm"])) / 2.0
+                dy = ((wrl_bounds["y_min_mm"] + wrl_bounds["y_max_mm"]) - (raw_bounds["y_min_mm"] + raw_bounds["y_max_mm"])) / 2.0
+                dz = ((wrl_bounds["z_min_mm"] + wrl_bounds["z_max_mm"]) - (raw_bounds["z_min_mm"] + raw_bounds["z_max_mm"])) / 2.0
+                aligned_offset = tuple(0.0 if abs(d) < 1e-4 else round(d, 4) for d in (dx, dy, dz))
+                offset_changed = any(abs(aligned_offset[i] - existing_offset[i]) > 1e-4 for i in range(3))
+            else:
+                warnings.append(
+                    f"EasyEDA STEP {model.name} and WRL bounding boxes differ "
+                    f"({tuple(round(v, 2) for v in s_span)} vs {tuple(round(v, 2) for v in w_span)} mm); "
+                    "kept existing footprint offset, verify 3D alignment in Models."
+                )
+
+    final_bounds = board_space.model_bounds(model, scale=scale, rotate=rotate, offset=aligned_offset)
+    top = round(float(final_bounds["body_top_mm"]), 2) if final_bounds else round(float(raw_bounds["body_top_mm"]), 2)
+    if top <= _MIN_MODEL_HEIGHT_MM:
+        warnings.append(
+            f"EasyEDA STEP {model.name} top sits at {top} mm (<= {_MIN_MODEL_HEIGHT_MM} mm) without WRL alignment; "
+            "verify or adjust footprint (offset (xyz ...)) in Models."
+        )
+    return model, "ok", top, aligned_offset, offset_changed, warnings
+
+
+def _validate_model(model: pathlib.Path | None) -> tuple[pathlib.Path | None, str, float | None, list[str]]:
+    chosen, status, top, _, _, warnings = _validate_and_align_model(model)
+    return chosen, status, top, warnings
 
 
 def _sanitize_footprint_tree(tree: list) -> tuple[list[str], list[str]]:
@@ -193,7 +318,9 @@ def _sanitize_footprint_tree(tree: list) -> tuple[list[str], list[str]]:
     return sanitizations, warnings
 
 
-def _prepare_footprint(source: pathlib.Path, models_dir: pathlib.Path) -> tuple[str, pathlib.Path | None, str, float | None, list[str], list[str]]:
+def _prepare_footprint(
+    source: pathlib.Path, models_dir: pathlib.Path
+) -> tuple[str, pathlib.Path | None, str, float | None, list[float] | None, list[str], list[str]]:
     text = source.read_text(encoding="utf-8")
     tree = _form(text, "module", "footprint")
     sanitizations, warnings = _sanitize_footprint_tree(tree)
@@ -202,18 +329,40 @@ def _prepare_footprint(source: pathlib.Path, models_dir: pathlib.Path) -> tuple[
     blocks = list(_blocks(text, "model"))
     if len(blocks) > 1:
         raise ValueError("expected at most one model reference in the EasyEDA footprint")
-    reference = blocks[0][2][1] if blocks and len(blocks[0][2]) > 1 else ""
+    model_sexp = blocks[0][2] if blocks else None
+    reference = model_sexp[1] if model_sexp and len(model_sexp) > 1 else ""
+    scale, rotate, existing_offset = _model_transform(model_sexp)
     raw_model = _choose_model(models_dir, reference)
-    model, model_status, model_height, model_warnings = _validate_model(raw_model)
+    model, model_status, model_height, aligned_offset, offset_changed, model_warnings = _validate_and_align_model(
+        raw_model,
+        models_dir=models_dir,
+        reference=reference,
+        scale=scale,
+        rotate=rotate,
+        existing_offset=existing_offset,
+    )
     warnings.extend(model_warnings)
     if blocks:
         start, end, _ = blocks[0]
-        replacement = _replace_value(text[start:end], MODEL_PATH, _model_reference(model.name)) if model else ""
+        if model:
+            replacement = _replace_value(text[start:end], MODEL_PATH, _model_reference(model.name))
+            if offset_changed:
+                replacement = _replace_offset(replacement, aligned_offset)
+                sanitizations.append(
+                    f"aligned STEP 3D model offset to ({_fmt_mm(aligned_offset[0])}, "
+                    f"{_fmt_mm(aligned_offset[1])}, {_fmt_mm(aligned_offset[2])}) mm from EasyEDA WRL"
+                )
+        else:
+            replacement = ""
         text = text[:start] + replacement + text[end:]
     elif model:
-        block = f'(model {_quote(_model_reference(model.name))} (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))'
+        ox, oy, oz = (_fmt_mm(v) for v in aligned_offset)
+        block = f'(model {_quote(_model_reference(model.name))} (offset (xyz {ox} {oy} {oz})) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))'
         text = _insert_block(text, block)
-    return text, model, model_status, model_height, sanitizations, warnings
+        if offset_changed:
+            sanitizations.append(f"aligned STEP 3D model offset to ({ox}, {oy}, {oz}) mm from EasyEDA WRL")
+    model_offset = [round(v, 4) for v in aligned_offset] if model else None
+    return text, model, model_status, model_height, model_offset, sanitizations, warnings
 
 
 def _model_reference(filename: str) -> str:
@@ -283,7 +432,7 @@ def _stage_one_part(
     base_sym = staged[sym_lib].decode("utf-8") if sym_lib in staged else (sym_lib.read_text(encoding="utf-8") if sym_lib.is_file() else SYMBOL_HEADER)
     merged_sym = _merge_symbol_text(base_sym, imported_symbol, symbol[1], overwrite, str(sym_lib))
 
-    fp_text, model, model_status, model_height, sanitizations, warnings = _prepare_footprint(source, output.with_suffix(".3dshapes"))
+    fp_text, model, model_status, model_height, model_offset, sanitizations, warnings = _prepare_footprint(source, output.with_suffix(".3dshapes"))
     if sanitizations and kicad_upgrade.cli_available():
         source.write_text(fp_text, encoding="utf-8")
         kicad_upgrade.upgrade_footprint_library(fp_dir)
@@ -324,6 +473,7 @@ def _stage_one_part(
         "model": _model_reference(model.name) if model else None,
         "model_status": model_status,
         "model_height_mm": model_height,
+        "model_offset_mm": model_offset,
         "pins": _pins(symbol),
         "sanitizations": sanitizations,
         "warnings": warnings,

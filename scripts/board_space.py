@@ -141,23 +141,49 @@ def body_extent(values: list[float]) -> tuple[float, float]:
     return peak, peak
 
 
-def model_height(path: pathlib.Path, *, scale, rotate, offset) -> dict | None:
-    """The model's extent along Z once its saved transform is applied."""
-    def height(xyz):
-        return transform_point([float(v) for v in xyz], scale, rotate, offset)[2]
-
+def model_bounds(path: pathlib.Path, *, scale=(1, 1, 1), rotate=(0, 0, 0), offset=(0, 0, 0)) -> dict | None:
+    """The model's transformed XYZ bounds and Z height metrics once its saved transform is applied."""
     text = path.read_text(encoding="utf-8", errors="replace")
+    has_assembly_transform = bool(_STEP_PLACEMENT.search(text))
     # Corner points (VERTEX_POINT) lie on the solid; axis and surface placements need not.
     corners = set(VERTEX.findall(text))
     numbered = {n: xyz for n, *xyz in NUMBERED_POINT.findall(text)}
-    chosen = [height(numbered[n]) for n in corners if n in numbered]
+    chosen = [transform_point([float(v) for v in numbered[n]], scale, rotate, offset) for n in corners if n in numbered]
     if chosen:
-        return {"bottom_mm": round(min(chosen), 2), "body_top_mm": round(max(chosen), 2), "peak_mm": round(max(chosen), 2)}
-    points = [height(p) for p in POINT.findall(text)]
-    if not points:
+        method = "step_vertex_points"
+    else:
+        chosen = [transform_point([float(v) for v in p], scale, rotate, offset) for p in POINT.findall(text)]
+        if not chosen:
+            return None
+        method = "step_cartesian_points"
+    xs = [p[0] for p in chosen]
+    ys = [p[1] for p in chosen]
+    zs = [p[2] for p in chosen]
+    if method == "step_vertex_points":
+        body_top, peak = max(zs), max(zs)
+    else:
+        body_top, peak = body_extent(zs)
+    return {
+        "x_min_mm": round(min(xs), 6),
+        "x_max_mm": round(max(xs), 6),
+        "y_min_mm": round(min(ys), 6),
+        "y_max_mm": round(max(ys), 6),
+        "z_min_mm": round(min(zs), 6),
+        "z_max_mm": round(max(zs), 6),
+        "bottom_mm": round(min(zs), 2),
+        "body_top_mm": round(body_top, 2),
+        "peak_mm": round(peak, 2),
+        "method": method,
+        "has_assembly_transform": has_assembly_transform,
+    }
+
+
+def model_height(path: pathlib.Path, *, scale, rotate, offset) -> dict | None:
+    """The model's extent along Z once its saved transform is applied."""
+    bounds = model_bounds(path, scale=scale, rotate=rotate, offset=offset)
+    if bounds is None:
         return None
-    body, peak = body_extent(points)
-    return {"bottom_mm": round(min(points), 2), "body_top_mm": round(body, 2), "peak_mm": round(peak, 2)}
+    return {"bottom_mm": bounds["bottom_mm"], "body_top_mm": bounds["body_top_mm"], "peak_mm": bounds["peak_mm"]}
 
 
 def _model_vector(model, name, default):
