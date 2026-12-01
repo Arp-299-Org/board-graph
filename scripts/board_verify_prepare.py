@@ -129,6 +129,20 @@ def _reuse_board_checks(desc: board_description.Description, checks_dir: pathlib
             checked = scope.get(f"file:{desc.rel(key)}")
             if not isinstance(checked, str) or checked.lower() != kicad_report_freshness.sha256(path).lower():
                 return False
+        summary_mtime = (src_dir / "summary.json").stat().st_mtime
+        for suffix in (".kicad_dru", ".kicad_pro"):
+            extra = board_path.with_suffix(suffix)
+            if not extra.is_file():
+                continue
+            matched = [
+                val for k, val in scope.items()
+                if isinstance(k, str) and k.startswith("file:") and (k == f"file:{extra.name}" or k.endswith(f"/{extra.name}"))
+            ]
+            if matched:
+                if not isinstance(matched[0], str) or matched[0].lower() != kicad_report_freshness.sha256(extra).lower():
+                    return False
+            elif extra.stat().st_mtime > summary_mtime:
+                return False
     except (OSError, RuntimeError, ValueError):
         return False
     checks_dir.mkdir(parents=True, exist_ok=True)

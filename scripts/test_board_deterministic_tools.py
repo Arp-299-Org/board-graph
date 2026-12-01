@@ -976,6 +976,13 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertTrue((checks_dir / "summary.json").is_file())
         self.assertTrue((checks_dir / "drc.json").is_file())
 
+        dru = bdir / "demo.kicad_dru"
+        dru.write_text('(version 1)\n(rule "new")\n', encoding="utf-8")
+        future = (bc_dir / "summary.json").stat().st_mtime + 5
+        os.utime(dru, (future, future))
+        self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+        dru.unlink()
+
         pcb.write_text("(kicad_pcb (version 20260306) (net 1 \"A\"))\n", encoding="utf-8")
         self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
 
