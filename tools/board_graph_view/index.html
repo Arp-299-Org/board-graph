@@ -520,7 +520,7 @@
     $('proj-title').textContent = title;
     $('milestone').textContent = view.milestone || (view.graph && view.graph.milestone) || '';
 
-    const modelName = view.model || (view.autonomy && view.autonomy.model) || '';
+    const modelName = view.model || (view.autonomy && view.autonomy.model) || (currentRunner && currentRunner.model) || '';
     const modelEl = $('model-pill');
     if (modelName) {
       modelEl.style.display = 'inline-flex';
@@ -529,7 +529,7 @@
       modelEl.style.display = 'none';
     }
 
-    let thinking = view.thinking || (view.graph && (view.graph.thinking || view.graph.effort)) || '';
+    let thinking = view.thinking || (view.graph && (view.graph.thinking || view.graph.effort)) || (currentRunner && currentRunner.thinking) || '';
     if (!thinking && modelName) {
       const m = modelName.match(/\((low|medium|high|xhigh|max)\)\s*$/i);
       if (m) thinking = m[1].toLowerCase();
@@ -1021,6 +1021,17 @@
     }
   }
 
+  let currentRunner = null;
+  async function loadRunner() {
+    if (location.protocol === 'file:') return;
+    try {
+      const resp = await fetch('/runner.json', { cache: 'no-store' });
+      if (!resp.ok) return;
+      currentRunner = await resp.json();
+      if (currentView) renderHeader(currentView);
+    } catch (_) {}
+  }
+
   function connectEvents() {
     if (location.protocol === 'file:' || typeof EventSource === 'undefined') return;
     const es = new EventSource('/events');
@@ -1036,6 +1047,7 @@
           return;
         }
         if (msg.page) pageStamp = msg.page;
+        if (msg.runner) loadRunner();
       } catch (_) {}
       loadView();
     };
@@ -1045,6 +1057,7 @@
     };
   }
 
+  loadRunner();
   loadView();
   connectEvents();
   setInterval(updateTimer, 1000);

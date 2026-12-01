@@ -203,6 +203,12 @@ class RoutingLinuxTests(unittest.TestCase):
         self.assertTrue(bootstrap.is_file())
         self.assertNotIn(b"\r\n", bootstrap.read_bytes())
         self.assertIn("scripts/kicad-ipc-requirements.txt", bootstrap.read_text(encoding="utf-8"))
+        runner_sh = ROOT / "docker" / "run_benchmark_agent.sh"
+        self.assertTrue(runner_sh.is_file())
+        self.assertNotIn(b"\r\n", runner_sh.read_bytes())
+        runner_text = runner_sh.read_text(encoding="utf-8")
+        self.assertIn("--model", runner_text)
+        self.assertIn("--thinking", runner_text)
 
         base_df = ROOT / "docker" / "Dockerfile.kicad-nightly-base"
         app_df = ROOT / "docker" / "Dockerfile.nightly"

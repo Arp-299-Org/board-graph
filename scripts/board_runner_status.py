@@ -63,6 +63,8 @@ def write_runner_status(
     *,
     state: str,
     provider: str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
     pid: int | None = None,
     exit_code: int | None = None,
     note: str = "",
@@ -76,10 +78,14 @@ def write_runner_status(
     existing = read_runner_status(root)
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     resolved_provider = provider if provider is not None else existing.get("provider")
+    resolved_model = model if model is not None else existing.get("model")
+    resolved_thinking = thinking if thinking is not None else existing.get("thinking")
     resolved_pid = pid if pid is not None else existing.get("pid")
     payload = {
         "state": state,
         "provider": resolved_provider,
+        "model": resolved_model,
+        "thinking": resolved_thinking,
         "pid": resolved_pid,
         "started_at": now if state == "running" else existing.get("started_at"),
         "ended_at": now if state == "exited" else None,
@@ -106,6 +112,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--project", default=None, help="Target board project directory")
     parser.add_argument("--state", required=True, choices=VALID_STATES, help="Runner lifecycle state")
     parser.add_argument("--provider", default=None, help="Runner provider (claude, codex, gemini)")
+    parser.add_argument("--model", default=None, help="Agent model name (e.g. gemini-2.5-pro, claude-opus-4-6)")
+    parser.add_argument("--thinking", default=None, help="Agent thinking/effort level (e.g. low, medium, high)")
     parser.add_argument("--pid", type=int, default=None, help="Runner process PID")
     parser.add_argument("--exit-code", type=int, default=None, help="Process exit code when state=exited")
     parser.add_argument("--note", default="", help="Optional status note")
@@ -123,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
         project_root,
         state=args.state,
         provider=args.provider,
+        model=args.model,
+        thinking=args.thinking,
         pid=args.pid,
         exit_code=args.exit_code,
         note=args.note,

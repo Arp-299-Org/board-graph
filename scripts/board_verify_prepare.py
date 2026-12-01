@@ -273,7 +273,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"board-graph verify-prepare: {error}", file=sys.stderr)
         return 2
 
-    board_graph_actions.use(desc)
     fresh = board_graph_actions.freshness(ROOT)
     result = {**stamped, "validate_exit": validate_rc, "reused_board_checks": reused_board_checks, "freshness_findings": fresh["findings"]}
     if args.json:

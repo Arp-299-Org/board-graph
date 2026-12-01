@@ -770,6 +770,8 @@ def build(graph, state, section, root=ROOT):
     if not run_since:
         ref_file = state.path if state.path.is_file() else graph_path
         run_since = datetime.fromtimestamp(ref_file.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+    import board_runner_status
+    runner = board_runner_status.read_runner_status(root)
     return {
         **graph_notes(root),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -783,11 +785,18 @@ def build(graph, state, section, root=ROOT):
         },
         "tool": tool_paths.tool_status(),
         "tool_heal": board_heal.tool_heal_summary(board_project=root, since=run_since),
-        "model": graph.data.get("model") or (graph.data.get("autonomy") or {}).get("model") or os.environ.get("BOARD_GRAPH_MODEL") or None,
+        "model": (
+            graph.data.get("model")
+            or (graph.data.get("autonomy") or {}).get("model")
+            or runner.get("model")
+            or os.environ.get("BOARD_GRAPH_MODEL")
+            or None
+        ),
         "thinking": (
             graph.data.get("thinking")
             or graph.data.get("effort")
             or (graph.data.get("autonomy") or {}).get("thinking")
+            or runner.get("thinking")
             or os.environ.get("BOARD_GRAPH_THINKING")
             or os.environ.get("BOARD_GRAPH_EFFORT")
             or None
