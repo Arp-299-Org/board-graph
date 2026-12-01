@@ -202,6 +202,27 @@ class RoutingLinuxTests(unittest.TestCase):
         bootstrap = ROOT / "docker" / "bootstrap_linux_vm.sh"
         self.assertTrue(bootstrap.is_file())
         self.assertNotIn(b"\r\n", bootstrap.read_bytes())
+        self.assertIn("scripts/kicad-ipc-requirements.txt", bootstrap.read_text(encoding="utf-8"))
+
+        base_df = ROOT / "docker" / "Dockerfile.kicad-nightly-base"
+        app_df = ROOT / "docker" / "Dockerfile.nightly"
+        pin_ref = ROOT / "docker" / "kicad-nightly-base.ref"
+        smoke_wf = ROOT / ".github" / "workflows" / "linux-kicad-smoke.yml"
+        refresh_wf = ROOT / ".github" / "workflows" / "refresh-kicad-nightly.yml"
+        for p in (base_df, app_df, pin_ref, smoke_wf, refresh_wf):
+            self.assertTrue(p.is_file(), f"missing {p}")
+        self.assertIn("scripts/kicad-ipc-requirements.txt", base_df.read_text(encoding="utf-8"))
+        app_text = app_df.read_text(encoding="utf-8")
+        self.assertIn("ARG BASE_IMAGE=", app_text)
+        self.assertIn("FROM ${BASE_IMAGE}", app_text)
+        smoke_text = smoke_wf.read_text(encoding="utf-8")
+        self.assertIn("docker/kicad-nightly-base.ref", smoke_text)
+        self.assertIn("docker/Dockerfile.kicad-nightly-base", smoke_text)
+        refresh_text = refresh_wf.read_text(encoding="utf-8")
+        smoke_pos = refresh_text.find("docker run --rm board-graph-linux-nightly:candidate")
+        push_pos = refresh_text.find("docker push")
+        self.assertGreater(smoke_pos, 0)
+        self.assertGreater(push_pos, smoke_pos, "refresh workflow must smoke-test before pushing to GHCR")
 
 class BenchmarkReportTests(unittest.TestCase):
     def test_benchmark_summary_reports_return_loop_recovery_time(self):

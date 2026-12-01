@@ -1,48 +1,7 @@
-FROM ubuntu:24.04
-
-ENV DEBIAN_FRONTEND=noninteractive \
-    KICAD_CLI=/usr/bin/kicad-cli-nightly \
-    KICAD_SHARE=/usr/share/kicad-nightly \
-    KICAD_CONFIG_VERSION=10.99 \
-    KICAD_PYTHON=/usr/bin/python3 \
-    KICAD_IPC_PYTHON=/opt/board-graph/.venv-kicad-ipc/bin/python \
-    PATH="/opt/board-graph/.venv-kicad-ipc/bin:${PATH}"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    git \
-    gnupg \
-    python3 \
-    python3-pip \
-    python3-venv \
-    rsync \
-    software-properties-common \
-    && add-apt-repository -y ppa:kicad/kicad-dev-nightly \
-    && apt-get update \
-    && EXTRA_LIBS="" \
-    && if apt-cache show kicad-nightly-symbols >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-symbols"; fi \
-    && if apt-cache show kicad-nightly-footprints >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-footprints"; fi \
-    && if [ -z "$EXTRA_LIBS" ] && apt-cache show kicad-nightly-libraries >/dev/null 2>&1; then EXTRA_LIBS="kicad-nightly-libraries"; fi \
-    && apt-get install -y --no-install-recommends kicad-nightly $EXTRA_LIBS \
-    && mkdir -p /usr/share/kicad-nightly/template \
-    && for tbl in sym-lib-table fp-lib-table; do \
-         if [ ! -f "/usr/share/kicad-nightly/template/$tbl" ]; then \
-           found="$(find /usr/share/kicad* -name "$tbl" -type f 2>/dev/null | head -n 1)"; \
-           if [ -n "$found" ]; then cp "$found" "/usr/share/kicad-nightly/template/$tbl"; fi; \
-         fi; \
-         test -f "/usr/share/kicad-nightly/template/$tbl" || { find /usr/share/kicad* -name '*-lib-table' 2>/dev/null; exit 1; }; \
-       done \
-    && if [ ! -x /usr/bin/kicad-cli-nightly ] && [ -x /usr/bin/kicad-cli ]; then \
-         ln -s /usr/bin/kicad-cli /usr/bin/kicad-cli-nightly; \
-       fi \
-    && rm -rf /var/lib/apt/lists/*
+ARG BASE_IMAGE=ghcr.io/arp-299-org/board-graph-kicad-nightly:verified
+FROM ${BASE_IMAGE}
 
 WORKDIR /opt/board-graph
-RUN /usr/bin/python3 -m venv /opt/board-graph/.venv-kicad-ipc \
-    && /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir \
-       setuptools wheel pymupdf "kicad-python==0.8.0" pynng protobuf "easyeda2kicad==1.0.1"
-
 COPY . /opt/board-graph
 
 RUN /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/board-graph

@@ -135,7 +135,7 @@
     "scripts/test_kicad_report_thermal_relief.py": "9625da521a4863f3d596c1a4de057e458b9091bc41d5bc7043a0bc8a4af6dcc1",
     "scripts/test_kicad_route_quality.py": "0623eb08f8084c89beefadbead53e228e576f6959498711fd6511c9b33fb9b80",
     "scripts/test_kicad_runner.py": "62dae21fdcbca7e30af2cc4548fb67efad04db1436ed2ab6be78319f6aaa94de",
-    "scripts/test_linux_runner.py": "cc221952a7cce710cf4899cb3e1c9a0482644b468066fc5da61f7e72950c9bc4",
+    "scripts/test_linux_runner.py": "7e961d68f06a5da9ad084203ba14d9152c7e19483233442ca53eb9fa436f943b",
     "scripts/test_routing_codex.py": "5ff65894cd2dd072cdcfae6b8fc954454f412505229f79c72e46149cf9b9e506",
     "scripts/test_routing_gemini.py": "a44c8727528464403ee979a71a35eaef9eb6b96b25689dbf8b42eab3ffbf1145",
     "scripts/test_routing_run.py": "40a7eef43dde55156afb66cd714f236fb0c1e697f54d416955d9cfd441828d37",

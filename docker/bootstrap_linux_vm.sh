@@ -5,10 +5,11 @@ PROVIDER=""
 REPO_URL="https://github.com/Arp-299-Org/board-graph.git"
 BRANCH=""
 INSTALL_DIR="/opt/board-graph"
+KICAD_VERSION=""
 
 usage() {
   cat <<'EOF'
-Usage: bootstrap_linux_vm.sh --provider <claude|codex|gemini> [--repo URL] [--branch NAME] [--dir PATH]
+Usage: bootstrap_linux_vm.sh --provider <claude|codex|gemini> [--repo URL] [--branch NAME] [--dir PATH] [--kicad-version DPKG_VER]
 EOF
   exit 2
 }
@@ -19,6 +20,7 @@ while [ "$#" -gt 0 ]; do
     --repo) REPO_URL="${2:-}"; shift 2 ;;
     --branch) BRANCH="${2:-}"; shift 2 ;;
     --dir) INSTALL_DIR="${2:-}"; shift 2 ;;
+    --kicad-version) KICAD_VERSION="${2:-}"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "Unknown argument: $1" >&2; usage ;;
   esac
@@ -57,11 +59,26 @@ if ! command -v gh >/dev/null 2>&1; then
 fi
 
 $SUDO apt-get update
+if [ -z "$KICAD_VERSION" ] && [ -f "${INSTALL_DIR}/docker/kicad-nightly-base.ref" ]; then
+  REF_VER="$(sed -n 's/^# kicad_nightly_dpkg=//p' "${INSTALL_DIR}/docker/kicad-nightly-base.ref" | head -n 1 | tr -d '\r')"
+  if [ -n "$REF_VER" ] && [[ "$REF_VER" != pending* ]]; then
+    KICAD_VERSION="$REF_VER"
+  fi
+fi
+KICAD_PKG="kicad-nightly"
+if [ -n "$KICAD_VERSION" ]; then
+  if apt-cache madison kicad-nightly | awk '{print $3}' | grep -Fxq "$KICAD_VERSION"; then
+    KICAD_PKG="kicad-nightly=${KICAD_VERSION}"
+    echo "==> Pinning verified kicad-nightly version: ${KICAD_VERSION}"
+  else
+    echo "==> Verified kicad-nightly=${KICAD_VERSION} no longer retained by PPA; installing latest kicad-nightly"
+  fi
+fi
 EXTRA_LIBS=""
 if apt-cache show kicad-nightly-symbols >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-symbols"; fi
 if apt-cache show kicad-nightly-footprints >/dev/null 2>&1; then EXTRA_LIBS="$EXTRA_LIBS kicad-nightly-footprints"; fi
 $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-  kicad-nightly $EXTRA_LIBS gh
+  "$KICAD_PKG" $EXTRA_LIBS gh
 
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | sed -E 's/^v([0-9]+).*/\1/')" -lt 20 ]; then
   echo "==> Installing Node.js 22 LTS..."
@@ -94,7 +111,7 @@ if [ ! -x "${INSTALL_DIR}/.venv-kicad-ipc/bin/python" ]; then
   /usr/bin/python3 -m venv "${INSTALL_DIR}/.venv-kicad-ipc"
 fi
 "${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install --upgrade pip setuptools wheel
-"${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install pymupdf "kicad-python==0.8.0" pynng protobuf "easyeda2kicad==1.0.1"
+"${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install pymupdf -r "${INSTALL_DIR}/scripts/kicad-ipc-requirements.txt"
 "${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install --no-cache-dir --no-deps --no-build-isolation -e "$INSTALL_DIR"
 
 echo "==> Configuring KiCad 11 nightly headless IPC settings..."
