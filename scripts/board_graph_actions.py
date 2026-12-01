@@ -880,8 +880,7 @@ def placement(root, *, drc_check=None):
 
         runner = drc_check or board_placement_snapshot.structural_drc_findings
         structural_errors, drc_silk = runner(project.root / BOARD)
-        findings.extend(structural_errors)
-        findings.extend(drc_silk)
+        findings.extend((*structural_errors, *drc_silk))
     return result(findings, {"parts_compared": len(approved["parts"]),
                              "scope": "Recorded footprint positions, rotations, sides, and pre-routing structural DRC."})
 

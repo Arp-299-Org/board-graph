@@ -14,7 +14,7 @@
     "scripts/board_copper_origin.py": "1b8efddd3c184cf6d43d5dcbaf4acb76e9c4cd51eb397cd93a61ce58900d879f",
     "scripts/board_description.py": "da24248f3afddf262b19eb35f7f3ee7544103f5f3bdc94ef9fa3fb003f6eeafb",
     "scripts/board_graph.py": "8f267590a763e3322977ecd8c6e0ec8e35befb04302900c30c319f0c14c54046",
-    "scripts/board_graph_actions.py": "eefe2093f9eb0086504a52d60244d6220a14127173af3c98d726b854f57f82e9",
+    "scripts/board_graph_actions.py": "009346dfdaeb359ae5965c8bfb8715d371b95d8d2425398d84ebe0a24f90a24b",
     "scripts/board_graph_cli.py": "77a0236f18a363f2c8e590a1743981cb11bc11b8910e5df381b37112cc3b0dd2",
     "scripts/board_graph_codex.py": "8ba4ac452d6895ac588ebb9638fef2dae6281203df28cb80d9ef5eaa4dc8b449",
     "scripts/board_graph_git.py": "3ded55e1522a0d98efe0d9c961991072fa9c76261c8dbc4704f3e1ca95a0e432",
