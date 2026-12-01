@@ -6,10 +6,12 @@ import argparse
 import datetime
 import json
 import pathlib
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 
 REMOTE_PREFIXES = ("http://", "https://", "git@", "ssh://", "git://")
 
@@ -30,7 +32,7 @@ def _sqlite_path(repo: pathlib.Path) -> pathlib.Path:
             rel = json.loads(site.read_text(encoding="utf-8")).get("state_database")
             if isinstance(rel, str) and rel:
                 return (repo / rel).resolve()
-        except (OSError, ValueError):
+        except (AttributeError, OSError, ValueError):
             pass
     return (repo / "logs" / "board-graph" / "state.sqlite3").resolve()
 
@@ -78,17 +80,34 @@ def rewind_project(
     to_seq: int | None = None,
     dry_run: bool = False,
     refresh_view: bool = True,
+    fork_to: pathlib.Path | None = None,
 ) -> dict:
     """Rewind `repo` (SQLite state, git main, local bare origin, and viewer) to a prior transition."""
     repo = repo.resolve()
     db_path = _sqlite_path(repo)
     if not db_path.is_file():
         raise ValueError(f"state database not found: {db_path}")
-    conn = sqlite3.connect(str(db_path))
-    try:
+    if fork_to is not None:
+        if fork_to.exists() or fork_to.is_symlink():
+            raise ValueError(f"fork destination already exists: {fork_to}")
+        fork_to = fork_to.resolve()
+        if fork_to.is_relative_to(repo):
+            raise ValueError("fork destination must be outside the source repo")
+        git_dir = repo / ".git"
+        if not git_dir.is_dir() or git_dir.is_symlink() or (git_dir / "commondir").exists():
+            raise ValueError("forking requires a standalone Git checkout")
+        if not db_path.is_relative_to(repo):
+            raise ValueError("forking requires a state database inside the source repo")
+        if not dry_run:
+            shutil.copytree(repo, fork_to, symlinks=True)
+            repo = fork_to
+            if pathlib.Path(_git(repo, "rev-parse", "--show-toplevel").stdout.strip()).resolve() != repo:
+                raise ValueError("fork Git work tree is outside the fork")
+            db_path = _sqlite_path(repo)
+            if not db_path.is_relative_to(repo):
+                raise ValueError("fork state database is outside the fork")
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as conn:
         target, removed = _resolve_target(conn, before_card=before_card, to_seq=to_seq)
-    finally:
-        conn.close()
 
     commit_sha = _find_record_commit(repo, target.get("record_name"))
     head_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -103,10 +122,10 @@ def rewind_project(
     ]
     origin_res = _git(repo, "remote", "get-url", "origin", check=False)
     origin_url = origin_res.stdout.strip() if origin_res.returncode == 0 else ""
-    can_push_origin = _is_local_remote(origin_url)
+    can_push_origin = fork_to is None and _is_local_remote(origin_url)
 
     plan = {
-        "repo": str(repo),
+        "repo": str(fork_to or repo),
         "target_seq": int(target["seq"]),
         "target_at": target["at"],
         "target_card": target["target"],
@@ -120,15 +139,26 @@ def rewind_project(
     if dry_run:
         return plan
 
-    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup_db = db_path.with_name(f"{db_path.name}.pre-rewind-{ts}")
-    shutil.copy2(db_path, backup_db)
-    db_path.with_name(f"pre-rewind-{ts}.head").write_text(head_sha + "\n", encoding="utf-8")
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as source:
+        with closing(sqlite3.connect(backup_db)) as backup:
+            source.backup(backup)
+    backup_head = db_path.with_name(f"pre-rewind-{ts}.head")
+    backup_head.write_text(head_sha + "\n", encoding="utf-8")
     plan["backup_db"] = str(backup_db)
 
+    _git(repo, "checkout", "main")
+    _git(repo, "reset", "--hard", commit_sha)
+    clean_args = ["clean", "-fd", "-e", "logs/"]
+    if db_path.is_relative_to(repo) and not db_path.is_relative_to(repo / "logs"):
+        # Keep custom state databases, SQLite sidecars, and rewind backups outside logs/.
+        for path, suffix in ((db_path, "*"), (backup_head, "")):
+            clean_args += ["-e", "/" + re.escape(path.relative_to(repo).as_posix()) + suffix]
+    _git(repo, *clean_args)
+
     removed_names = [r["record_name"] for r in removed if r.get("record_name")]
-    conn = sqlite3.connect(str(db_path))
-    try:
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=rw", uri=True)) as conn:
         with conn:
             conn.execute("DELETE FROM transitions WHERE seq > ?", (int(target["seq"]),))
             conn.execute("DELETE FROM attempts WHERE started_at > ?", (target["at"],))
@@ -137,12 +167,6 @@ def rewind_project(
             conn.execute("DELETE FROM full_reads")
             for name in removed_names:
                 conn.execute("DELETE FROM record_exports WHERE destination LIKE ?", (f"%{name}",))
-    finally:
-        conn.close()
-
-    _git(repo, "checkout", "main")
-    _git(repo, "reset", "--hard", commit_sha)
-    _git(repo, "clean", "-fd", "-e", "logs/")
     for b in stale_branches:
         _git(repo, "branch", "-D", b, check=False)
     if can_push_origin:
@@ -152,7 +176,7 @@ def rewind_project(
     if refresh_view:
         tool_root = pathlib.Path(__file__).resolve().parents[1]
         subprocess.run(
-            [sys.executable, "-B", str(tool_root / "scripts" / "board_graph_cli.py"), "--project", str(repo), "view"],
+            [sys.executable, "-B", str(tool_root / "scripts" / "board_graph_cli.py"), "--project", str(repo), "view", "snapshot"],
             check=False,
             capture_output=True,
             text=True,
@@ -167,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--before-card", type=str, help="Rewind to the transition right before this card")
     group.add_argument("--to-seq", type=int, help="Rewind to this exact transition seq")
     parser.add_argument("--dry-run", action="store_true", help="Print rewind plan without modifying repo or DB")
+    parser.add_argument("--fork-to", type=pathlib.Path, help="Copy the project to a new directory and rewind the copy")
     parser.add_argument("--no-view", action="store_true", help="Skip refreshing board-graph view")
     parser.add_argument("--json", action="store_true", help="Print JSON result")
     args = parser.parse_args(argv)
@@ -177,8 +202,9 @@ def main(argv: list[str] | None = None) -> int:
             to_seq=args.to_seq,
             dry_run=args.dry_run,
             refresh_view=not args.no_view,
+            fork_to=args.fork_to,
         )
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
         print(f"bench_rewind: {error}", file=sys.stderr)
         return 1
     if args.json:

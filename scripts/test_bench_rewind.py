@@ -2,12 +2,21 @@
 """Unit tests for docker/bench_rewind.py."""
 from __future__ import annotations
 
+import io
+import json
 import pathlib
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing, redirect_stdout
+from types import SimpleNamespace
+from unittest import mock
+
+import board_review_inputs
+import board_verify_prepare
+import graph_pack
 
 TOOL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOL_ROOT / "docker"))
@@ -95,6 +104,144 @@ class BenchRewindTests(unittest.TestCase):
             repo, _ = self._make_repo(root, remote_url="https://github.com/example/board.git")
             res = bench_rewind.rewind_project(repo, to_seq=1, dry_run=False, refresh_view=False)
             self.assertFalse(res["origin_pushed"])
+
+    def test_failed_git_reset_leaves_database_and_backup_at_original_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, db = self._make_repo(pathlib.Path(tmp), remote_url="https://github.com/example/board.git")
+            original = db.read_bytes()
+            head = _git(repo, "rev-parse", "HEAD")
+            real_git = bench_rewind._git
+
+            def git_with_reset_failure(repo, *args, **kwargs):
+                if args[0] == "reset":
+                    raise subprocess.CalledProcessError(1, args)
+                return real_git(repo, *args, **kwargs)
+
+            with mock.patch.object(bench_rewind, "_git", side_effect=git_with_reset_failure):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    bench_rewind.rewind_project(repo, to_seq=1, refresh_view=False)
+
+            self.assertEqual(db.read_bytes(), original)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), head)
+            backup, = db.parent.glob("state.sqlite3.pre-rewind-*")
+            with closing(sqlite3.connect(backup)) as conn:
+                self.assertEqual(conn.execute("SELECT seq FROM transitions ORDER BY seq").fetchall(), [(1,), (2,), (3,)])
+
+    def test_fork_to_cli_rewinds_only_the_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo, db = self._make_repo(root)
+            original = db.read_bytes()
+            head = _git(repo, "rev-parse", "HEAD")
+            fork = root / "fork"
+            output = io.StringIO()
+            args = ["--project", str(repo), "--fork-to", str(fork), "--to-seq", "1", "--no-view", "--json"]
+            with redirect_stdout(output):
+                self.assertEqual(bench_rewind.main([*args, "--dry-run"]), 0)
+            self.assertFalse(fork.exists())
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(bench_rewind.main(args), 0)
+            result = json.loads(output.getvalue())
+            self.assertEqual(pathlib.Path(result["repo"]), fork.resolve())
+            self.assertFalse(result["origin_pushed"])
+            self.assertEqual(db.read_bytes(), original)
+            self.assertEqual(_git(repo, "rev-parse", "HEAD"), head)
+            self.assertEqual(_git(root / "origin.git", "rev-parse", "main"), head)
+            self.assertEqual(_git(fork, "rev-parse", "HEAD"), result["commit_sha"])
+            self.assertNotEqual(result["commit_sha"], head)
+            with closing(sqlite3.connect(fork / db.relative_to(repo))) as conn:
+                self.assertEqual(conn.execute("SELECT seq FROM transitions ORDER BY seq").fetchall(), [(1,)])
+            self.assertEqual(list(db.parent.glob("*pre-rewind*")), [])
+
+    def test_refresh_runs_view_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self._make_repo(pathlib.Path(tmp), remote_url="https://github.com/example/board.git")
+            run = subprocess.run
+
+            def run_git_only(cmd, **kwargs):
+                return run(cmd, **kwargs) if cmd[0] == "git" else subprocess.CompletedProcess(cmd, 0)
+
+            with mock.patch.object(bench_rewind.subprocess, "run", side_effect=run_git_only) as called:
+                bench_rewind.rewind_project(repo, to_seq=1)
+            view_calls = [call.args[0] for call in called.call_args_list if call.args[0][0] != "git"]
+            self.assertEqual(view_calls, [[
+                sys.executable, "-B", str(TOOL_ROOT / "scripts" / "board_graph_cli.py"),
+                "--project", str(repo.resolve()), "view", "snapshot",
+            ]])
+
+    def test_rewind_keeps_custom_state_outside_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, db = self._make_repo(pathlib.Path(tmp), remote_url="https://github.com/example/board.git")
+            custom = repo / "custom state" / "state.sqlite3"
+            custom.parent.mkdir()
+            db.rename(custom)
+            (repo / "tools" / "board_graph_site.json").write_text(json.dumps({
+                "state_database": custom.relative_to(repo).as_posix(),
+            }), encoding="utf-8")
+            result = bench_rewind.rewind_project(repo, to_seq=1, refresh_view=False)
+            self.assertTrue(pathlib.Path(result["backup_db"]).is_file())
+            with closing(sqlite3.connect(custom)) as conn:
+                self.assertEqual(conn.execute("SELECT seq FROM transitions ORDER BY seq").fetchall(), [(1,)])
+
+
+class VerificationInputTests(unittest.TestCase):
+    def test_footprints_view_tracks_mask_margin_and_model_link(self) -> None:
+        board = '(kicad_pcb (footprint "lib:R" (solder_mask_margin 0.05) (model "old.step")))'
+        digest = board_review_inputs.footprints_view(board)
+        for before, after in (("0.05", "0.10"), ("old.step", "new.step")):
+            with self.subTest(field=before):
+                self.assertNotEqual(digest, board_review_inputs.footprints_view(board.replace(before, after)))
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = pathlib.Path(scratch.name)
+        self.board = root / "bench.kicad_pcb"
+        schematic = root / "bench.kicad_sch"
+        self.board.write_text("(kicad_pcb)\n", encoding="utf-8")
+        schematic.write_text("(kicad_sch)\n", encoding="utf-8")
+        reports = root / "reports"
+        paths = {"reports": reports, "pcb": self.board, "schematic": schematic}
+        self.desc = SimpleNamespace(path=paths.__getitem__, rel=lambda key: paths[key].relative_to(root).as_posix())
+        self.src = reports / "board_checks"
+        self.src.mkdir(parents=True)
+        self.dest = reports / "verification" / "checks"
+        check = {"check": "DRC", "ok": True, "detail": "zero findings", "report": "drc.json"}
+        self.summary = {"pass": True, "checks": [check.copy()]}
+        self.card_report = {"findings": [], "detail": {"checks": [check.copy()]}, "checked_scope": {
+            f"file:{self.desc.rel(key)}": graph_pack.sha256(paths[key].read_bytes()) for key in ("pcb", "schematic")
+        }}
+        (self.src / "drc.json").write_text('{"violations": []}', encoding="utf-8")
+
+    def _reuse(self) -> bool:
+        (self.src / "summary.json").write_text(json.dumps(self.summary), encoding="utf-8")
+        (self.src / "board_checks.json").write_text(json.dumps(self.card_report), encoding="utf-8")
+        return board_verify_prepare._reuse_board_checks(self.desc, self.dest, self.board)
+
+    def test_verify_reuses_reports_with_lowercase_checked_scope(self) -> None:
+        self.assertTrue(self._reuse())
+        self.assertTrue((self.dest / "drc.json").is_file())
+
+    def test_verify_rejects_failed_or_incomplete_summary(self) -> None:
+        passing = self.summary["checks"]
+        for summary in (None, {"pass": None, "checks": passing}, {"pass": False, "checks": passing},
+                        {"pass": True}, {"pass": True, "checks": []}, {"pass": True, "checks": [{**passing[0], "ok": False}]}):
+            with self.subTest(summary=summary):
+                self.summary = summary
+                self.assertFalse(self._reuse())
+                self.assertFalse(self.dest.exists())
+
+    def test_verify_requires_zero_findings_and_all_card_reports(self) -> None:
+        self.card_report["findings"] = ["DRC is incomplete"]
+        self.assertFalse(self._reuse())
+        self.card_report["findings"] = []
+        for missing in ("missing.json", "../unrelated.json"):
+            with self.subTest(report=missing):
+                self.card_report["detail"]["checks"][0]["report"] = missing
+                self.assertFalse(self._reuse())
+        self.assertFalse(self.dest.exists())
 
 
 if __name__ == "__main__":

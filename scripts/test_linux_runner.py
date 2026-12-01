@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import os
 import pathlib
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -17,13 +19,15 @@ from unittest import mock
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent
 ROOT = SCRIPTS_DIR.parent
 KICAD_TOOLS_DIR = ROOT / "tools" / "kicad"
-for _p in (SCRIPTS_DIR, KICAD_TOOLS_DIR):
+for _p in (SCRIPTS_DIR, KICAD_TOOLS_DIR, ROOT / "docker"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
 sys.modules.setdefault("kipy", SimpleNamespace(KiCad=object))
 
 import editor_step_kicad  # noqa: E402
+import benchmark_report  # noqa: E402
+import board_heal  # noqa: E402
 import kicad_install  # noqa: E402
 import routing_run  # noqa: E402
 
@@ -116,12 +120,10 @@ class RoutingLinuxTests(unittest.TestCase):
         self.assertTrue(bootstrap.is_file())
         self.assertNotIn(b"\r\n", bootstrap.read_bytes())
 
-        import contextlib
-        import sqlite3
-        sys.path.insert(0, str(ROOT / "docker"))
-        import benchmark_report  # noqa: E402
+class BenchmarkReportTests(unittest.TestCase):
+    def test_benchmark_summary_reports_return_loop_recovery_time(self):
         with tempfile.TemporaryDirectory() as td:
-            repo = pathlib.Path(td)
+            repo = pathlib.Path(td) / "run"
             rec_dir = repo / "tools" / "board_graph_records"
             rec_dir.mkdir(parents=True)
             (rec_dir / "01.json").write_text(json.dumps({
@@ -133,6 +135,13 @@ class RoutingLinuxTests(unittest.TestCase):
                 "at": "2026-11-27T10:01:30+00:00", "track": "board", "node": "routing_batch",
                 "outcome": "needs_lead", "target": "routing_batch", "actor": "agent:codex", "note": "blocked",
                 "evidence": [], "inputs": {},
+            }), encoding="utf-8")
+            (rec_dir / "03.json").write_text(json.dumps({
+                "at": "2026-11-27T10:01:40+00:00", "node": "routing_batch", "outcome": "returned",
+                "target": "placement", "note": "revise placement",
+            }), encoding="utf-8")
+            (rec_dir / "04.json").write_text(json.dumps({
+                "at": "2026-11-27T10:02:00+00:00", "node": "routing_batch", "outcome": "pass",
             }), encoding="utf-8")
             db_path = repo / "logs" / "board-graph" / "state.sqlite3"
             db_path.parent.mkdir(parents=True)
@@ -151,16 +160,56 @@ class RoutingLinuxTests(unittest.TestCase):
                 "refusals": {"by_reason": {"kicad_lay: drc_failed": {"count": 2}}},
             }) + "\n", encoding="utf-8")
             summary = benchmark_report.summarize_run("codex", repo)
-            self.assertEqual(summary["wall_s"], 90.0)
+            self.assertEqual(summary["wall_s"], 120.0)
             self.assertEqual(summary["needs_lead"], 1)
             self.assertEqual(summary["sqlite"]["upkeep_s"], 5.0)
             self.assertEqual(summary["routing"]["timing"]["llm_s"], 12.0)
             md = benchmark_report.format_markdown([summary])
             self.assertIn("| codex |", md)
-            self.assertIn("### codex friction & waste", md)
+            self.assertIn("### codex friction and recovery", md)
+            self.assertIn("(30.0s recovery time)", md)
             self.assertEqual(len(summary["friction"]["needs_lead"]), 1)
+            loop, = summary["friction"]["return_loops"]
+            self.assertEqual(loop["recovery_s"], 30.0)
+            self.assertNotIn("wasted_s", loop)
 
-            log = repo.parent / "agy.log"
+    def test_benchmark_self_heals_are_scoped_to_project_and_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            repo = root / "run"
+            tool = root / "tool"
+            rec_dir = repo / "tools" / "board_graph_records"
+            rec_dir.mkdir(parents=True)
+            started = "2026-11-27T10:00:00+00:00"
+            (rec_dir / "01.json").write_text(json.dumps({"at": started, "node": "inventory"}), encoding="utf-8")
+            dev = tool / "dev"
+            dev.mkdir(parents=True)
+            (dev / "tool_dev.py").touch()
+            (dev / "tool_graph.json").write_text('{"nodes": []}', encoding="utf-8")
+            for name, project, at in (
+                ("current-heal", repo, "2026-11-27T10:05:00+00:00"),
+                ("older-heal", repo, "2026-11-27T09:59:00+00:00"),
+                ("other-project-heal", root / "other-run", "2026-11-27T10:04:00+00:00"),
+            ):
+                release = tool / "logs" / "tool-dev" / "releases" / name
+                release.mkdir(parents=True)
+                (release / "meta.json").write_text(json.dumps({
+                    "mode": "heal", "board_project": str(project), "started_at": at,
+                }), encoding="utf-8")
+            (root / "tool-dev" / "releases" / "archived-heal").mkdir(parents=True)
+
+            with mock.patch.object(board_heal.tool_paths, "TOOL_ROOT", tool):
+                summary = benchmark_report.summarize_run("codex", repo)
+            self.assertEqual(summary["friction"]["self_heals"], ["current-heal"])
+            self.assertIn("- Self-heals: current-heal", benchmark_report.format_markdown([summary]))
+
+            with mock.patch.object(benchmark_report, "tool_heal_summary", None):
+                summary = benchmark_report.summarize_run("archive", repo)
+            self.assertEqual(summary["friction"]["self_heals"], ["archived-heal"])
+
+    def test_benchmark_parses_agent_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = pathlib.Path(td) / "agy.log"
             log.write_text(
                 json.dumps({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 42.5, "tool_info": {"parameters": {"CommandLine": "board-graph sync-pcb"}}}}) + "\n"
                 + json.dumps({"event": "step_update", "step_update": {"step_index": 5, "state": "DONE", "step_type": "agent_response", "duration_seconds": 12.0}}) + "\n",

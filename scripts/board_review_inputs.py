@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+import kicad_sexp
 from board_space import STOCK_MODELS, STOCK_MODEL_INSTALLS
 from kicad_sexp import parse
 
@@ -98,7 +99,6 @@ def _strip_ids(item: list) -> list:
 
 def models_view(text: str) -> str:
     """Hash footprint 3D model references on the board, ignoring placement and copper."""
-    import hashlib, json, kicad_sexp
     rows = []
     for fp in kicad_sexp.children(kicad_sexp.normalize_angles(kicad_sexp.parse(text)), "footprint"):
         ref = kicad_sexp.prop(fp, "Reference") or ""
@@ -109,21 +109,22 @@ def models_view(text: str) -> str:
 
 
 def footprints_view(text: str) -> str:
-    """Hash footprint library IDs, pads, geometry, and attributes, ignoring placement and nets."""
-    import hashlib, json, kicad_sexp
+    """Hash footprint definitions as saved on the board, ignoring instance placement and nets."""
+    instance_fields = {"at", "transform", "layer", "uuid", "tstamp", "tedit", "path", "sheetname", "sheetfile"}
+    instance_properties = {"Reference", "Value", "Sheetname", "Sheetfile"}
     rows = []
-    for fp in kicad_sexp.children(kicad_sexp.normalize_angles(kicad_sexp.parse(text)), "footprint"):
-        ref = kicad_sexp.prop(fp, "Reference") or ""
-        fp_id = fp[1] if len(fp) > 1 else ""
-        attr = kicad_sexp.child(fp, "attr")
-        pads = [
-            [p for p in pad if not (isinstance(p, list) and p and p[0] in ("net", "uuid", "tstamp"))]
-            for pad in kicad_sexp.children(fp, "pad")
-        ]
-        graphics = [
-            _strip_ids(item)
-            for item in fp[2:]
-            if isinstance(item, list) and item and item[0].startswith("fp_")
-        ]
-        rows.append([ref, fp_id, attr, pads, graphics])
+    for fp in kicad_sexp.children(kicad_sexp.normalize_angles(parse(text)), "footprint"):
+        row = fp[:2]
+        for item in fp[2:]:
+            if isinstance(item, list) and item:
+                tag = item[0]
+                if tag in instance_fields or (tag == "property" and len(item) > 1 and item[1] in instance_properties):
+                    continue
+                if tag == "pad":
+                    item = [part for part in _strip_ids(item)
+                            if not (isinstance(part, list) and part and part[0] == "net")]
+                elif tag.startswith("fp_") or tag == "property":
+                    item = _strip_ids(item)
+            row.append(item)
+        rows.append(row)
     return hashlib.sha256(json.dumps(sorted(rows, key=json.dumps), ensure_ascii=False).encode("utf-8")).hexdigest()

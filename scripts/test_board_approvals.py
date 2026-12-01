@@ -554,6 +554,22 @@ class ApprovalTests(unittest.TestCase):
             self.assertEqual(fn(canonical), fn(kicad10_saved), name)
             self.assertNotEqual(fn(canonical), fn(rotated), name)
 
+    def test_footprint_view_ignores_instance_fields_but_tracks_local_geometry(self):
+        board = (
+            '(kicad_pcb (footprint "lib:R" (layer "F.Cu") (at 12 4) (uuid footprint-id)'
+            ' (property "Reference" "R1") (property "Value" "10k") (sheetname "First")'
+            ' (pad "1" smd rect (at 0 1) (size 1 2) (layers "F.Cu") (net 1 "A") (uuid pad-id))'
+            ' (fp_line (start 0 0) (end 1 2) (layer "F.SilkS") (uuid line-id))))'
+        )
+        updated = (board.replace('(at 12 4)', '(transform (translate 7 8) (rotate 90))')
+                   .replace('(layer "F.Cu")', '(layer "B.Cu")').replace('footprint-id', 'new-footprint-id')
+                   .replace('"R1"', '"R2"').replace('"10k"', '"20k"').replace('"First"', '"Second"')
+                   .replace('(net 1 "A")', '(net 2 "B")').replace('pad-id', 'new-pad-id').replace('line-id', 'new-line-id'))
+        view = actions.VIEWS["footprints"][0]
+        self.assertEqual(view(board), view(updated))
+        self.assertNotEqual(view(board), view(board.replace('(at 0 1)', '(at 0 2)')))
+        self.assertNotEqual(view(board), view(board.replace('(end 1 2)', '(end 2 2)')))
+
 
 if __name__ == "__main__":
     unittest.main()

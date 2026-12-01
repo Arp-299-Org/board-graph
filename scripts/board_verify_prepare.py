@@ -86,27 +86,49 @@ def stamp_verification_outputs(
     }
 
 
+def _passing_checks(checks, src_dir: pathlib.Path) -> bool:
+    if not isinstance(checks, list) or not checks:
+        return False
+    for check in checks:
+        if not isinstance(check, dict) or check.get("ok") is not True or check.get("inherited") or "report" not in check:
+            return False
+        name = check["report"]
+        if name is None:
+            continue
+        if not isinstance(name, str) or not name:
+            return False
+        if name != pathlib.PurePosixPath(name).name or name != pathlib.PureWindowsPath(name).name:
+            return False
+        report = src_dir / name
+        if report.resolve().parent != src_dir or not report.is_file():
+            return False
+    return True
+
+
 def _reuse_board_checks(desc: board_description.Description, checks_dir: pathlib.Path, board_path: pathlib.Path) -> bool:
     """Reuse fresh passing `board_checks` reports when their checked board & schematic hashes match."""
     src_dir = desc.path("reports").resolve() / "board_checks"
     report_file = src_dir / "board_checks.json"
-    if not report_file.is_file() or not (src_dir / "summary.json").is_file():
-        return False
     try:
         data = json.loads(report_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if data.get("findings"):
-        return False
-    scope = data.get("checked_scope")
-    if not isinstance(scope, dict):
-        return False
-    hashes = kicad_report_freshness.source_hashes(board_path)
-    pcb_key = f"file:{desc.rel('pcb')}"
-    sch_key = f"file:{desc.rel('schematic')}"
-    if scope.get(pcb_key) != hashes.get("board_sha256"):
-        return False
-    if hashes.get("schematic_sha256") and scope.get(sch_key) != hashes.get("schematic_sha256"):
+        summary = json.loads((src_dir / "summary.json").read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("findings") != []:
+            return False
+        if not isinstance(summary, dict) or summary.get("pass") is not True:
+            return False
+        detail = data.get("detail")
+        if not isinstance(detail, dict) or not _passing_checks(detail.get("checks"), src_dir):
+            return False
+        if not _passing_checks(summary.get("checks"), src_dir):
+            return False
+        scope = data.get("checked_scope")
+        if not isinstance(scope, dict):
+            return False
+        for key, path in (("pcb", board_path), ("schematic", desc.path("schematic"))):
+            checked = scope.get(f"file:{desc.rel(key)}")
+            if not isinstance(checked, str) or checked.lower() != kicad_report_freshness.sha256(path).lower():
+                return False
+    except (OSError, RuntimeError, ValueError):
         return False
     checks_dir.mkdir(parents=True, exist_ok=True)
     copied = 0

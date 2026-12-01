@@ -249,6 +249,10 @@ def render_snapshot(board, out, root=None, *, quality="basic"):
                 print("Render cannot establish placement approval. Unverified models: " + ", ".join(missing), file=sys.stderr)
             for name in images:
                 shutil.copyfile(stage / name, out / name)
+            for view in (*VIEWS, "front_no_pour", "back_no_pour", "3d_top", "3d_bottom"):
+                name = f"{view}.png"
+                if name not in images:
+                    (out / name).unlink(missing_ok=True)
             (out / "board-render.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         finally:
             for path in (saved, project, saved.with_suffix(".kicad_prl")):

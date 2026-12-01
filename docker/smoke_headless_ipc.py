@@ -64,6 +64,16 @@ MINIMAL_PCB = """(kicad_pcb
 
 MINIMAL_PRO = json.dumps({"meta": {"filename": "smoke.kicad_pro", "version": 1}})
 
+BOARD_ZONES = """
+  (zone (net 1) (net_name "/SIG") (layer "F.Cu") (name "smoke pour") (hatch edge 0.5)
+    (connect_pads (clearance 0.2)) (min_thickness 0.25) (fill yes)
+    (polygon (pts (xy 2 2) (xy 15 2) (xy 15 10) (xy 2 10))))
+  (zone (net 0) (net_name "") (layer "F.Cu") (name "smoke keepout") (hatch edge 0.5)
+    (connect_pads (clearance 0)) (min_thickness 0.25)
+    (keepout (tracks not_allowed) (vias not_allowed) (copperpour not_allowed))
+    (polygon (pts (xy 5 5) (xy 10 5) (xy 10 8) (xy 5 8))))
+"""
+
 
 def _probe_cli() -> None:
     cli = str(kicad_install.KICAD_CLI)
@@ -77,6 +87,32 @@ def _probe_cli() -> None:
             raise SystemExit(f"kicad-cli api-server unavailable (rc={res.returncode})")
 
 
+def _check_file_helpers(pcb: pathlib.Path, out_dir: pathlib.Path) -> None:
+    import board_sync_models
+    import kicad_sexp
+    import render_board_views
+
+    stripped = out_dir / "stripped.kicad_pcb"
+    if render_board_views.strip_zones(pcb, stripped) or stripped.exists():
+        raise SystemExit("strip_zones should return False and leave no output for a 0-zone board")
+
+    with_zones = out_dir / "with_zones.kicad_pcb"
+    with_zones.write_text(MINIMAL_PCB.rstrip()[:-1] + BOARD_ZONES + ")\n", encoding="utf-8")
+    if not render_board_views.strip_zones(with_zones, stripped) or not stripped.is_file():
+        raise SystemExit("strip_zones should write a stripped board when a copper pour is present")
+    zones = kicad_sexp.children(kicad_sexp.parse(stripped.read_text(encoding="utf-8")), "zone")
+    if len(zones) != 1 or not kicad_sexp.child(zones[0], "keepout"):
+        raise SystemExit("strip_zones should remove the copper pour and preserve the keepout")
+
+    model_copy = out_dir / "models.kicad_pcb"
+    shutil.copyfile(pcb, model_copy)
+    board_sync_models.apply_models_pure_python(
+        model_copy, [{"ref": "R1", "model_path": "${KIPRJMOD}/models/R0603.step"}],
+    )
+    if "R0603.step" not in model_copy.read_text(encoding="utf-8"):
+        raise SystemExit("board_sync_models.apply_models_pure_python did not attach model")
+
+
 def main() -> int:
     _probe_cli()
     with tempfile.TemporaryDirectory(prefix="bg-headless-smoke-") as tmp:
@@ -88,13 +124,16 @@ def main() -> int:
         pcb.write_text(MINIMAL_PCB, encoding="utf-8")
         pro.write_text(MINIMAL_PRO, encoding="utf-8")
         before_copy = out_dir / "before.kicad_pcb"
-        shutil.copyfile(pcb, before_copy)
 
         proc, socket = editor_step_kicad.open_editor(pcb)
         try:
             idle_err = editor_step_kicad.not_idle(proc, socket, pcb)
             if idle_err:
                 raise SystemExit(f"not_idle failed: {idle_err}")
+
+            # KiCad enables mandatory courtyard layers when it loads the hand-written fixture.
+            editor_step_kicad.editor_board(socket, save=True)
+            shutil.copyfile(pcb, before_copy)
 
             lay = subprocess.run(
                 [sys.executable, str(SCRIPTS_DIR / "kicad_lay.py"), "--socket", socket,
@@ -172,7 +211,7 @@ def main() -> int:
 
             done, proc, socket = editor_step_kicad.put_back(pcb, before_copy, proc, socket)
             print(f"put_back result: {done}", flush=True)
-            if not done.get("copper_same"):
+            if not all(done.get(key) for key in ("file_same_as_copy", "copper_same", "items_same")):
                 raise SystemExit("put_back did not restore headless board")
         finally:
             editor_step_kicad.close_editor(proc)
@@ -180,14 +219,7 @@ def main() -> int:
         if sock_file.exists():
             raise SystemExit(f"close_editor left stale socket behind: {sock_file}")
 
-        import board_sync_models  # noqa: E402
-        import render_board_views  # noqa: E402
-        stripped = out_dir / "stripped.kicad_pcb"
-        if render_board_views.strip_zones(pcb, stripped):
-            raise SystemExit("render_board_views.strip_zones should return False on a 0-zone board")
-        board_sync_models.apply_models_pure_python(stripped, [{"ref": "R1", "model_path": "${KIPRJMOD}/models/R0603.step"}])
-        if "R0603.step" not in stripped.read_text(encoding="utf-8"):
-            raise SystemExit("board_sync_models.apply_models_pure_python did not attach model")
+        _check_file_helpers(pcb, out_dir)
     print("HEADLESS_IPC_SMOKE_OK", flush=True)
     return 0
 

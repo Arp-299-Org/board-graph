@@ -10,6 +10,15 @@ import pathlib
 import sqlite3
 import sys
 
+SCRIPTS_DIR = pathlib.Path(__file__).resolve().parents[1] / "scripts"
+if SCRIPTS_DIR.is_dir() and str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+try:
+    from board_heal import tool_heal_summary
+except ImportError:
+    tool_heal_summary = None
+
 
 def _parse_iso(raw: str | None) -> datetime.datetime | None:
     if not raw or not isinstance(raw, str):
@@ -126,8 +135,17 @@ def _scan_routing_receipts(repo: pathlib.Path) -> dict:
     }
 
 
+def _self_heals(repo: pathlib.Path, since: str | None) -> list[str]:
+    if tool_heal_summary is not None:
+        summary = tool_heal_summary(board_project=repo.resolve(), since=since) or {}
+        if summary.get("run_heals"):
+            return [heal["version"] for heal in summary["run_heals"]]
+    archived = repo.parent / "tool-dev" / "releases"
+    return sorted(p.name for p in archived.iterdir() if p.is_dir()) if archived.is_dir() else []
+
+
 def _analyze_friction(records: list[dict], card_s: dict[str, float], repo: pathlib.Path) -> dict:
-    """Identify return loops, needs_lead blocks, repeated cards, and archived self-heals."""
+    """Identify return loops, needs_lead blocks, repeated cards, and run-scoped self-heals."""
     return_loops: list[dict] = []
     needs_lead_events: list[dict] = []
     counts: collections.Counter = collections.Counter()
@@ -147,11 +165,11 @@ def _analyze_friction(records: list[dict], card_s: dict[str, float], repo: pathl
         elif outcome == "returned" and (idx == 0 or records[idx - 1].get("outcome") != "returned"):
             start_idx = idx - 1 if (idx > 0 and records[idx - 1].get("node") == node and records[idx - 1].get("outcome") == "needs_lead") else idx
             end_idx = next((j for j in range(idx + 1, len(records)) if records[j]["node"] == node and records[j].get("outcome") == "pass"), None)
-            wasted = _elapsed_s(records[start_idx].get("at"), records[end_idx].get("at")) if end_idx is not None else None
+            recovery = _elapsed_s(records[start_idx].get("at"), records[end_idx].get("at")) if end_idx is not None else None
             return_loops.append({
                 "trigger_node": node,
                 "return_to": rec.get("target", ""),
-                "wasted_s": round(wasted, 1) if wasted is not None else None,
+                "recovery_s": round(recovery, 1) if recovery is not None else None,
                 "note": str(rec.get("note") or "")[:160],
             })
     repeated = [
@@ -160,15 +178,11 @@ def _analyze_friction(records: list[dict], card_s: dict[str, float], repo: pathl
         if c > 1
     ]
     repeated.sort(key=lambda x: -x["seconds"])
-    self_heals: list[str] = []
-    tool_dev_rel = repo.parent / "tool-dev" / "releases"
-    if tool_dev_rel.is_dir():
-        self_heals = sorted(p.name for p in tool_dev_rel.iterdir() if p.is_dir())
     return {
         "return_loops": return_loops,
         "needs_lead": needs_lead_events,
         "repeated_cards": repeated,
-        "self_heals": self_heals,
+        "self_heals": _self_heals(repo, records[0].get("at") if records else None),
     }
 
 
@@ -282,10 +296,11 @@ def format_markdown(runs: list[dict]) -> str:
             lines.append(f"- Top routing refusals: {top}")
         fr = r.get("friction") or {}
         if fr.get("return_loops") or fr.get("needs_lead") or fr.get("repeated_cards") or fr.get("self_heals") or r.get("agent_log"):
-            lines.extend(["", f"### {r['label']} friction & waste"])
+            lines.extend(["", f"### {r['label']} friction and recovery"])
             for loop in fr.get("return_loops", []):
-                cost = f"{loop['wasted_s']:.1f}s" if loop["wasted_s"] is not None else "open"
-                lines.append(f"- Return loop `{loop['trigger_node']}` -> `{loop['return_to']}` ({cost}): {loop['note']}")
+                seconds = loop["recovery_s"]
+                recovery = f"{seconds:.1f}s recovery time" if seconds is not None else "recovery ongoing"
+                lines.append(f"- Return loop `{loop['trigger_node']}` -> `{loop['return_to']}` ({recovery}): {loop['note']}")
             for item in fr.get("needs_lead", []):
                 lines.append(f"- `needs_lead` on `{item['node']}` ({item['actor']}): {item['note']}")
             if fr.get("repeated_cards"):

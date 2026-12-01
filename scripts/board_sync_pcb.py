@@ -304,13 +304,22 @@ def _sync_pcb_sexp(spec: dict) -> dict:
     pad_net = {(ref, str(pin)): net_name for net_name, pairs in spec["nets"].items() for ref, pin in pairs}
     lib_dirs = spec["lib_dirs"]
     existing_by_ref = {_fp_ref(fp): fp for fp in kicad_sexp.children(root, "footprint") if _fp_ref(fp)}
+    stock_root = None
     added = updated = 0
     for idx, comp in enumerate(spec["components"]):
         ref, nick, fp_name = comp["ref"], comp["lib_nick"], comp["fp_name"]
-        lib_dir = lib_dirs.get(nick) or (next(iter(lib_dirs.values()), "") if not nick else "")
         existing = existing_by_ref.get(ref)
-        existing_item = str(existing[1]).split(":", 1)[-1] if existing and len(existing) >= 2 else ""
-        if existing is None or spec["replace_footprints"] or existing_item != fp_name:
+        existing_id = str(existing[1]) if existing and len(existing) >= 2 else ""
+        if existing is None or spec["replace_footprints"] or existing_id != comp["footprint"]:
+            lib_dir = lib_dirs.get(nick)
+            if not lib_dir and nick:
+                if stock_root is None:
+                    stock_root = pathlib.Path(_stock_fp_root())
+                stock_lib = stock_root / f"{nick}.pretty"
+                if stock_lib.is_dir():
+                    lib_dir = stock_lib
+            elif not lib_dir:
+                lib_dir = next(iter(lib_dirs.values()), None)
             if not lib_dir:
                 raise RuntimeError(f"{ref}: footprint library {nick!r} not in fp-lib-table")
             mod_path = pathlib.Path(lib_dir) / f"{fp_name}.kicad_mod"
@@ -391,9 +400,9 @@ def _ensure_fp_lib_table(table: pathlib.Path, fp_lib: pathlib.Path) -> None:
     table.write_text(text, encoding="utf-8")
 
 
-def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: pathlib.Path) -> list[str]:
+def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: pathlib.Path) -> dict:
     if not pcb.with_suffix(".kicad_sch").is_file():
-        return []
+        return {"parity_status": "skipped"}
     with tempfile.TemporaryDirectory() as tmp:
         out_json = pathlib.Path(tmp) / "drc-parity.json"
         cmd = [
@@ -401,17 +410,23 @@ def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: p
             "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity",
             "--output", str(out_json), str(pcb),
         ]
-        done = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
-        if done.returncode != 0 or not out_json.is_file():
-            return []
         try:
+            done = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, check=False)
+            if done.returncode != 0:
+                detail = done.stderr.strip() or done.stdout.strip()
+                raise RuntimeError(f"kicad-cli exited with code {done.returncode}" + (f": {detail}" if detail else ""))
+            if not out_json.is_file():
+                raise RuntimeError("kicad-cli did not write the schematic parity JSON report")
             report = json.loads(out_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
+            findings = report.get("schematic_parity") if isinstance(report, dict) else None
+            if not isinstance(findings, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("items", []), list) for item in findings
+            ):
+                raise ValueError("expected a schematic_parity list of findings in the JSON report")
+        except (OSError, ValueError, RuntimeError) as error:
+            return {"parity_status": "error", "parity_error": str(error)}
     mismatches: list[str] = []
-    for item in report.get("schematic_parity", []):
-        if not isinstance(item, dict):
-            continue
+    for item in findings:
         desc = str(item.get("description") or item.get("type") or "schematic parity mismatch").strip()
         where = "; ".join(
             str(part.get("description") or "").strip()
@@ -419,7 +434,7 @@ def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: p
             if isinstance(part, dict) and part.get("description")
         )
         mismatches.append(f"{desc} ({where})" if where else desc)
-    return mismatches
+    return {"parity_status": "mismatches" if mismatches else "ok", "parity_mismatches": mismatches}
 
 
 def sync_pcb(
@@ -464,7 +479,9 @@ def sync_pcb(
         summary = _sync_pcb_sexp(spec)
 
     if check_parity:
-        summary["parity_mismatches"] = _check_schematic_parity(root, invoke_cli, pcb)
+        summary.update(_check_schematic_parity(root, invoke_cli, pcb))
+    else:
+        summary["parity_status"] = "skipped"
     if export_bom:
         bom = board_bom_export.export_bom(root, check_pcb=True, board_description_path=board_description_path)
         summary["bom"] = {"fitted_components": bom["fitted_components"], "pcb_mismatches": bom["pcb_mismatches"]}
@@ -504,7 +521,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"synced PCB: added={summary['added']} updated={summary['updated']} nets={summary['nets']}")
         for item in summary.get("parity_mismatches", []):
             print(f"parity mismatch: {item}", file=sys.stderr)
-    return 1 if (summary.get("bom", {}).get("pcb_mismatches") or summary.get("parity_mismatches")) else 0
+    if summary["parity_status"] == "error":
+        print(f"parity error: {summary['parity_error']}", file=sys.stderr)
+    return 1 if summary["parity_status"] in ("error", "mismatches") or summary.get("bom", {}).get("pcb_mismatches") else 0
 
 
 if __name__ == "__main__":

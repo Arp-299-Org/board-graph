@@ -2,6 +2,7 @@
 """Offline unit tests for deterministic helper tools: part-fetch, placement-snapshot, quote-package."""
 from __future__ import annotations
 
+import contextlib
 import datetime
 import io
 import json
@@ -38,6 +39,7 @@ import board_sync_models  # noqa: E402
 import board_sync_pcb  # noqa: E402
 import board_verify_prepare  # noqa: E402
 import kicad_report_freshness  # noqa: E402
+import kicad_sexp  # noqa: E402
 import run_board_checks  # noqa: E402
 
 
@@ -673,8 +675,113 @@ class DeterministicToolsTests(unittest.TestCase):
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
         with mock.patch("board_sync_pcb.subprocess.run", side_effect=fake_run):
-            mismatches = board_sync_pcb._check_schematic_parity(self.root, fake_invoke, pcb)
-        self.assertEqual(mismatches, ["Exclude from simulation differs (Footprint H1)"])
+            parity = board_sync_pcb._check_schematic_parity(self.root, fake_invoke, pcb)
+        self.assertEqual(parity["parity_status"], "mismatches")
+        self.assertEqual(parity["parity_mismatches"], ["Exclude from simulation differs (Footprint H1)"])
+
+    def test_sync_pcb_falls_back_to_an_unlisted_stock_library(self) -> None:
+        stock = self.root / "stock"
+        mounting_holes = stock / "MountingHole.pretty"
+        mounting_holes.mkdir(parents=True)
+        (mounting_holes / "MH_M3.kicad_mod").write_text(
+            '(footprint "MH_M3" (layer "F.Cu") (pad "" np_thru_hole circle (drill 3.2)))',
+            encoding="utf-8",
+        )
+        table = self.root / "fp-lib-table"
+        table.write_text('(fp_lib_table (version 7) (lib (name "proj") (uri "${KIPRJMOD}/proj.pretty")))', encoding="utf-8")
+        pcb = self.root / "test.kicad_pcb"
+        netlist = '(export (components (comp (ref "H1") (footprint "MountingHole:MH_M3"))) (nets))'
+
+        with mock.patch.object(board_sync_pcb, "_stock_fp_root", return_value=str(stock)):
+            libs = board_sync_pcb.parse_fp_lib_table(table, self.root)
+            self.assertNotIn("MountingHole", libs)
+            summary = board_sync_pcb._sync_pcb_sexp({
+                **board_sync_pcb.parse_netlist(netlist),
+                "pcb_path": str(pcb),
+                "lib_dirs": libs,
+                "replace_footprints": False,
+                "prune": False,
+            })
+        self.assertEqual(summary["added"], 1)
+        self.assertIn('(footprint "MountingHole:MH_M3"', pcb.read_text(encoding="utf-8"))
+
+    def test_sync_pcb_reloads_geometry_when_only_library_nickname_changes(self) -> None:
+        pcb = self.root / "test.kicad_pcb"
+        pcb.write_text(
+            '(kicad_pcb (footprint "Old:Common" (layer "F.Cu") (at 8 9 45)'
+            ' (property "Reference" "R1") (pad "1" smd rect (size 1 1))))',
+            encoding="utf-8",
+        )
+        lib = self.root / "New.pretty"
+        lib.mkdir()
+        (lib / "Common.kicad_mod").write_text(
+            '(footprint "Common" (layer "F.Cu") (pad "1" smd rect (size 2 3)))',
+            encoding="utf-8",
+        )
+        netlist = '(export (components (comp (ref "R1") (footprint "New:Common"))) (nets))'
+        board_sync_pcb._sync_pcb_sexp({
+            **board_sync_pcb.parse_netlist(netlist),
+            "pcb_path": str(pcb),
+            "lib_dirs": {"New": lib},
+            "replace_footprints": False,
+            "prune": False,
+        })
+        board = kicad_sexp.parse(pcb.read_text(encoding="utf-8"))
+        fp, = kicad_sexp.children(board, "footprint")
+        pad, = kicad_sexp.children(fp, "pad")
+        self.assertEqual(fp[1], "New:Common")
+        self.assertEqual(kicad_sexp.child(fp, "at"), ["at", "8", "9", "45"])
+        self.assertEqual(kicad_sexp.child(pad, "size"), ["size", "2", "3"])
+
+    def test_sync_pcb_cli_reports_parity_errors_and_skips(self) -> None:
+        paths = {
+            "schematic": self.root / "source.kicad_sch",
+            "pcb": self.root / "target.kicad_pcb",
+            "footprint_table": self.root / "fp-lib-table",
+            "footprint_library": self.root / "proj.pretty",
+        }
+        paths["schematic"].write_text("(kicad_sch)", encoding="utf-8")
+        sibling = paths["pcb"].with_suffix(".kicad_sch")
+        desc = types.SimpleNamespace(path=paths.__getitem__)
+        for sibling_exists, disabled, returncode, report, status, reason in (
+            (False, False, 0, None, "skipped", ""),
+            (True, True, 0, None, "skipped", ""),
+            (True, False, 9, '{"schematic_parity": []}', "error", "CLI diagnostic"),
+            (True, False, 0, None, "error", "did not write"),
+            (True, False, 0, "invalid JSON", "error", "Expecting value"),
+            (True, False, 0, "{}", "error", "expected a schematic_parity list"),
+            (True, False, 0, '{"schematic_parity": []}', "ok", ""),
+            (True, False, 0, '{"schematic_parity": [{"description": "Missing symbol"}]}', "mismatches", ""),
+        ):
+            with self.subTest(disabled=disabled, returncode=returncode, report=report, status=status):
+                if sibling_exists:
+                    sibling.write_text("(kicad_sch)", encoding="utf-8")
+
+                def fake_run(cmd, **kwargs):
+                    output = pathlib.Path(cmd[cmd.index("--output") + 1])
+                    if "netlist" in cmd:
+                        output.write_text("(export (components) (nets))", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    self.assertNotEqual(status, "skipped")
+                    if report is not None:
+                        output.write_text(report, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, returncode, "", "CLI diagnostic" if returncode else "")
+
+                stdout, stderr = io.StringIO(), io.StringIO()
+                flags = ["--json", "--no-parity-check"] if disabled else ["--json"]
+                with mock.patch.object(board_sync_pcb, "ROOT", self.root), \
+                        mock.patch.object(board_sync_pcb.board_description, "load", return_value=desc), \
+                        mock.patch.object(board_sync_pcb.subprocess, "run", side_effect=fake_run), \
+                        contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = board_sync_pcb.main(flags)
+                summary = json.loads(stdout.getvalue())
+                self.assertEqual(code, 1 if status in ("error", "mismatches") else 0)
+                self.assertEqual(summary["parity_status"], status)
+                if status == "error":
+                    self.assertIn(reason, summary["parity_error"])
+                    self.assertIn(summary["parity_error"], stderr.getvalue())
+                else:
+                    self.assertNotIn("parity_error", summary)
 
     def test_models_and_footprints_views_ignore_placement_and_nets(self) -> None:
         import board_review_inputs as bri
@@ -726,6 +833,40 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertIn("3d_top.png", called)
         self.assertNotIn("front_no_pour.png", called)
 
+    def test_render_snapshot_prunes_stale_no_pour_views(self) -> None:
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools" / "kicad"))
+        import render_board_views as rbv
+
+        board = self.root / "test.kicad_pcb"
+        out = self.root / "renders"
+        out.mkdir()
+        (out / "unrelated.png").write_bytes(b"unrelated")
+
+        def fake_layer(board, layers, png):
+            png.write_bytes(b"layer")
+
+        def fake_cli(*args):
+            pathlib.Path(args[args.index("--output") + 1]).write_bytes(b"3d")
+
+        with mock.patch.object(rbv, "export_layer_view", side_effect=fake_layer), \
+                mock.patch.object(rbv, "cli", side_effect=fake_cli):
+            board.write_text('(kicad_pcb (zone (net 1) (layer "F.Cu")))', encoding="utf-8")
+            rbv.render_snapshot(board, out, root=self.root)
+            self.assertTrue((out / "front_no_pour.png").is_file())
+            self.assertTrue((out / "back_no_pour.png").is_file())
+
+            board.write_text("(kicad_pcb)", encoding="utf-8")
+            rbv.render_snapshot(board, out, root=self.root)
+
+        receipt = json.loads((out / "board-render.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            {p.name for p in out.glob("*.png")},
+            set(receipt["images"]) | {"unrelated.png"},
+        )
+        self.assertFalse((out / "front_no_pour.png").exists())
+        self.assertFalse((out / "back_no_pour.png").exists())
+        self.assertTrue((out / "front_copper.png").is_file())
+
     def test_verify_prepare_reuses_fresh_board_checks_when_hashes_match(self) -> None:
         bdir = self.root / "board"
         bdir.mkdir(parents=True)
@@ -740,10 +881,12 @@ class DeterministicToolsTests(unittest.TestCase):
         hashes = kicad_report_freshness.source_hashes(pcb)
         bc_dir = bdir / "reports" / "board_checks"
         bc_dir.mkdir(parents=True)
-        (bc_dir / "summary.json").write_text('{"pass": true}\n', encoding="utf-8")
+        checks = [{"ok": True, "report": "drc.json"}]
+        (bc_dir / "summary.json").write_text(json.dumps({"pass": True, "checks": checks}), encoding="utf-8")
         (bc_dir / "drc.json").write_text('{"violations": []}\n', encoding="utf-8")
         (bc_dir / "board_checks.json").write_text(json.dumps({
             "findings": [],
+            "detail": {"checks": checks},
             "checked_scope": {
                 f"file:{desc.rel('pcb')}": hashes["board_sha256"],
                 f"file:{desc.rel('schematic')}": hashes["schematic_sha256"],
