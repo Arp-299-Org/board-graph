@@ -157,6 +157,19 @@ class RoutingLinuxTests(unittest.TestCase):
             self.assertEqual(summary["routing"]["timing"]["llm_s"], 12.0)
             md = benchmark_report.format_markdown([summary])
             self.assertIn("| codex |", md)
+            self.assertIn("### codex friction & waste", md)
+            self.assertEqual(len(summary["friction"]["needs_lead"]), 1)
+
+            log = repo.parent / "agy.log"
+            log.write_text(
+                json.dumps({"event": "step_update", "step_update": {"step_index": 4, "state": "DONE", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 42.5, "tool_info": {"parameters": {"CommandLine": "board-graph sync-pcb"}}}}) + "\n"
+                + json.dumps({"event": "step_update", "step_update": {"step_index": 5, "state": "DONE", "step_type": "agent_response", "duration_seconds": 12.0}}) + "\n",
+                encoding="utf-8",
+            )
+            parsed = benchmark_report.parse_agy_log(log)
+            self.assertEqual(parsed["total_steps"], 2)
+            self.assertEqual(parsed["slowest"][0]["step_index"], 4)
+            self.assertEqual(parsed["slowest"][0]["seconds"], 42.5)
 
 
 if __name__ == "__main__":

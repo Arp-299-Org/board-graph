@@ -126,7 +126,90 @@ def _scan_routing_receipts(repo: pathlib.Path) -> dict:
     }
 
 
-def summarize_run(label: str, repo: pathlib.Path) -> dict:
+def _analyze_friction(records: list[dict], card_s: dict[str, float], repo: pathlib.Path) -> dict:
+    """Identify return loops, needs_lead blocks, repeated cards, and archived self-heals."""
+    return_loops: list[dict] = []
+    needs_lead_events: list[dict] = []
+    counts: collections.Counter = collections.Counter()
+    outcomes_by_node: dict[str, list[str]] = collections.defaultdict(list)
+    for idx, rec in enumerate(records):
+        node = rec["node"]
+        outcome = rec.get("outcome", "")
+        counts[node] += 1
+        outcomes_by_node[node].append(outcome)
+        if outcome == "needs_lead":
+            needs_lead_events.append({
+                "index": idx + 1,
+                "node": node,
+                "actor": rec.get("actor", ""),
+                "note": str(rec.get("note") or "")[:160],
+            })
+        elif outcome == "returned" and (idx == 0 or records[idx - 1].get("outcome") != "returned"):
+            start_idx = idx - 1 if (idx > 0 and records[idx - 1].get("node") == node and records[idx - 1].get("outcome") == "needs_lead") else idx
+            end_idx = next((j for j in range(idx + 1, len(records)) if records[j]["node"] == node and records[j].get("outcome") == "pass"), None)
+            wasted = _elapsed_s(records[start_idx].get("at"), records[end_idx].get("at")) if end_idx is not None else None
+            return_loops.append({
+                "trigger_node": node,
+                "return_to": rec.get("target", ""),
+                "wasted_s": round(wasted, 1) if wasted is not None else None,
+                "note": str(rec.get("note") or "")[:160],
+            })
+    repeated = [
+        {"node": n, "count": c, "seconds": round(card_s.get(n, 0.0), 1), "outcomes": outcomes_by_node[n]}
+        for n, c in counts.items()
+        if c > 1
+    ]
+    repeated.sort(key=lambda x: -x["seconds"])
+    self_heals: list[str] = []
+    tool_dev_rel = repo.parent / "tool-dev" / "releases"
+    if tool_dev_rel.is_dir():
+        self_heals = sorted(p.name for p in tool_dev_rel.iterdir() if p.is_dir())
+    return {
+        "return_loops": return_loops,
+        "needs_lead": needs_lead_events,
+        "repeated_cards": repeated,
+        "self_heals": self_heals,
+    }
+
+
+def parse_agy_log(log_path: pathlib.Path) -> dict:
+    """Parse an `agy --output-format stream-json` log into slowest steps and error counts."""
+    steps: list[dict] = []
+    errors: list[dict] = []
+    for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        su = obj.get("step_update")
+        if not isinstance(su, dict) or su.get("state") != "DONE":
+            continue
+        dur = float(su.get("duration_seconds") or 0.0)
+        ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+        params = ti.get("parameters") if isinstance(ti.get("parameters"), dict) else {}
+        snippet = str(params.get("CommandLine") or params.get("Path") or params.get("Role") or "")[:120]
+        entry = {
+            "step_index": int(su.get("step_index") or 0),
+            "seconds": round(dur, 1),
+            "step_type": str(su.get("step_type") or ""),
+            "tool_name": str(su.get("tool_name") or ""),
+            "snippet": snippet,
+        }
+        steps.append(entry)
+        if su.get("error"):
+            errors.append({**entry, "error": str(su.get("error"))[:160]})
+    steps.sort(key=lambda x: -x["seconds"])
+    return {
+        "total_steps": len(steps),
+        "sum_seconds": round(sum(x["seconds"] for x in steps), 1),
+        "slowest": steps[:8],
+        "errors": errors[:10],
+    }
+
+
+def summarize_run(label: str, repo: pathlib.Path, *, log_path: pathlib.Path | None = None) -> dict:
     """Summarize one board-graph run directory into card waterfall, friction, and routing timing metrics."""
     records = _read_records(repo)
     db_metrics = _read_sqlite_metrics(_sqlite_path(repo))
@@ -152,7 +235,7 @@ def summarize_run(label: str, repo: pathlib.Path) -> dict:
         {"node": node, "seconds": round(sec, 1), "outcomes": card_outcomes[node]}
         for node, sec in sorted(card_s.items(), key=lambda kv: -kv[1])
     ]
-    return {
+    summary = {
         "label": label,
         "repo": str(repo),
         "transitions": len(records),
@@ -164,11 +247,15 @@ def summarize_run(label: str, repo: pathlib.Path) -> dict:
         "sqlite": db_metrics,
         "routing": routing,
         "waterfall": waterfall,
+        "friction": _analyze_friction(records, card_s, repo),
     }
+    if log_path and log_path.is_file():
+        summary["agent_log"] = parse_agy_log(log_path)
+    return summary
 
 
 def format_markdown(runs: list[dict]) -> str:
-    """Format run summaries as a compact Markdown comparison table and per-card waterfall."""
+    """Format run summaries as a compact Markdown comparison table, card waterfall, and friction audit."""
     lines = [
         "## Benchmark Summary",
         "",
@@ -193,6 +280,25 @@ def format_markdown(runs: list[dict]) -> str:
         if r["routing"]["top_refusals"]:
             top = ", ".join(f"{x['reason']} ({x['count']}x)" for x in r["routing"]["top_refusals"])
             lines.append(f"- Top routing refusals: {top}")
+        fr = r.get("friction") or {}
+        if fr.get("return_loops") or fr.get("needs_lead") or fr.get("repeated_cards") or fr.get("self_heals") or r.get("agent_log"):
+            lines.extend(["", f"### {r['label']} friction & waste"])
+            for loop in fr.get("return_loops", []):
+                cost = f"{loop['wasted_s']:.1f}s" if loop["wasted_s"] is not None else "open"
+                lines.append(f"- Return loop `{loop['trigger_node']}` -> `{loop['return_to']}` ({cost}): {loop['note']}")
+            for item in fr.get("needs_lead", []):
+                lines.append(f"- `needs_lead` on `{item['node']}` ({item['actor']}): {item['note']}")
+            if fr.get("repeated_cards"):
+                rep = ", ".join(f"`{x['node']}` ({x['count']}x, {x['seconds']:.1f}s)" for x in fr["repeated_cards"])
+                lines.append(f"- Repeated cards: {rep}")
+            if fr.get("self_heals"):
+                lines.append(f"- Self-heals: {', '.join(fr['self_heals'])}")
+            alog = r.get("agent_log")
+            if alog:
+                lines.append(f"- Agent log: {alog['total_steps']} steps ({alog['sum_seconds']:.1f}s), {len(alog['errors'])} error(s)")
+                for s in alog["slowest"][:5]:
+                    label_s = s["tool_name"] or s["step_type"]
+                    lines.append(f"  - #{s['step_index']} {s['seconds']:.1f}s `{label_s}` {s['snippet']}")
     return "\n".join(lines) + "\n"
 
 
@@ -200,14 +306,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="append", required=True, metavar="NAME=PATH",
                         help="labeled path to a benchmarked board repo")
+    parser.add_argument("--log", action="append", default=[], metavar="NAME=PATH",
+                        help="optional labeled path to an agy stream-json log")
     parser.add_argument("--json", type=pathlib.Path, help="optional JSON output file")
     args = parser.parse_args(argv)
+    logs: dict[str, pathlib.Path] = {}
+    for spec in args.log:
+        if "=" not in spec:
+            parser.error(f"--log must be NAME=PATH, got {spec!r}")
+        name, raw_path = spec.split("=", 1)
+        logs[name.strip()] = pathlib.Path(raw_path.strip()).resolve()
     summaries = []
     for spec in args.run:
         if "=" not in spec:
             parser.error(f"--run must be NAME=PATH, got {spec!r}")
         name, raw_path = spec.split("=", 1)
-        summaries.append(summarize_run(name.strip(), pathlib.Path(raw_path.strip()).resolve()))
+        clean_name = name.strip()
+        summaries.append(summarize_run(clean_name, pathlib.Path(raw_path.strip()).resolve(), log_path=logs.get(clean_name)))
     if args.json:
         args.json.write_text(json.dumps({"runs": summaries}, indent=2) + "\n", encoding="utf-8")
     sys.stdout.write(format_markdown(summaries))
