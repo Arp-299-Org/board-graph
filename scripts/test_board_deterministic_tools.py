@@ -52,10 +52,11 @@ class DeterministicToolsTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def test_cli_registers_three_deterministic_commands(self) -> None:
+    def test_cli_registers_deterministic_commands(self) -> None:
         for cmd, script in (
             ("part-search", "scripts/board_part_search.py"),
             ("part-fetch", "scripts/board_part_fetch.py"),
+            ("part-eda", "scripts/board_part_eda.py"),
             ("export-bom", "scripts/board_bom_export.py"),
             ("sync-pcb", "scripts/board_sync_pcb.py"),
             ("make-step", "scripts/board_make_step.py"),

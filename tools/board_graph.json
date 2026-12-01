@@ -148,7 +148,7 @@
       "stage": "requirements",
       "label": "Parts & stock",
       "who": "agent",
-      "task": "Choose exact in-stock factory parts for the design and verify supply before schematic work. Use `board-graph part-search --query \"<terms>\"` to find in-stock SMT candidates, then run `board-graph part-fetch --lcsc <ID> --render` for each chosen part to record dated listings (`board/reports/stock/listings.json`), download datasheets, and render page PNGs/text; record delegated part selections in those files rather than rewriting `board/DECISIONS.md` mid-run. When recording `stock` pass, cite `board/reports/stock/listings.json` (do NOT cite `hardware/reference/parts.json` on `stock`, because `datasheets` updates `parts.json` with heights). For a shortage or preorder, record the owner's accepted plan in the owner's words; a plan is not confirmed fulfillment.",
+      "task": "Choose exact in-stock factory parts for the design and verify supply before schematic work. Use `board-graph part-search --query \"<terms>\"` to find candidates. Run `board-graph part-fetch --lcsc <CODE> --render --eda` to save dated listings, download and render datasheets, and import EasyEDA symbols, footprints, and 3D models for the selected parts. Record delegated selections in the card files. Cite only `board/reports/stock/listings.json` for the stock pass so the Datasheets card can add heights to `parts.json`. For a shortage or preorder, record the owner's accepted plan in the owner's words and verify fulfillment separately.",
       "pass_when": "Every intended factory part has a dated in-stock listing at most 30 days old in board/reports/stock/listings.json; any shortage has an owner-accepted plan.",
       "docs": [
         "board/DECISIONS.md"
@@ -175,7 +175,7 @@
       "stage": "requirements",
       "label": "Datasheets",
       "who": "agent",
-      "task": "Download every selected part's datasheet into hardware/reference and record its package and height taken from it into hardware/reference/parts.json before drawing schematic symbols or footprints.",
+      "task": "Use the PDFs from `board-graph part-fetch --lcsc <CODE> --render --eda` or download any missing datasheets into hardware/reference. Record each part's package and height from the datasheet in hardware/reference/parts.json, and use the datasheet to check the imported symbol and footprint.",
       "pass_when": "Every selected part is in parts.json with its datasheet on hand in hardware/reference and a height taken from it.",
       "owns": [
         "hardware/reference/parts.json",
@@ -196,7 +196,7 @@
       "stage": "schematic",
       "label": "Schematic",
       "who": "agent",
-      "task": "The parts and connections, built from selected in-stock parts and datasheets. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --export-bom` to push the netlist, footprints, fields (`LCSC Part #`), `exclude_from_sim` flags, and nets cleanly into `.kicad_pcb` offline (it auto-creates `fp-lib-table`, resolves stock KiCad 11 footprints such as `MountingHole:MountingHole_3.2mm_M3`, checks schematic parity immediately, and writes the grouped BOM CSV `Refs,Qty,Value,Manufacturer,MPN,Supplier,Supplier Part`). Next's script runs KiCad's ERC. Render pages and run the schematic critic; resolve or decline each finding with a reason. Cite only immutable schematic artifacts in approval evidence. On a new board, end with the rules file, synced PCB, BOM, and schematic exports.",
+      "task": "Use `board-graph part-eda --lcsc <CODE>` for any missing EasyEDA symbols and footprints. Verify pin numbers, pin names, and pad mappings against the datasheets before wiring the selected parts. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --export-bom` to sync nets, footprints, part fields (including `LCSC Part #`), and `exclude_from_sim` flags offline. It creates the footprint table if needed, resolves stock KiCad footprints, checks schematic parity, and writes the grouped BOM CSV. Next runs KiCad ERC. Render the pages and run the schematic critic. Resolve or decline each finding with a reason and cite only immutable schematic artifacts. On a new board, finish with the rules file, synced PCB, BOM, and schematic exports.",
       "pass_when": "ERC reports 0 errors and 0 warnings; schematic critic findings are resolved; the pages read cleanly: signal left to right, power up, ground down, net labels instead of long crossing wires.",
       "docs": [
         "board/DECISIONS.md",
@@ -270,7 +270,7 @@
       "stage": "footprints",
       "label": "Models",
       "who": "agent",
-      "task": "Every part's 3D model loads, and its top matches the datasheet height. Make or check the model against the datasheet (use `board-graph make-step --spec <spec.json> --sync` or `board-graph sync-models` to build AP214 STEP prisms and attach + sync `.pretty/` offline, avoiding KiCad GUI 'Loading Footprint Libraries' races), and verify with the models check.",
+      "task": "Check STEP models imported by `board-graph part-eda --lcsc <CODE>` against the datasheets. Where an imported model is unavailable or unsuitable, use `board-graph make-step --spec <spec.json> --sync` or `board-graph sync-models` to build or attach a verified model and sync the footprint library offline. Run the models check to verify loading and height.",
       "pass_when": "Every part's 3D model loads and its top is within 0.3 mm of the datasheet height.",
       "owns": [
         "board/models"

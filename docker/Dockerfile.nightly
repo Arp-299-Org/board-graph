@@ -41,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /opt/board-graph
 RUN /usr/bin/python3 -m venv /opt/board-graph/.venv-kicad-ipc \
     && /opt/board-graph/.venv-kicad-ipc/bin/pip install --no-cache-dir \
-       setuptools wheel pymupdf "kicad-python==0.8.0" pynng protobuf
+       setuptools wheel pymupdf "kicad-python==0.8.0" pynng protobuf "easyeda2kicad==1.0.1"
 
 COPY . /opt/board-graph
 

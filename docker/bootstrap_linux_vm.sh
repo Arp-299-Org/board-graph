@@ -94,7 +94,7 @@ if [ ! -x "${INSTALL_DIR}/.venv-kicad-ipc/bin/python" ]; then
   /usr/bin/python3 -m venv "${INSTALL_DIR}/.venv-kicad-ipc"
 fi
 "${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install --upgrade pip setuptools wheel
-"${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install pymupdf "kicad-python==0.8.0" pynng protobuf
+"${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install pymupdf "kicad-python==0.8.0" pynng protobuf "easyeda2kicad==1.0.1"
 "${INSTALL_DIR}/.venv-kicad-ipc/bin/pip" install --no-cache-dir --no-deps --no-build-isolation -e "$INSTALL_DIR"
 
 echo "==> Configuring KiCad 11 nightly headless IPC settings..."

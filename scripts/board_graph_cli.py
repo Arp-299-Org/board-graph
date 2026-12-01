@@ -42,6 +42,7 @@ SUBCOMMANDS = {
     "board-description": "scripts/board_description.py",
     "part-search": "scripts/board_part_search.py",
     "part-fetch": "scripts/board_part_fetch.py",
+    "part-eda": "scripts/board_part_eda.py",
     "export-bom": "scripts/board_bom_export.py",
     "sync-pcb": "scripts/board_sync_pcb.py",
     "make-step": "scripts/board_make_step.py",
@@ -58,7 +59,7 @@ SUBCOMMANDS = {
 }
 TOOL_ROOT_COMMANDS = frozenset({"check", "update", "starter", "unvendor", "sync-agents"})
 BOARD_HOIST_COMMANDS = frozenset({"route", "run-checks", "track-craft", "view"})
-BOARD_ENV_COMMANDS = frozenset({"validate", "board-description", "footprints-sync"})
+BOARD_ENV_COMMANDS = frozenset({"validate", "board-description", "footprints-sync", "part-fetch", "part-eda"})
 VALUE_FLAGS = frozenset({
     tool_paths.ARGUMENT,
     boards.ARGUMENT,
@@ -82,7 +83,7 @@ def usage(out=None) -> None:
     stream.write(
         "usage: board-graph [--project DIR] [--board NAME] <command> [args...]\n\n"
         "For multi-board repos, --board NAME works before or after the command\n"
-        "(where, next, record, check, route, validate, run-checks, view, board-description).\n\n"
+        "(where, next, record, check, route, validate, run-checks, view, board-description, part-fetch, part-eda).\n\n"
         "Commands (run against the active project):\n"
         "  init [--skip PATH ...] [--board-name SLUG] [--project-title TITLE] [--model NAME] [--fab PRESET] [--autonomous [--until CARD] [--reason TEXT]]\n"
         "                         copy starter files, .gitattributes, and .gitignore into this folder\n"
@@ -107,7 +108,8 @@ def usage(out=None) -> None:
         "  site-settings ...      scripts/site_settings.py\n"
         "  board-description ...  scripts/board_description.py\n"
         "  part-search ...        scripts/board_part_search.py (search in-stock JLCPCB SMT parts)\n"
-        "  part-fetch ...         scripts/board_part_fetch.py (JLCPCB stock & datasheets)\n"
+        "  part-fetch ...         scripts/board_part_fetch.py (JLCPCB stock, datasheets, and optional --eda import)\n"
+        "  part-eda ...           scripts/board_part_eda.py (import LCSC symbols, footprints, and 3D models)\n"
         "  export-bom ...         scripts/board_bom_export.py (export & validate schematic BOM CSV)\n"
         "  sync-pcb ...           scripts/board_sync_pcb.py (sync schematic netlist/fields into PCB offline)\n"
         "  make-step ...          scripts/board_make_step.py (parametric STEP 3D model generator)\n"
