@@ -146,29 +146,81 @@ def run_kicad_cli(draft_dir: pathlib.Path, *args: str) -> subprocess.CompletedPr
     return run_cmd([sys.executable, "-B", str(KICAD_TOOLS / "invoke_kicad_cli.py"), *args], cwd=draft_dir, env=tool_env(draft_dir))
 
 
-def run_agent(draft_dir: pathlib.Path, prompt: str, *, extra_env: dict[str, str] | None = None, effort: str = "low") -> tuple[int, str]:
-    cmd = ["agy", "--effort", effort, "--print", prompt, "--dangerously-skip-permissions"]
-    done = run_cmd(cmd, cwd=draft_dir, env=tool_env(draft_dir, extra_env), timeout=900)
-    return done.returncode, (done.stdout or "") + "\n" + (done.stderr or "")
+class AgentSession:
+    """One persistent agy conversation for a stage (remembers earlier turns via --resume)."""
+
+    def __init__(self, role: str, cwd: pathlib.Path, *, effort: str = "low", transcript: pathlib.Path | None = None):
+        self.role = role
+        self.cwd = cwd
+        self.effort = effort
+        self.transcript = transcript
+        self.conversation_id: str | None = None
+        self.turns = 0
+
+    def say(self, prompt: str, *, extra_env: dict[str, str] | None = None) -> tuple[int, str]:
+        cmd = ["agy", "--effort", self.effort, "--output-format", "json", "--dangerously-skip-permissions"]
+        if self.conversation_id:
+            cmd += ["--resume", self.conversation_id]
+        cmd += ["--print", prompt]
+        done = run_cmd(cmd, cwd=self.cwd, env=tool_env(self.cwd, extra_env), timeout=900)
+        self.turns += 1
+        raw_out = (done.stdout or "").strip()
+        reply = raw_out or (done.stderr or "").strip()
+        dur = None
+        try:
+            data = json.loads(raw_out)
+            if isinstance(data, dict):
+                if data.get("conversation_id"):
+                    self.conversation_id = str(data["conversation_id"])
+                if isinstance(data.get("response"), str):
+                    reply = data["response"]
+                dur = data.get("duration_seconds")
+        except ValueError:
+            pass
+        if self.transcript is not None:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%SZ")
+            dur_s = f" {dur:.1f}s" if isinstance(dur, (int, float)) else ""
+            cid_s = (self.conversation_id or "none")[:8]
+            entry = f"\n=== [{stamp}] {self.role} turn {self.turns} (cid={cid_s}{dur_s}) ===\nPROMPT:\n{prompt.strip()}\n\nREPLY:\n{reply.strip()}\n"
+            with self.transcript.open("a", encoding="utf-8") as handle:
+                handle.write(entry)
+        return done.returncode, reply
 
 
-def run_visual_reviewer(draft_dir: pathlib.Path, render_dir: pathlib.Path, stage: str) -> tuple[bool, str]:
-    """Fresh agent looks at the exported PNGs and replies VERDICT: PASS or VERDICT: FAIL - <why>."""
+def run_visual_reviewer(
+    draft_dir: pathlib.Path,
+    render_dir: pathlib.Path,
+    stage: str,
+    reviewer: AgentSession | None = None,
+) -> tuple[bool, str]:
+    """Persistent reviewer looks at exported PNGs and replies VERDICT: PASS or VERDICT: FAIL - <why>."""
     pngs = sorted(p for p in render_dir.glob("*.png") if p.name in ("3d_top.png", "3d_bottom.png", "front_copper.png", "front_silk_and_mask.png"))
     if not pngs:
         return False, f"no rendered PNGs found in {render_dir}"
     listing = "\n".join(f"- {p}" for p in pngs)
-    prompt = (
-        f"You are the visual reviewer for stage '{stage}'.\n"
-        f"Read docs/PRODUCT_TRUTH.md and inspect EVERY rendered PNG below using read_file:\n{listing}\n\n"
-        "Check for obvious hardware defects: overhanging or upside-down 3D models, overlapping parts, "
-        "unreadable or clipped silkscreen, missing mounting holes, or messy/broken copper.\n"
-        "End your reply with a single line starting with either:\n"
-        "VERDICT: PASS\n"
-        "or\n"
-        "VERDICT: FAIL - <one-sentence concrete reason>"
-    )
-    rc, output = run_agent(draft_dir, prompt, effort="low")
+    session = reviewer or AgentSession("REVIEWER", draft_dir)
+    if session.turns == 0:
+        prompt = (
+            f"You are the visual reviewer for stage '{stage}'.\n"
+            f"Read docs/PRODUCT_TRUTH.md and inspect EVERY rendered PNG below using read_file:\n{listing}\n\n"
+            "Check for obvious hardware defects: overhanging or upside-down 3D models, overlapping parts, "
+            "unreadable or clipped silkscreen, missing mounting holes, or messy/broken copper.\n"
+            "End your reply with a single line starting with either:\n"
+            "VERDICT: PASS\n"
+            "or\n"
+            "VERDICT: FAIL - <one-sentence concrete reason>"
+        )
+    else:
+        prompt = (
+            f"The builder updated the files for stage '{stage}' and re-rendered these PNGs:\n{listing}\n\n"
+            "Re-inspect the updated PNGs with read_file and verify whether every issue you raised is now fixed "
+            "with no new regressions.\n"
+            "End your reply with a single line starting with either:\n"
+            "VERDICT: PASS\n"
+            "or\n"
+            "VERDICT: FAIL - <one-sentence concrete reason>"
+        )
+    rc, output = session.say(prompt)
     if rc != 0:
         return False, f"visual reviewer exited {rc}: {output[-300:].strip()}"
     for line in reversed(output.splitlines()):
@@ -234,10 +286,43 @@ def save_and_close_kicad(proc: subprocess.Popen, socket_uri: str, *, save: bool 
 # ---------------------------------------------------------------------------
 # 5. DO and CHECK for each stage (one giant readable if/elif switch!)
 # ---------------------------------------------------------------------------
-def do_stage(stage: str, draft: pathlib.Path, board_name: str, attempt: int, last_error: str) -> None:
+def do_stage(
+    stage: str,
+    draft: pathlib.Path,
+    board_name: str,
+    attempt: int,
+    last_error: str,
+    *,
+    doer: AgentSession | None = None,
+) -> None:
     f = project_files(draft, board_name)
-    retry_note = f"\n\nPrevious attempt failed CHECK with:\n{last_error}\nFix that specific issue." if last_error else ""
     py = sys.executable
+    session = doer or AgentSession("DOER", draft)
+
+    if stage == "package":
+        # Pure deterministic stage: no LLM needed at all!
+        done = run_cmd([py, "-B", str(SCRIPTS / "board_quote_package.py")], cwd=draft, env=tool_env(draft))
+        if done.returncode != 0:
+            raise RuntimeError(f"board_quote_package failed: {(done.stdout + done.stderr)[-400:]}")
+        return
+
+    if session.turns > 0 and last_error:
+        followup = (
+            f"CHECK / Reviewer rejected your work on stage '{stage}':\n{last_error}\n\n"
+            f"Fix those exact points in {draft} without redoing what already worked. Do not run git commands."
+        )
+        if stage == "routing":
+            proc, socket_uri = open_headless_kicad(f["pcb"])
+            try:
+                session.say(
+                    f"{followup}\nHeadless KiCad 11 IPC is open on {f['pcb']} at KICAD_API_SOCKET={socket_uri}.",
+                    extra_env={"KICAD_API_SOCKET": socket_uri},
+                )
+            finally:
+                save_and_close_kicad(proc, socket_uri, save=True)
+        else:
+            session.say(followup)
+        return
 
     if stage == "parts":
         prompt = (
@@ -246,9 +331,9 @@ def do_stage(stage: str, draft: pathlib.Path, board_name: str, attempt: int, las
             f"1. Use `{py} {SCRIPTS / 'board_part_search.py'} ...` to pick in-stock LCSC SMT parts.\n"
             f"2. Run `{py} {SCRIPTS / 'board_part_fetch.py'} --lcsc <CODE> --render --eda` for each chosen part.\n"
             "3. Inspect each rendered datasheet and record accurate `height_mm` in hardware/reference/parts.json.\n"
-            "Do not run git commands." + retry_note
+            "Do not run git commands."
         )
-        run_agent(draft, prompt)
+        session.say(prompt)
 
     elif stage == "schematic":
         prompt = (
@@ -257,9 +342,9 @@ def do_stage(stage: str, draft: pathlib.Path, board_name: str, attempt: int, las
             f"1. Author {f['schematic']} wiring all parts + 4x M3 mounting holes with Manufacturer, Manufacturer Part, Supplier, Supplier Part fields.\n"
             f"2. Run `{py} {SCRIPTS / 'board_sync_pcb.py'} --localize-stock --export-bom` to build {f['pcb']} and {f['bom']}.\n"
             f"3. Run `kicad-cli-nightly sch erc --format json --severity-all -o /tmp/erc.json {f['schematic']}` and fix any errors/warnings.\n"
-            "Do not run git commands." + retry_note
+            "Do not run git commands."
         )
-        run_agent(draft, prompt)
+        session.say(prompt)
 
     elif stage == "placement":
         prompt = (
@@ -267,9 +352,9 @@ def do_stage(stage: str, draft: pathlib.Path, board_name: str, attempt: int, las
             "Read docs/PRODUCT_TRUTH.md and board/DECISIONS.md.\n"
             f"1. Place all parts, 4x M3 corner mounting holes, board outline, and clear pin 1..8 + T568B silkscreen labels using `{py} {SCRIPTS / 'board_place_apply.py'} --spec ... --snapshot`.\n"
             "2. Visually inspect the rendered PNGs and fix any overlap, edge-clipped silkscreen, or bad orientation.\n"
-            "Do not run git commands." + retry_note
+            "Do not run git commands."
         )
-        run_agent(draft, prompt)
+        session.say(prompt)
 
     elif stage == "routing":
         proc, socket_uri = open_headless_kicad(f["pcb"])
@@ -280,23 +365,23 @@ def do_stage(stage: str, draft: pathlib.Path, board_name: str, attempt: int, las
                 f"1. Inspect pads with `{py} {SCRIPTS / 'kicad_lay.py'} pads ...`.\n"
                 f"2. Route every open connection cleanly using `{py} {SCRIPTS / 'kicad_lay.py'} batch --stdin` (or `route`).\n"
                 "3. Do NOT edit .kicad_pcb directly or move footprints. Leave KiCad open when finished.\n"
-                "Do not run git commands." + retry_note
+                "Do not run git commands."
             )
-            run_agent(draft, prompt, extra_env={"KICAD_API_SOCKET": socket_uri})
+            session.say(prompt, extra_env={"KICAD_API_SOCKET": socket_uri})
         finally:
             save_and_close_kicad(proc, socket_uri, save=True)
-
-    elif stage == "package":
-        # Pure deterministic stage: no LLM needed at all!
-        done = run_cmd([py, "-B", str(SCRIPTS / "board_quote_package.py")], cwd=draft, env=tool_env(draft))
-        if done.returncode != 0:
-            raise RuntimeError(f"board_quote_package failed: {(done.stdout + done.stderr)[-400:]}")
 
     else:
         raise ValueError(f"unknown stage: {stage}")
 
 
-def check_stage(stage: str, draft: pathlib.Path, board_name: str) -> tuple[bool, str]:
+def check_stage(
+    stage: str,
+    draft: pathlib.Path,
+    board_name: str,
+    *,
+    reviewer: AgentSession | None = None,
+) -> tuple[bool, str]:
     f = project_files(draft, board_name)
     py = sys.executable
 
@@ -365,7 +450,7 @@ def check_stage(stage: str, draft: pathlib.Path, board_name: str) -> tuple[bool,
         rdone = run_cmd([py, "-B", str(KICAD_TOOLS / "render_board_views.py"), "--board", str(f["pcb"]), "--out", str(rdir), "--quality", "basic"], cwd=draft, env=tool_env(draft))
         if rdone.returncode != 0:
             return False, f"render failed: {rdone.stderr[-200:]}"
-        return run_visual_reviewer(draft, rdir, "placement")
+        return run_visual_reviewer(draft, rdir, "placement", reviewer=reviewer)
 
     elif stage == "routing":
         drc_out = draft / "_routing_drc.json"
@@ -387,7 +472,7 @@ def check_stage(stage: str, draft: pathlib.Path, board_name: str) -> tuple[bool,
         rdone = run_cmd([py, "-B", str(KICAD_TOOLS / "render_board_views.py"), "--board", str(f["pcb"]), "--out", str(rdir), "--quality", "basic"], cwd=draft, env=tool_env(draft))
         if rdone.returncode != 0:
             return False, f"post-route render failed: {rdone.stderr[-200:]}"
-        return run_visual_reviewer(draft, rdir, "routing")
+        return run_visual_reviewer(draft, rdir, "routing", reviewer=reviewer)
 
     elif stage == "package":
         qdir = f["quote_dir"]
@@ -421,17 +506,20 @@ def run_pipeline(
         stage = STAGES[state]
         stage_start = time.monotonic()
         draft = save_as_draft(project_dir)
+        transcript = project_dir / f"chat_{stage}.txt"
+        doer = AgentSession("DOER", draft, transcript=transcript)
+        reviewer = AgentSession("REVIEWER", draft, transcript=transcript)
         last_error = ""
         passed = False
 
         for attempt in range(1, max_retries + 1):
             log_event(project_dir, f"STAGE {state}:{stage} DO (attempt {attempt}/{max_retries})")
-            if stage == "routing" and attempt > 1:
-                # Start each routing retry from a clean unrouted copy of the saved PCB
-                shutil.copy2(project_files(project_dir, board_name)["pcb"], project_files(draft, board_name)["pcb"])
             t0 = time.monotonic()
             try:
-                do_fn(stage, draft, board_name, attempt, last_error)
+                if do_fn is do_stage:
+                    do_stage(stage, draft, board_name, attempt, last_error, doer=doer)
+                else:
+                    do_fn(stage, draft, board_name, attempt, last_error)
             except Exception as exc:
                 last_error = f"DO crashed: {exc}"
                 log_event(project_dir, f"STAGE {state}:{stage} DO ERROR ({time.monotonic() - t0:.1f}s): {last_error}")
@@ -439,7 +527,10 @@ def run_pipeline(
             do_sec = time.monotonic() - t0
 
             t1 = time.monotonic()
-            passed, reason = check_fn(stage, draft, board_name)
+            if check_fn is check_stage:
+                passed, reason = check_stage(stage, draft, board_name, reviewer=reviewer)
+            else:
+                passed, reason = check_fn(stage, draft, board_name)
             chk_sec = time.monotonic() - t1
             if passed:
                 log_event(project_dir, f"STAGE {state}:{stage} PASS (do={do_sec:.1f}s check={chk_sec:.1f}s): {reason}")

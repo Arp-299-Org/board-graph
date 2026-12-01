@@ -2,9 +2,12 @@
 """Offline unit tests for the elementary pipeline.py state machine and Save-As drafts."""
 from __future__ import annotations
 
+import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import pipeline
 
@@ -62,6 +65,29 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(pipeline.read_state(self.proj), 0)
         self.assertEqual((self.proj / "board" / "saved.txt").read_text(encoding="utf-8"), "original")
         self.assertFalse((self.proj / pipeline.DRAFT_DIR).exists())
+
+    def test_agent_session_resumes_conversation_and_writes_transcript(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, cwd, env=None, timeout=900):
+            calls.append(list(cmd))
+            payload = {"conversation_id": "conv-123", "response": f"reply-{len(calls)}", "duration_seconds": 1.2}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+        transcript = self.proj / "chat_placement.txt"
+        session = pipeline.AgentSession("DOER", self.proj, transcript=transcript)
+        with mock.patch.object(pipeline, "run_cmd", side_effect=fake_run):
+            rc1, r1 = session.say("first prompt")
+            rc2, r2 = session.say("fix the silkscreen")
+
+        self.assertEqual((rc1, r1), (0, "reply-1"))
+        self.assertEqual((rc2, r2), (0, "reply-2"))
+        self.assertNotIn("--resume", calls[0])
+        self.assertIn("--resume", calls[1])
+        self.assertIn("conv-123", calls[1])
+        txt = transcript.read_text(encoding="utf-8")
+        self.assertIn("DOER turn 1", txt)
+        self.assertIn("DOER turn 2", txt)
 
 
 if __name__ == "__main__":
