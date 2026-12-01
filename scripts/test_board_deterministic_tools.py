@@ -1384,6 +1384,41 @@ class DeterministicToolsTests(unittest.TestCase):
         # Explicit missing custom ref is NOT silently overridden
         self.assertEqual(board_routing_finish.resolve_base_ref("nonexistent-ref", board, repo), "nonexistent-ref")
 
+    def test_placement_drc_blocks_on_silkscreen_and_error_violations(self) -> None:
+        report = {
+            "violations": [
+                {"type": "unconnected_items", "severity": "error", "description": "Unconnected pad"},
+                {"type": "silk_edge_clearance", "severity": "warning", "description": "Silkscreen clipped by board edge"},
+                {"type": "copper_edge_clearance", "severity": "error", "description": "Copper too close to edge"},
+            ]
+        }
+        structural, silk = board_placement_snapshot.parse_placement_drc_report(report)
+        self.assertEqual(len(structural), 1)
+        self.assertIn("copper_edge_clearance", structural[0])
+        self.assertEqual(len(silk), 1)
+        self.assertIn("silk_edge_clearance", silk[0])
+
+        # placement-snapshot main() must exit 1 on KiCad DRC silkscreen violations even without --strict-silk
+        pcb = self.root / "board" / "demo.kicad_pcb"
+        pcb.parent.mkdir(parents=True, exist_ok=True)
+        pcb.write_text('(kicad_pcb (footprint "lib:J1" (layer "F.Cu") (at 10 10 0) (property "Reference" "J1")))\n', encoding="utf-8")
+        out_json = self.root / "board" / "owner_placement.json"
+        with mock.patch.object(board_placement_snapshot, "structural_drc_findings", return_value=([], silk)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = board_placement_snapshot.main(["--board", str(pcb), "--out", str(out_json), "--no-render"])
+        self.assertEqual(rc, 1)
+
+        # board_graph_actions.placement() must fail when drc_check reports silkscreen DRC violations
+        (self.root / board_graph_actions.BOARD).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / board_graph_actions.BOARD).write_text(pcb.read_text(encoding="utf-8"), encoding="utf-8")
+        (self.root / board_graph_actions.PLACEMENT).write_text(
+            json.dumps({"parts": {"J1": {"x": 10.0, "y": 10.0, "rotation": 0.0, "side": "front"}}}),
+            encoding="utf-8",
+        )
+        res = board_graph_actions.placement(self.root, drc_check=lambda _: ([], silk))
+        self.assertEqual(res["outcome"], "needs_lead")
+        self.assertTrue(any("silk_edge_clearance" in f for f in res["findings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

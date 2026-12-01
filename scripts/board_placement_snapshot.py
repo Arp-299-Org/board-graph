@@ -139,10 +139,14 @@ def parse_placement_drc_report(report: dict) -> tuple[list[str], list[str]]:
             if isinstance(part, dict) and part.get("description")
         )
         msg = f"{vtype}: {desc}" + (f" ({where})" if where else "")
-        if vtype in STRUCTURAL_DRC_TYPES:
-            structural.append(msg)
-        elif vtype.startswith("silk_") or vtype in SILK_DRC_TYPES:
+        is_silk = vtype.startswith("silk_") or vtype in SILK_DRC_TYPES
+        if is_silk:
             silk.append(msg)
+        elif vtype in STRUCTURAL_DRC_TYPES or (
+            str(item.get("severity") or "").lower() == "error"
+            and vtype not in ("unconnected_items", "unconnected")
+        ):
+            structural.append(msg)
     for item in report.get("schematic_parity", []):
         if isinstance(item, dict):
             desc = str(item.get("description") or item.get("type") or "schematic parity mismatch").strip()
@@ -207,16 +211,18 @@ def main(argv: list[str] | None = None) -> int:
     out.write_text(json.dumps(placement, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {out} ({len(placement['parts'])} part(s))")
 
-    silk_warnings = silkscreen_minimum_findings(board_text, args.min_silk_height, args.min_silk_thickness)
+    size_warnings = silkscreen_minimum_findings(board_text, args.min_silk_height, args.min_silk_thickness)
     structural_errors: list[str] = []
+    drc_silk: list[str] = []
     if not args.no_drc:
         structural_errors, drc_silk = structural_drc_findings(board)
-        silk_warnings.extend(drc_silk)
     for err in structural_errors:
         print(f"error: placement {err}", file=sys.stderr)
-    for warning in silk_warnings:
+    for err in drc_silk:
+        print(f"error: placement silkscreen {err}", file=sys.stderr)
+    for warning in size_warnings:
         print(f"warning: silkscreen {warning}", file=sys.stderr)
-    if structural_errors or (args.strict_silk and silk_warnings):
+    if structural_errors or drc_silk or (args.strict_silk and size_warnings):
         return 1
 
     if not args.no_render:
