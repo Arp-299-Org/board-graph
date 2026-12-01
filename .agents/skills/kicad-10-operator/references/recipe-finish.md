@@ -53,7 +53,5 @@ footprint changes.
 
 ## Recover
 
-- Restore from git and reload with `scripts/kicad_reload_board.py` if an editor
-  holds unsaved or bad edits.
-- If a refill hangs the editor, inspect with `scripts/linux_screen.py look`,
-  wait, and report it before quitting anything.
+- Restore from git with `git checkout -- <pcb>` and reopen headless IPC (`kicad-cli api-server`) if an editor session holds bad edits.
+- Inspect the saved board visually with `scripts/kicad_render_look.py` or `board-graph render`.

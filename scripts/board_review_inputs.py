@@ -5,35 +5,74 @@ import os
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+import kicad_canon
 import kicad_sexp
 from board_space import STOCK_MODEL_INSTALLS
 from kicad_sexp import parse
 
 
-def model_path(reference, board_dir, root):
-    model_vars = ("KICAD11_3DMODEL_DIR", "KICAD10_3DMODEL_DIR")
-    variable = next((name for name in model_vars if reference.startswith(f"${{{name}}}/")), None)
+MODEL_ENV_VARS = ("KICAD11_3DMODEL_DIR", "KICAD10_3DMODEL_DIR")
+
+
+def _stock_model_roots(variable: str) -> list[Path]:
+    ordered_vars = (variable, *(name for name in MODEL_ENV_VARS if name != variable))
+    configured = [Path(value) for name in ordered_vars if (value := os.environ.get(name))]
+    nightly = Path("/usr/share/kicad-nightly/3dmodels")
+    stock = [nightly, *STOCK_MODEL_INSTALLS] if variable == MODEL_ENV_VARS[0] else [*STOCK_MODEL_INSTALLS, nightly]
+    return [*configured, *stock]
+
+
+def resolve_model_path(
+    reference: str,
+    board_dir,
+    root,
+    *,
+    project_model_dirs=None,
+    allowed_suffixes=(".step", ".stp", ".wrl"),
+    require_exists: bool = True,
+):
+    """Resolve a KiCad 3D model path (${KIPRJMOD}, ${KICAD11_3DMODEL_DIR}, ${KICAD10_3DMODEL_DIR}) safely."""
+    board_dir = Path(board_dir).resolve()
+    root = Path(root).resolve()
+    variable = next((name for name in MODEL_ENV_VARS if reference.startswith(f"${{{name}}}/")), None)
     if variable:
         relative = reference.split("/", 1)[1]
-        ordered_vars = (variable, *(name for name in model_vars if name != variable))
-        configured = [Path(value) for name in ordered_vars if (value := os.environ.get(name))]
-        nightly = Path("/usr/share/kicad-nightly/3dmodels")
-        stock = [nightly, *STOCK_MODEL_INSTALLS] if variable == model_vars[0] else [*STOCK_MODEL_INSTALLS, nightly]
-        for base in [*configured, *stock]:
-            path = (base / relative).resolve()
-            if path.is_file():
-                if not path.is_relative_to(base.resolve()):
-                    raise ValueError("Stock model is outside KiCad's model directories")
+        if "${" in relative or PureWindowsPath(relative).anchor or PurePosixPath(relative).is_absolute():
+            raise ValueError(f"Unsupported saved model path: {reference}")
+        for base in _stock_model_roots(variable):
+            base_resolved = base.resolve()
+            path = (base_resolved / relative).resolve()
+            if not path.is_relative_to(base_resolved):
+                raise ValueError(f"Stock model is outside KiCad's model directories: {reference}")
+            if path.exists():
+                if not path.is_file():
+                    raise ValueError(f"Model is not a regular file: {reference}")
+                if allowed_suffixes and path.suffix.lower() not in allowed_suffixes:
+                    raise ValueError(f"Unsupported model file type: {reference}")
                 return path, True
-        raise ValueError("Stock model unavailable")
+        if require_exists:
+            raise ValueError("Stock model unavailable")
+        return None, True
+    if not reference.startswith("${KIPRJMOD}/") and "${" in reference:
+        raise ValueError(f"Unsupported saved model path: {reference}")
     relative = reference.removeprefix("${KIPRJMOD}/")
     if "${" in relative or ":" in relative or PureWindowsPath(relative).anchor or PurePosixPath(relative).is_absolute():
-        raise ValueError("Unsupported saved model path")
-    root = Path(root).resolve()
+        raise ValueError(f"Unsupported saved model path: {reference}")
     path = (board_dir / relative).resolve()
-    if not path.is_relative_to(root):
-        raise ValueError("Model is outside the project")
-    return path, False
+    allowed_roots = [Path(d).resolve() for d in project_model_dirs] if project_model_dirs is not None else [root]
+    if not any(path.is_relative_to(base) for base in allowed_roots):
+        raise ValueError(f"Model path leaves allowed directories: {reference}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"Model is not a regular file: {reference}")
+    if allowed_suffixes and path.suffix.lower() not in allowed_suffixes:
+        raise ValueError(f"Unsupported model file type: {reference}")
+    if require_exists and not path.is_file():
+        return path, False
+    return (path if path.is_file() else None) if not require_exists else path, False
+
+
+def model_path(reference, board_dir, root):
+    return resolve_model_path(reference, board_dir, root, allowed_suffixes=None, require_exists=True)
 
 
 def model_inputs(text, board_dir, root, *, freeze=None, git_read=None):
@@ -104,7 +143,8 @@ def _strip_ids(item: list) -> list:
 def models_view(text: str) -> str:
     """Hash footprint 3D model references on the board, ignoring placement and copper."""
     rows = []
-    for fp in kicad_sexp.children(kicad_sexp.normalize_angles(kicad_sexp.parse(text)), "footprint"):
+    board = kicad_canon.canonicalize_guard_node(kicad_sexp.normalize_angles(kicad_sexp.parse(text)), {})
+    for fp in kicad_sexp.children(board, "footprint"):
         ref = kicad_sexp.prop(fp, "Reference") or ""
         fp_id = fp[1] if len(fp) > 1 else ""
         models = [_strip_ids(m) for m in kicad_sexp.children(fp, "model")]
@@ -117,7 +157,8 @@ def footprints_view(text: str) -> str:
     instance_fields = {"at", "transform", "layer", "uuid", "tstamp", "tedit", "path", "sheetname", "sheetfile"}
     instance_properties = {"Reference", "Value", "Sheetname", "Sheetfile"}
     rows = []
-    for fp in kicad_sexp.children(kicad_sexp.normalize_angles(parse(text)), "footprint"):
+    board = kicad_canon.canonicalize_guard_node(kicad_sexp.normalize_angles(parse(text)), {})
+    for fp in kicad_sexp.children(board, "footprint"):
         row = [*fp[:2], kicad_sexp.prop(fp, "Reference") or ""]
         for item in fp[2:]:
             if isinstance(item, list) and item:

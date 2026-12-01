@@ -73,6 +73,10 @@ class State:
                       if column not in present]
             found += [f"ALTER TABLE attempts ADD COLUMN {column} INTEGER" for column in _bg().ATTEMPT_NUMBERS
                       if column not in present]
+        present = [row["name"] for row in db.execute("PRAGMA table_info(checks)")]
+        if present:
+            found += [f"ALTER TABLE checks ADD COLUMN {column} TEXT" for column in getattr(_bg(), "CHECKS_COLUMNS", ("artifact_json",))
+                      if column not in present]
         return found
 
     def changed(self):
@@ -504,15 +508,14 @@ class State:
                 row = db.execute("SELECT view_json FROM full_reads WHERE machine=?", (machine,)).fetchone()
         return json.loads(row["view_json"]) if row else None
 
-    def record_checks(self, at, commit, run_id, event, passed, open_count, checks, note=None):
-        """One CI run's board checks on `commit`: the validate workflow's last step writes it (keep_checks), on
-        the Mac, where the database is. `checks` is summary.json's list; `passed` is None, with a `note`, when
-        the run left no checks. Returns the row as checks_for gives it."""
+    def record_checks(self, at, commit, run_id, event, passed, open_count, checks, note=None, artifact=None):
+        """One CI run's board checks on `commit`: the validate workflow's last step writes it (keep_checks)."""
         with self.writing() as db:
-            db.execute("INSERT INTO checks(at,commit_sha,run_id,event,passed,open,checks_json,note)"
-                       " VALUES(?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO checks(at,commit_sha,run_id,event,passed,open,checks_json,note,artifact_json)"
+                       " VALUES(?,?,?,?,?,?,?,?,?)",
                        (at, commit, str(run_id), event, None if passed is None else int(passed), open_count,
-                        json.dumps(checks, sort_keys=True), note))
+                        json.dumps(checks, sort_keys=True), note,
+                        json.dumps(artifact, sort_keys=True) if artifact is not None else None))
         return self.checks_for(commit)
 
     def checks_for(self, commit):
@@ -524,6 +527,10 @@ class State:
     def latest_checks(self):
         """The newest CI row on any commit, or None."""
         return self.one_check("SELECT * FROM checks ORDER BY seq DESC LIMIT 1", ())
+
+    def latest_passing_checks(self):
+        """The newest passing CI row on any commit, or None."""
+        return self.one_check("SELECT * FROM checks WHERE passed = 1 ORDER BY seq DESC LIMIT 1", ())
 
     def one_check(self, query, params):
         """One row of the checks table, or None: also when the table is not there yet (a copy sent by a Mac whose
@@ -543,6 +550,8 @@ class State:
         item["commit"] = item.pop("commit_sha")
         item["checks"] = json.loads(item.pop("checks_json"))
         item["passed"] = None if item["passed"] is None else bool(item["passed"])
+        raw_art = item.pop("artifact_json", None)
+        item["artifact"] = json.loads(raw_art) if raw_art else None
         return item
 
     def merge_question(self, track, node=None):

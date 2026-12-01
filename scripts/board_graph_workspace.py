@@ -239,11 +239,7 @@ def recorded(graph, state, item):
 
 
 def land(root, paths, message):
-    """Carry a record to its branch, the last step of a card's move: the files in `paths` that are inside `root`
-    and exist (the record file, its report) are committed in `root` with `message`, and the branch is pushed to
-    origin. Returns one line saying what happened. Nothing raises: what could not happen is said, and the files
-    stay in the working tree for the next record or the session's next push to carry. On the Mac's main checkout
-    nothing is committed, because only a pull request reaches main from there."""
+    """Commit `paths` inside `root` with `message` and push to origin; never raises."""
     root = pathlib.Path(root).resolve()
     inside = []
     for path in paths:
@@ -1379,29 +1375,30 @@ def last_upkeep(state):
 
 
 def keep_checks(state, commit, run_id, event, summary_path, at=None):
-    """A CI run's board checks into the database: scripts/validate_board.py's summary.json at `summary_path`
-    (pass or fail, each check, the open count), or a row that says the checks did not finish when there is
-    none. The validate workflow runs this as its last step, on the Mac. Returns the row written."""
+    """Record validate_board.py summary.json and its artifact reference into the checks table."""
+    spath, artifact = pathlib.Path(summary_path), None
     try:
-        data = json.loads(pathlib.Path(summary_path).read_text(encoding="utf-8-sig"))
+        raw = spath.read_bytes()
+        data = json.loads(raw.decode("utf-8-sig"))
         checks = list(data.get("checks") or [])
+        if checks:
+            artifact = {"reports_dir": str(spath.resolve().parent), "summary_sha256": _bg().hashlib.sha256(raw).hexdigest().upper(),
+                        "validation_sha256": data.get("validation_sha256")}
     except (OSError, ValueError):
         checks = []
     passed = bool(data.get("pass")) if checks else None
     note = None if checks else "no summary.json: the board checks did not finish"
     open_count = next((item.get("open") for item in checks if "open" in item), None)
-    return state.record_checks(at or _bg().now(), commit, run_id, event, passed, open_count, checks, note)
+    return state.record_checks(at or _bg().now(), commit, run_id, event, passed, open_count, checks, note, artifact=artifact)
 
 
 def ci_section(state, commit):
-    """CI's board checks as the database holds them: the newest row, and the row on `commit` (this checkout's
-    head) when one is named and found."""
+    """CI's board checks: the newest row, and the row on `commit` when found."""
     return {"commit": commit, "this": state.checks_for(commit) if commit else None, "latest": state.latest_checks()}
 
 
 def checks_words(item):
-    """One CI row in a few words: pass or FAIL with the open count and the failing checks, or why there is no
-    result; then the run, its event and when."""
+    """One CI row in a few words."""
     if item["passed"] is None:
         state = item.get("note") or "no result"
     else:

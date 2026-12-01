@@ -112,6 +112,82 @@ def _check_file_helpers(pcb: pathlib.Path, out_dir: pathlib.Path) -> None:
     if "R0603.step" not in model_copy.read_text(encoding="utf-8"):
         raise SystemExit("board_sync_models.apply_models_pure_python did not attach model")
 
+    # Verify legacy EasyEDA footprint -> sanitize + kicad-cli upgrade -> IPC save yields 0 guard/view diffs.
+    _check_easyeda_upgrade_and_views(out_dir)
+    # Verify zoned fabrication archive export with deterministic normalized ZIP timestamps.
+    _check_zoned_fabrication_export(with_zones, out_dir)
+
+
+def _check_easyeda_upgrade_and_views(out_dir: pathlib.Path) -> None:
+    import board_graph_actions
+    import board_part_eda
+    import kicad_footprints_to_library as fp_fmt
+    import kicad_sexp
+    import kicad_upgrade
+    import routing_guard
+
+    pretty = out_dir / "easyeda.pretty"
+    pretty.mkdir(exist_ok=True)
+    raw_fp = """(footprint "J1_LEGACY" (layer "F.Cu") (tedit 5DC5F6A4)
+  (attr smd)
+  (fp_text reference "REF**" (at 0 -4) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text value "J1_LEGACY" (at 0 4) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text user "%R" (at 0 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+  (property "LCSC Part" "C3000212" (hide yes))
+  (fp_line (start -2 0) (end 2 0) (layer "Edge.Cuts") (width 0.25))
+  (pad "1" smd rect (at -1 0) (size 0.8 1.2) (layers "F.Cu" "F.Paste" "F.Mask"))
+  (pad "" thru_hole circle (at 2 0) (size 1.5 1.5) (drill 1.5) (layers "*.Cu" "*.Mask"))
+)
+"""
+    tree = kicad_sexp.parse(raw_fp)
+    sanitizations, _ = board_part_eda._sanitize_footprint_tree(tree)
+    if len(sanitizations) != 2:
+        raise SystemExit(f"expected 2 EasyEDA sanitizations, got {sanitizations}")
+    (pretty / "J1_LEGACY.kicad_mod").write_text(fp_fmt._format_sexp(tree) + "\n", encoding="utf-8")
+    kicad_upgrade.upgrade_footprint_library(pretty)
+    upgraded_fp = kicad_sexp.parse((pretty / "J1_LEGACY.kicad_mod").read_text(encoding="utf-8"))
+    pcb_tree = kicad_sexp.parse(MINIMAL_PCB)
+    fp_node = ["footprint", "easyeda:J1_LEGACY", ["at", "15", "15"], *[c for c in upgraded_fp[2:] if not (isinstance(c, list) and c and c[0] in ("version", "generator", "generator_version"))]]
+    pcb_tree.append(fp_node)
+    easy_pcb = out_dir / "easyeda.kicad_pcb"
+    easy_pro = out_dir / "easyeda.kicad_pro"
+    easy_pro.write_text(MINIMAL_PRO, encoding="utf-8")
+    easy_pcb.write_text(fp_fmt._format_sexp(pcb_tree) + "\n", encoding="utf-8")
+    kicad_upgrade.upgrade_pcb(easy_pcb)
+    before = easy_pcb.read_text(encoding="utf-8")
+    proc, sock = editor_step_kicad.open_editor(easy_pcb)
+    try:
+        editor_step_kicad.editor_board(sock, save=True)
+    finally:
+        editor_step_kicad.close_editor(proc)
+    after = easy_pcb.read_text(encoding="utf-8")
+    diff = routing_guard.guard(before, after)
+    if diff:
+        raise SystemExit(f"easyeda upgraded PCB failed routing_guard after IPC save: {diff}")
+    for name, (view_fn, _) in board_graph_actions.VIEWS.items():
+        if view_fn(before) != view_fn(after):
+            raise SystemExit(f"view {name} changed after IPC save on upgraded EasyEDA PCB")
+
+
+def _check_zoned_fabrication_export(zoned_pcb: pathlib.Path, out_dir: pathlib.Path) -> None:
+    import zipfile
+
+    fab_dir = out_dir / "fab"
+    res = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "kicad_generate_fabrication_archive.py"),
+         "--board", str(zoned_pcb), "--production", str(fab_dir), "--base-name", "smoke"],
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode != 0:
+        raise SystemExit(f"kicad_generate_fabrication_archive.py failed (rc={res.returncode}):\n{res.stdout}{res.stderr}")
+    zips = sorted(fab_dir.rglob("*.zip"))
+    if not zips:
+        raise SystemExit("fabrication archive did not create a ZIP")
+    with zipfile.ZipFile(zips[0]) as zf:
+        for info in zf.infolist():
+            if info.date_time != (2020, 1, 1, 0, 0, 0):
+                raise SystemExit(f"non-deterministic ZIP timestamp on {info.filename}: {info.date_time}")
+
 
 def main() -> int:
     _probe_cli()
@@ -220,6 +296,7 @@ def main() -> int:
             raise SystemExit(f"close_editor left stale socket behind: {sock_file}")
 
         _check_file_helpers(pcb, out_dir)
+    print(json.dumps({"ok": True, "smoke": "headless_ipc_kicad11"}), flush=True)
     print("HEADLESS_IPC_SMOKE_OK", flush=True)
     return 0
 

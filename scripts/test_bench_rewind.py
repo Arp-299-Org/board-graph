@@ -245,6 +245,7 @@ class VerificationInputTests(unittest.TestCase):
         check = {"check": "DRC", "ok": True, "detail": "zero findings", "report": "drc.json"}
         drc = b'{"violations": []}'
         (self.src / "drc.json").write_bytes(drc)
+        val_inputs = board_verify_prepare.kicad_report_freshness.validation_inputs(self.desc, board_path=self.board)
         self.summary = {
             "pass": True,
             "checks": [check],
@@ -254,6 +255,8 @@ class VerificationInputTests(unittest.TestCase):
                 "dru_sha256": "absent",
                 "project_sha256": "absent",
             },
+            "validation_inputs": val_inputs,
+            "validation_sha256": board_verify_prepare.kicad_report_freshness.validation_digest(val_inputs),
             "report_sha256s": {"drc.json": graph_pack.sha256(drc)},
         }
         self.card_report = {"findings": []}

@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import pathlib
 import sys
+import tempfile
 import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -16,6 +18,7 @@ if str(HERE) not in sys.path:
 import board_description  # noqa: E402
 import kicad_footprints_to_library as fp_lib  # noqa: E402
 import kicad_sexp  # noqa: E402
+import kicad_upgrade  # noqa: E402
 import tool_paths  # noqa: E402
 
 if __name__ == "__main__":
@@ -318,7 +321,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    board.write_text(updated, encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix=".place-apply-", dir=board.parent) as tmp:
+        staged = pathlib.Path(tmp) / board.name
+        staged.write_text(updated, encoding="utf-8")
+        kicad_upgrade.upgrade_pcb(staged)
+        os.replace(staged, board)
     print(json.dumps({"board": str(board), **summary}))
 
     if args.snapshot:

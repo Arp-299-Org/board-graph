@@ -20,8 +20,8 @@ TOOL_ROOT = tool_paths.TOOL_ROOT
 sys.path.insert(0, str(TOOL_ROOT / "tools" / "kicad"))
 import kicad_install  # noqa: E402
 
-MIN_KICAD = (10, 0, 8)
-EXPECTED_IPC_PACKAGES = ("0.7.1", "5.29.6", "0.9.0")
+MIN_KICAD = (10, 99, 0)
+EXPECTED_IPC_PACKAGES = ("0.8.0", "5.29.6", "0.9.0")
 PRERELEASE_RE = re.compile(r"(?:^|[._-])(rc|alpha|beta|dev|pre)(?:\d*|[._+-]|$)", re.IGNORECASE)
 VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:[+-].*)?$")
 

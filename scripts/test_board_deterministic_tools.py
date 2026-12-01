@@ -846,6 +846,8 @@ class DeterministicToolsTests(unittest.TestCase):
                 self.assertFalse(sibling.exists())
 
                 def fake_run(cmd, **kwargs):
+                    if "upgrade" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
                     output = pathlib.Path(cmd[cmd.index("--output") + 1])
                     if "netlist" in cmd:
                         output.write_text("(export (components) (nets))", encoding="utf-8")
@@ -898,6 +900,8 @@ class DeterministicToolsTests(unittest.TestCase):
         table.write_bytes(original_table)
 
         def fake_run(cmd, **kwargs):
+            if "upgrade" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
             output = pathlib.Path(cmd[cmd.index("--output") + 1])
             if "netlist" in cmd:
                 self.assertEqual(pathlib.Path(cmd[-1]), selected.resolve())
@@ -1042,6 +1046,7 @@ class DeterministicToolsTests(unittest.TestCase):
             return [validate_board.result("DRC", True, "0 violations", report)]
 
         with mock.patch.object(validate_board, "BOARD", pcb), \
+                mock.patch.object(validate_board, "DESCRIPTION", desc), \
                 mock.patch.object(validate_board, "_run_board_checks", side_effect=run_checks), \
                 mock.patch.object(sys, "argv", ["validate_board.py", "--out", str(bc_dir)]), \
                 contextlib.redirect_stdout(io.StringIO()):
@@ -1097,6 +1102,115 @@ class DeterministicToolsTests(unittest.TestCase):
             standing.return_value = (head, [])
             self.assertTrue(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
         self.assertEqual((checks_dir / report.name).read_bytes(), (temp_output / report.name).read_bytes())
+
+    def test_verify_prepare_reuses_registered_artifact_after_head_moves_and_invalidates_on_parts_change(self) -> None:
+        desc, checks_dir, pcb, report = self._board_checks_fixture()
+        parts = self.root / "board" / "parts" / "parts.json"
+        parts.parent.mkdir(parents=True, exist_ok=True)
+        parts.write_text('{"parts": [{"ref": "R1"}]}\n', encoding="utf-8")
+        orig_path = desc.path
+        desc = types.SimpleNamespace(
+            root=desc.root,
+            file=desc.file,
+            path=lambda key: parts if key == "parts_data" else orig_path(key),
+        )
+        # Rebuild summary with validation_inputs including parts_data
+        val_in = kicad_report_freshness.validation_inputs(desc, board_path=pcb)
+        val_sha = kicad_report_freshness.validation_digest(val_in)
+        summary_path = report.parent / "summary.json"
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        summary["validation_inputs"] = val_in
+        summary["validation_sha256"] = val_sha
+        summary_path.write_text(json.dumps(summary), encoding="utf-8")
+
+        # Move artifact to a commit-keyed cache under an OLD head, simulating HEAD advancing on a record-only commit.
+        old_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        new_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        cached = self.root / "board-graph-checks" / old_head[:12]
+        cached.parent.mkdir()
+        report.parent.rename(cached)
+        with mock.patch.object(board_verify_prepare, "_registered_check_artifacts", return_value=[(cached, None)]), \
+                mock.patch.object(run_board_checks, "standing", return_value=(new_head, [])):
+            self.assertTrue(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+            # Also verify stamped provenance freshness invalidates on parts.json mutation (Codex #2)
+            exclusions = self.root / "board" / "drc_exclusions.json"
+            exclusions.write_text('{"accepted": []}\n', encoding="utf-8")
+            board_verify_prepare.stamp_verification_outputs(checks_dir, exclusions, pcb, desc=desc)
+            self.assertEqual(kicad_report_freshness.classify(checks_dir, pcb, desc=desc).get(report.name), "fresh")
+            # Mutate parts.json while PCB/SCH/PRO/DRU stay identical: both reuse and freshness must reject!
+            parts.write_text('{"parts": [{"ref": "R1"}, {"ref": "R2"}]}\n', encoding="utf-8")
+            self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+            self.assertEqual(kicad_report_freshness.classify(checks_dir, pcb, desc=desc).get(report.name), "stale")
+
+    def test_kicad11_3dmodel_dir_resolves_across_all_callers(self) -> None:
+        import board_review_inputs
+        import board_space
+
+        k11 = self.root / "k11_models"
+        model_file = k11 / "Connector_RJ.3dshapes" / "RJ45.step"
+        model_file.parent.mkdir(parents=True)
+        model_file.write_text("ISO-10303-21;\n", encoding="utf-8")
+        ref = "${KICAD11_3DMODEL_DIR}/Connector_RJ.3dshapes/RJ45.step"
+        pcb_path = self.root / board_graph_actions.BOARD
+        pcb_path.parent.mkdir(parents=True, exist_ok=True)
+        pcb_path.write_text(
+            f'(kicad_pcb (version 20260306) (footprint "lib:J1" (layer "F.Cu") '
+            f'(property "Reference" "J1") (model "{ref}")))\n',
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"KICAD11_3DMODEL_DIR": str(k11)}, clear=False):
+            resolved, is_stock = board_review_inputs.resolve_model_path(ref, self.root / "board", self.root)
+            self.assertEqual(resolved, model_file.resolve())
+            self.assertTrue(is_stock)
+            self.assertEqual(board_review_inputs.model_path(ref, self.root / "board", self.root), (model_file.resolve(), True))
+            proj = board_graph_actions.Project(self.root)
+            self.assertEqual(proj.model_files().get(ref), model_file.resolve())
+
+    def test_sync_pcb_export_bom_atomic_on_bom_failure_and_localize_stock(self) -> None:
+        import board_sync_pcb
+
+        bdir = self.root / "board"
+        bdir.mkdir(parents=True, exist_ok=True)
+        pcb = bdir / "test.kicad_pcb"
+        orig_pcb = "(kicad_pcb (version 20260306) (net 0 \"\"))\n"
+        pcb.write_text(orig_pcb, encoding="utf-8")
+        fp_table = bdir / "fp-lib-table"
+        orig_table = "(fp_lib_table (version 7))\n"
+        fp_table.write_text(orig_table, encoding="utf-8")
+        sch_text = (
+            '(kicad_sch (version 20231120) '
+            '(symbol (lib_id "Device:R") (at 0 0 0) '
+            '(property "Reference" "R1" (at 0 0 0)) '
+            '(property "Value" "10k" (at 0 0 0)) '
+            '(property "Footprint" "Resistor_SMD:R_0603" (at 0 0 0))))\n'
+        )
+        stock_dir = self.root / "stock_fps" / "Resistor_SMD.pretty"
+        stock_dir.mkdir(parents=True)
+        (stock_dir / "R_0603.kicad_mod").write_text('(footprint "R_0603" (layer "F.Cu"))\n', encoding="utf-8")
+        lib_dir = bdir / "test.pretty"
+        lib_dir.mkdir(parents=True)
+        stage = self.root / "stage"
+        stage.mkdir(parents=True)
+
+        # 1. Localize stock footprint copies .kicad_mod into staged .pretty and rewrites schematic text
+        parsed = {"components": [{"ref": "R1", "footprint": "Resistor_SMD:R_0603", "lib_nick": "Resistor_SMD", "fp_name": "R_0603"}]}
+        libs: dict[str, pathlib.Path] = {}
+        with mock.patch.object(board_sync_pcb, "_stock_fp_root", return_value=str(self.root / "stock_fps")), \
+                mock.patch.object(board_sync_pcb.kicad_upgrade, "upgrade_footprint_library", return_value=False):
+            new_sch, localized_mods, rewritten = board_sync_pcb._localize_stock_footprints(parsed, sch_text, libs, lib_dir, stage)
+        self.assertEqual(rewritten, ["test:R_0603"])
+        self.assertEqual(len(localized_mods), 1)
+        self.assertIn('"test:R_0603"', new_sch)
+        self.assertTrue((stage / "test.pretty" / "R_0603.kicad_mod").is_file())
+
+        # 2. _publish_staged rolls back all outputs if a later target fails
+        stage_pcb = self.root / "stage.kicad_pcb"
+        stage_pcb.write_text("(kicad_pcb (version 20260306) (net 1 \"NEW\"))\n", encoding="utf-8")
+        missing_stage = self.root / "does_not_exist.csv"
+        with self.assertRaises(OSError):
+            board_sync_pcb._publish_staged([(stage_pcb, pcb), (missing_stage, bdir / "bom.csv")])
+        self.assertEqual(pcb.read_text(encoding="utf-8"), orig_pcb)
+        self.assertEqual(fp_table.read_text(encoding="utf-8"), orig_table)
 
 
 if __name__ == "__main__":

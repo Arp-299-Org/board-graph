@@ -51,7 +51,20 @@ FOOTPRINT = """(module easyeda2kicad:{name} (layer F.Cu) (tedit 5DC5F6A4)
   (model "{model}"
     (offset (xyz 0.2 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90))))
 """
-STEP = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
+STEP = (
+    b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n"
+    b"#1 = CARTESIAN_POINT('p1', (0.0, 0.0, 0.0));\n"
+    b"#2 = CARTESIAN_POINT('p2', (1.0, 1.0, 3.0));\n"
+    b"#3 = VERTEX_POINT('v1', #1);\n"
+    b"#4 = VERTEX_POINT('v2', #2);\n"
+    b"ENDSEC;\nEND-ISO-10303-21;\n"
+)
+FLAT_STEP = (
+    b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n"
+    b"#1 = CARTESIAN_POINT('p1', (0.0, 0.0, 0.0));\n"
+    b"#2 = VERTEX_POINT('v1', #1);\n"
+    b"ENDSEC;\nEND-ISO-10303-21;\n"
+)
 WRL = b"#VRML V2.0 utf8\n"
 
 
@@ -113,13 +126,16 @@ class PartEdaTests(unittest.TestCase):
 
     def test_import_creates_project_libraries_and_extracts_pins(self):
         [part] = self._import((" c51904508 ",))
-        self.assertEqual(part, {
-            "lcsc": CODE,
-            "symbol_lib_id": "project:WS2812",
-            "footprint_id": "local:LED-SMD-4",
-            "model": "${KIPRJMOD}/models/LED-SMD-4.step",
-            "pins": [{"number": "1", "name": "VCC"}, {"number": "A2", "name": "OUT (A)"}],
-        })
+        self.assertEqual(part["lcsc"], CODE)
+        self.assertEqual(part["symbol_lib_id"], "project:WS2812")
+        self.assertEqual(part["footprint_id"], "local:LED-SMD-4")
+        self.assertEqual(part["model"], "${KIPRJMOD}/models/LED-SMD-4.step")
+        self.assertEqual(part["model_status"], "ok")
+        self.assertEqual(part["model_height_mm"], 3.0)
+        self.assertEqual(part["qualification_state"], "candidate")
+        self.assertEqual(part["pins"], [{"number": "1", "name": "VCC"}, {"number": "A2", "name": "OUT (A)"}])
+        manifest = json.loads((self.desc.path("datasheets") / "eda_imports.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["parts"][CODE]["qualification_state"], "candidate")
         lib = self._read(self.sym_lib)
         self.assertEqual(kicad_sexp.child(lib, "version"), ["version", "20231120"])
         self.assertEqual(kicad_sexp.child(lib, "generator"), ["generator", "board-graph"])
@@ -167,15 +183,46 @@ class PartEdaTests(unittest.TestCase):
         self.assertIn(other_symbol, self.sym_lib.read_text(encoding="utf-8"))
         self.assertIn(other_entry, table.read_text(encoding="utf-8"))
 
-    def test_wrl_fallback_and_missing_model(self):
+    def test_wrl_only_and_missing_model_are_rejected_cleanly(self):
         self.model_suffixes = (".wrl",)
         [part] = self._import()
-        self.assertEqual(part["model"], "${KIPRJMOD}/models/LED-SMD-4.wrl")
-        self.assertEqual((self.board / "models" / "LED-SMD-4.wrl").read_bytes(), WRL)
+        self.assertIsNone(part["model"])
+        self.assertEqual(part["model_status"], "rejected_wrl_only")
+        self.assertFalse((self.board / "models" / "LED-SMD-4.wrl").exists())
         self.model_suffixes = ()
         [part] = self._import((SECOND_CODE,))
         self.assertIsNone(part["model"])
+        self.assertEqual(part["model_status"], "missing")
         self.assertIsNone(kicad_sexp.child(self._read(self.board / "local.pretty" / "HDR-2.kicad_mod"), "model"))
+
+    def test_sanitizes_edge_cuts_and_zero_annular_pegs_and_rolls_back_on_failure(self):
+        hazards_fp = (
+            '(footprint "RJ45" (layer "F.Cu")\n'
+            '  (fp_line (start 0 0) (end 10 0) (layer "Edge.Cuts") (width 0.25))\n'
+            '  (pad "" thru_hole circle (at 5 5) (size 1.8 1.8) (drill 1.8) (layers "*.Cu" "*.Mask"))\n'
+            ')\n'
+        )
+        tree = kicad_sexp.parse(hazards_fp)
+        sanitizations, warnings = board_part_eda._sanitize_footprint_tree(tree)
+        self.assertEqual(len(sanitizations), 2)
+        self.assertTrue(any("Edge.Cuts" in s for s in sanitizations))
+        self.assertTrue(any("np_thru_hole" in s for s in sanitizations))
+        self.assertEqual(kicad_sexp.child(kicad_sexp.child(tree, "fp_line"), "layer"), ["layer", "F.Fab"])
+        self.assertEqual(kicad_sexp.child(tree, "pad")[2], "np_thru_hole")
+
+        # Second-part failure must leave project completely untouched (first part not published).
+        def fail_second(command, **kwargs):
+            if SECOND_CODE in command[2]:
+                return subprocess.CompletedProcess(command, 1, stdout="", stderr="boom")
+            return self._fake_export(command, **kwargs)
+
+        with mock.patch.object(board_part_eda.shutil, "which", return_value="easyeda"), \
+                mock.patch.object(board_part_eda.subprocess, "run", side_effect=fail_second):
+            with self.assertRaisesRegex(ValueError, SECOND_CODE):
+                board_part_eda.fetch_eda_parts((CODE, SECOND_CODE), self.desc)
+        self.assertFalse((self.board / "local.pretty" / "LED-SMD-4.kicad_mod").exists())
+        self.assertFalse((self.board / "models" / "LED-SMD-4.step").exists())
+        self.assertFalse(self.sym_lib.exists())
 
     def test_cli_accepts_multiple_codes_and_board_description(self):
         output = io.StringIO()

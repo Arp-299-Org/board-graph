@@ -109,47 +109,77 @@ def silkscreen_minimum_findings(board_text: str, min_height_mm: float = 1.0, min
 
 
 SILK_DRC_TYPES = ("text_height", "text_thickness")
+STRUCTURAL_DRC_TYPES = (
+    "invalid_outline",
+    "courtyards_overlap",
+    "courtyard_overlap",
+    "annular_width",
+    "padstack",
+    "hole_clearance",
+    "hole_near_hole",
+    "drill_clearance",
+    "edge_clearance",
+    "lib_footprint_mismatch",
+    "lib_footprint_issues",
+)
 
 
-def parse_silkscreen_drc_report(report: dict) -> list[str]:
-    """Extract silkscreen overlap/clearance/font DRC violations while ignoring pre-routing opens."""
-    findings: list[str] = []
+def parse_placement_drc_report(report: dict) -> tuple[list[str], list[str]]:
+    """Extract (structural_errors, silk_warnings) from a KiCad DRC JSON report, ignoring pre-routing opens."""
+    structural: list[str] = []
+    silk: list[str] = []
     for item in report.get("violations", []):
         if not isinstance(item, dict):
             continue
         vtype = str(item.get("type") or "")
-        if not (vtype.startswith("silk_") or vtype in SILK_DRC_TYPES):
-            continue
         desc = str(item.get("description") or vtype).strip()
         where = "; ".join(
             str(part.get("description") or "").strip()
             for part in item.get("items", [])
             if isinstance(part, dict) and part.get("description")
         )
-        findings.append(f"{vtype}: {desc}" + (f" ({where})" if where else ""))
-    return findings
+        msg = f"{vtype}: {desc}" + (f" ({where})" if where else "")
+        if vtype in STRUCTURAL_DRC_TYPES:
+            structural.append(msg)
+        elif vtype.startswith("silk_") or vtype in SILK_DRC_TYPES:
+            silk.append(msg)
+    for item in report.get("schematic_parity", []):
+        if isinstance(item, dict):
+            desc = str(item.get("description") or item.get("type") or "schematic parity mismatch").strip()
+            structural.append(f"schematic_parity: {desc}")
+    return structural, silk
 
 
-def silkscreen_drc_findings(board_path: pathlib.Path) -> list[str]:
-    """Run KiCad DRC on `board_path` if available and return any silkscreen violations."""
+def parse_silkscreen_drc_report(report: dict) -> list[str]:
+    """Extract silkscreen overlap/clearance/font DRC violations while ignoring pre-routing opens."""
+    return parse_placement_drc_report(report)[1]
+
+
+def structural_drc_findings(board_path: pathlib.Path) -> tuple[list[str], list[str]]:
+    """Run KiCad DRC on `board_path` if available and return (structural_errors, silk_warnings)."""
     invoke_cli = TOOL_ROOT / "tools" / "kicad" / "invoke_kicad_cli.py"
     if not invoke_cli.is_file():
-        return []
+        return [], []
     with tempfile.TemporaryDirectory() as tmp:
         out_json = pathlib.Path(tmp) / "drc.json"
         cmd = [
             sys.executable, "-B", str(invoke_cli),
-            "pcb", "drc", "--format", "json", "--severity-all",
+            "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity",
             "--output", str(out_json), str(board_path),
         ]
         done = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, check=False)
         if done.returncode != 0 or not out_json.is_file():
-            return []
+            return [], []
         try:
             report = json.loads(out_json.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return []
-    return parse_silkscreen_drc_report(report)
+            return [], []
+    return parse_placement_drc_report(report)
+
+
+def silkscreen_drc_findings(board_path: pathlib.Path) -> list[str]:
+    """Run KiCad DRC on `board_path` if available and return any silkscreen violations."""
+    return structural_drc_findings(board_path)[1]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -178,11 +208,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote {out} ({len(placement['parts'])} part(s))")
 
     silk_warnings = silkscreen_minimum_findings(board_text, args.min_silk_height, args.min_silk_thickness)
+    structural_errors: list[str] = []
     if not args.no_drc:
-        silk_warnings.extend(silkscreen_drc_findings(board))
+        structural_errors, drc_silk = structural_drc_findings(board)
+        silk_warnings.extend(drc_silk)
+    for err in structural_errors:
+        print(f"error: placement {err}", file=sys.stderr)
     for warning in silk_warnings:
         print(f"warning: silkscreen {warning}", file=sys.stderr)
-    if args.strict_silk and silk_warnings:
+    if structural_errors or (args.strict_silk and silk_warnings):
         return 1
 
     if not args.no_render:

@@ -28,10 +28,10 @@ Before editing code that crosses a KiCad file format, IPC (`kipy`), X11 GUI, she
 - **O(1) session queries:** Read footprints, enabled layers, and netclasses once per session via `KipyBoardCacheMixin` (`scripts/kicad_ipc.py`), using bulk `get_netclass_for_nets()` instead of per-pad RPC loops.
 - **Sockets:** Primary server binds `/tmp/kicad/api.sock`; secondary instances bind `/tmp/kicad/api-<pid>.sock`. Match `board.document.project.path` and `board.document.board_filename` before mutating.
 
-## Headless Linux (`Xvfb`) Boundaries
+## Headless Linux (`kicad-cli api-server`) Boundaries
 
-- **First-run `"KiCad Setup"` wizard:** KiCad 10 pops up a modal `"KiCad Setup"` dialog (leaving `/tmp/kicad/api.sock` returning `KiCad is not ready to reply`) unless `~/.config/kicad/10.0/` has `kicad_common.json` (`meta.version = 6`, `api.enable_server = true`, `graphics.canvas_type = 2`, `do_not_show_again`), `kicad.json` (`system.first_run_shown = true`), `pcbnew.json` (`system.first_run_shown = true`), sibling app configs, and global library tables (`docker/entrypoint.sh`).
-- **X11 window manager & visibility:** Run `openbox` inside `Xvfb`, pass `LIBGL_ALWAYS_SOFTWARE=1` and `NO_AT_BRIDGE=1`, and pass `--onlyvisible` to `xdotool search` (`scripts/kicad_reload_board.py`) so hidden GTK `pcbnew` helper windows do not trip `not_idle()`.
+- **Pure headless IPC (no X11/Xvfb):** KiCad 11 nightly (`10.99.0+`) runs headless via `kicad-cli-nightly api-server --board <pcb> --socket <sock>` (`scripts/editor_step_kicad.py`) with `kicad-python==0.8.0`.
+- **Write-boundary native upgrade:** Every offline board/library writer (`board_part_eda.py`, `board_sync_pcb.py`, `board_place_apply.py`, `board_sync_models.py`, `kicad_footprints_to_library.py`) writes atomically and runs `kicad-cli {sym|fp|pcb} upgrade --force` so files are already native KiCad 11 before IPC opens them (0 diff lines vs headless IPC `save()`).
 - **Locks & paths:** Linux locks `.kicad_pcb` via `os.chmod` write bits (`0o200`). Keep Python virtualenv binaries (`sys.executable` / `.venv/bin/python`) unresolved via `os.path.abspath()` so `pyvenv.cfg` stays visible.
 
 ## Fabrication and Agent CLI Boundaries

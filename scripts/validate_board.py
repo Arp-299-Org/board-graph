@@ -108,7 +108,7 @@ def run(command: list[str]) -> subprocess.CompletedProcess[str]:
 _PREFLIGHT_LOCK = threading.Lock()
 _PREFLIGHT_CACHE: set[tuple[str, str]] = set()
 _PRERELEASE_RE = re.compile(r"(?:^|[._-])(rc|alpha|beta|dev|pre)(?:\d*|[._+-]|$)", re.IGNORECASE)
-_MIN_KICAD = (10, 0, 8)
+_MIN_KICAD = (10, 99, 0)
 
 
 def _resolve_offline_script(script: str) -> pathlib.Path:
@@ -560,12 +560,16 @@ def board_inputs_changed(base_commit: str | None) -> bool:
 
 def placements(board_text: str) -> dict[str, str]:
     """Each footprint's reference and position, as the saved board writes them."""
+    import kicad_sexp
+
     found = {}
-    for block in re.split(r"(?m)^\s*\(footprint ", board_text)[1:]:
-        at = re.search(r"\(at ([^)]+)\)", block)
-        reference = re.search(r'\(property "Reference" "([^"]+)"', block)
-        if at and reference:
-            found[reference.group(1)] = at.group(1)
+    wrapped = board_text if board_text.lstrip().startswith("(kicad_pcb") else f"(kicad_pcb\n{board_text}\n)"
+    root = kicad_sexp.parse(wrapped)
+    for fp in kicad_sexp.children(root, "footprint"):
+        ref = kicad_sexp.prop(fp, "Reference")
+        at = kicad_sexp.child(fp, "at")
+        if ref and at and len(at) >= 3:
+            found[str(ref)] = " ".join(str(tok) for tok in at[1:])
     return found
 
 
@@ -672,6 +676,8 @@ def main() -> int:
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     sources = kicad_report_freshness.source_hashes(BOARD)
+    val_inputs = kicad_report_freshness.validation_inputs(DESCRIPTION, board_path=BOARD, tool_root=TOOL_ROOT)
+    val_sha = kicad_report_freshness.validation_digest(val_inputs)
 
     results = []
     base_commit = merge_base(args.base) if args.base else None
@@ -680,7 +686,7 @@ def main() -> int:
     else:
         results.extend(_run_board_checks(out, args.base, base_commit))
 
-    if sources != kicad_report_freshness.source_hashes(BOARD):
+    if sources != kicad_report_freshness.source_hashes(BOARD) or val_inputs != kicad_report_freshness.validation_inputs(DESCRIPTION, board_path=BOARD, tool_root=TOOL_ROOT):
         results.append(result("Board checks", False, "design sources changed during validation"))
     passed = all(item["ok"] for item in results)
     lines = [f"## Board checks: {'pass' if passed else 'FAIL'}", "", "| Check | Result | Detail |", "|---|---|---|"]
@@ -692,6 +698,8 @@ def main() -> int:
         "pass": passed,
         "checks": results,
         "source_hashes": sources,
+        "validation_inputs": val_inputs,
+        "validation_sha256": val_sha,
         "report_sha256s": {name: kicad_report_freshness.sha256(out / name)
                            for name in sorted(names) if (out / name).is_file()},
     }

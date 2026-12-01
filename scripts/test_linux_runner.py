@@ -248,6 +248,7 @@ class BenchmarkReportTests(unittest.TestCase):
             self.assertEqual(summary["sqlite"]["upkeep_s"], 5.0)
             self.assertEqual(summary["routing"]["timing"]["llm_s"], 12.0)
             md = benchmark_report.format_markdown([summary])
+            self.assertIn("12 / 3 / 4 / 0", md)
             self.assertIn("| codex |", md)
             self.assertIn("### codex friction and recovery", md)
             self.assertIn("(30.0s recovery time)", md)
@@ -255,6 +256,19 @@ class BenchmarkReportTests(unittest.TestCase):
             loop, = summary["friction"]["return_loops"]
             self.assertEqual(loop["recovery_s"], 30.0)
             self.assertNotIn("wasted_s", loop)
+
+    def test_benchmark_report_scans_root_routing_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = pathlib.Path(td) / "run"
+            rdir = repo / "routing" / "batch1"
+            rdir.mkdir(parents=True)
+            (rdir / "run-abcdef01.jsonl").write_text(json.dumps({
+                "summary": True,
+                "timing": {"total_s": 10.0, "llm_s": 6.0, "tool_s": 2.0, "review_s": 1.0, "harness_s": 1.0, "refusal_s": 0.0, "thinking_tokens": 100},
+                "tokens_total": {"input": 50, "output": 25, "cache_read": 0, "cache_write": 0},
+            }) + "\n", encoding="utf-8")
+            summary = benchmark_report.summarize_run("r6", repo)
+            self.assertEqual(summary["routing"]["timing"]["llm_s"], 6.0)
 
     def test_benchmark_self_heals_are_scoped_to_project_and_run(self):
         with tempfile.TemporaryDirectory() as td:

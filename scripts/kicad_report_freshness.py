@@ -50,6 +50,120 @@ def source_hashes(board: pathlib.Path) -> dict[str, str]:
     return {key: sha256(path) if path.is_file() else "absent" for key, path in sources.items()}
 
 
+def _dir_digest(folder: pathlib.Path) -> str:
+    if not folder.is_dir():
+        return "absent"
+    entries = {
+        p.relative_to(folder).as_posix(): sha256(p)
+        for p in sorted(folder.rglob("*"))
+        if p.is_file()
+    }
+    return hashlib.sha256(json.dumps(entries, sort_keys=True).encode("utf-8")).hexdigest().upper()
+
+
+def _subsheets_digest(schematic: pathlib.Path) -> str:
+    if not schematic.is_file():
+        return "absent"
+    import kicad_sexp
+
+    root_dir = schematic.parent.resolve()
+    pending, seen, hashes = [schematic.resolve()], set(), {}
+    while pending:
+        cur = pending.pop()
+        if cur in seen or not cur.is_file():
+            continue
+        seen.add(cur)
+        try:
+            tree = kicad_sexp.parse(cur.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for sheet in kicad_sexp.children(tree, "sheet"):
+            fname = kicad_sexp.prop(sheet, "Sheetfile") or kicad_sexp.prop(sheet, "Sheet file")
+            if not fname:
+                continue
+            base = root_dir if fname.startswith("${KIPRJMOD}/") else cur.parent
+            rel = pathlib.Path(fname.removeprefix("${KIPRJMOD}/"))
+            if not rel.is_absolute():
+                nxt = (base / rel).resolve()
+                if nxt != schematic.resolve():
+                    key = nxt.relative_to(root_dir).as_posix() if nxt.is_relative_to(root_dir) else str(nxt)
+                    hashes[key] = sha256(nxt) if nxt.is_file() else "absent"
+                    pending.append(nxt)
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode("utf-8")).hexdigest().upper() if hashes else "absent"
+
+
+def _opt_desc_path(desc, key: str) -> pathlib.Path | None:
+    try:
+        return desc.path(key)
+    except (KeyError, AttributeError, ValueError):
+        return None
+
+
+def validation_inputs(desc, *, board_path: pathlib.Path | None = None, tool_root: pathlib.Path | None = None) -> dict[str, str]:
+    """Complete deterministic fingerprint of every file and tool input `validate_board.py` consumes."""
+    import routing_evidence
+    import tool_paths
+
+    troot = pathlib.Path(tool_root or tool_paths.TOOL_ROOT).resolve()
+    board = _opt_desc_path(desc, "pcb") or board_path
+    if board is None:
+        raise ValueError("missing board path for validation_inputs")
+    sch = _opt_desc_path(desc, "schematic") or board.with_suffix(".kicad_sch")
+    proj = _opt_desc_path(desc, "kicad_project") or board.with_suffix(".kicad_pro")
+    proj_dir = proj.parent
+    opt = lambda p: sha256(p) if p and p.is_file() else "absent"  # noqa: E731
+    elec = getattr(desc, "electrical_audit", None) or {}
+    baud = getattr(desc, "board_audit", None) or {}
+    receipt_hashes = {}
+    try:
+        pcb_rel = desc.rel("pcb")
+        for rdir in routing_evidence.routing_receipt_dirs(desc.root, pcb_rel, getattr(desc, "routing_agent", None)):
+            if rdir.is_dir():
+                for rf in sorted(rdir.rglob("run-*.jsonl")):
+                    if rf.is_file():
+                        rel = rf.resolve().relative_to(desc.root.resolve()).as_posix() if rf.resolve().is_relative_to(desc.root.resolve()) else str(rf)
+                        receipt_hashes[rel] = sha256(rf)
+    except (KeyError, AttributeError, ValueError):
+        pass
+    manifest = troot / "tools" / "board_graph_tool.json"
+    if manifest.is_file():
+        tool_hash = sha256(manifest)
+    else:
+        val_py = troot / "scripts" / "validate_board.py"
+        tool_hash = sha256(val_py) if val_py.is_file() else "absent"
+    try:
+        import kicad_ipc
+
+        cli_launcher = kicad_ipc.invoke_kicad_cli_path()
+        cli_hash = f"{kicad_ipc._cli_version(cli_launcher)}:{kicad_ipc._cli_fingerprint(cli_launcher)}"
+    except Exception:
+        cli_hash = "unknown"
+    fp_lib = _opt_desc_path(desc, "footprint_library")
+    return {
+        **source_hashes(board),
+        "subsheets_sha256": _subsheets_digest(sch),
+        "parts_data_sha256": opt(_opt_desc_path(desc, "parts_data")),
+        "drc_exclusions_sha256": opt(_opt_desc_path(desc, "drc_exclusions")),
+        "board_description_sha256": opt(getattr(desc, "file", None)),
+        "fp_lib_table_sha256": opt(_opt_desc_path(desc, "footprint_table")),
+        "sym_lib_table_sha256": opt(proj_dir / "sym-lib-table"),
+        "footprint_library_sha256": _dir_digest(fp_lib) if fp_lib is not None else "absent",
+        "symbol_library_sha256": opt(proj.with_suffix(".kicad_sym")),
+        "electrical_audit_script_sha256": opt(desc.root / elec["script"]) if elec.get("script") else "absent",
+        "electrical_audit_waivers_sha256": opt(desc.root / elec["waivers"]) if elec.get("waivers") else "absent",
+        "board_audit_script_sha256": opt(desc.root / baud["script"]) if baud.get("script") else "absent",
+        "board_audit_args_sha256": hashlib.sha256(json.dumps(baud.get("args", [])).encode("utf-8")).hexdigest().upper() if baud else "absent",
+        "routing_receipts_sha256": hashlib.sha256(json.dumps(receipt_hashes, sort_keys=True).encode("utf-8")).hexdigest().upper() if receipt_hashes else "absent",
+        "tool_build_sha256": tool_hash,
+        "kicad_cli_sha256": cli_hash,
+    }
+
+
+def validation_digest(inputs: dict[str, str]) -> str:
+    """Single SHA-256 summary of a `validation_inputs()` mapping."""
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest().upper()
+
+
 def load_provenance(reports: pathlib.Path) -> dict:
     path = reports / PROVENANCE_NAME
     if not path.is_file():
@@ -109,10 +223,37 @@ def refuse_stale_stamp(path: pathlib.Path, board: pathlib.Path) -> str | None:
     return None
 
 
-def classify(reports: pathlib.Path, board: pathlib.Path) -> dict[str, str]:
+def classify(
+    reports: pathlib.Path,
+    board: pathlib.Path,
+    *,
+    extra_hashes: dict[str, str] | None = None,
+    desc=None,
+) -> dict[str, str]:
     """Return {report filename: fresh|stale|unknown} for every report present."""
     current = source_hashes(board)
+    if extra_hashes:
+        current.update(extra_hashes)
     provenance = load_provenance(reports)
+    current_val_sha: str | None = None
+    if desc is not None and any(isinstance(r, dict) and "validation_sha256" in r for r in provenance.values()):
+        effective_desc = desc
+        if hasattr(desc, "root") and not board.resolve().is_relative_to(pathlib.Path(desc.root).resolve()):
+            try:
+                rel_pcb = pathlib.Path(desc.rel("pcb"))
+                inferred_root = board.resolve().parents[len(rel_pcb.parts) - 1]
+                desc_file = getattr(desc, "file", None)
+                candidate = inferred_root / pathlib.Path(desc_file).relative_to(desc.root) if desc_file else None
+                if candidate and candidate.is_file():
+                    import board_description
+
+                    effective_desc = board_description.load(candidate, root=inferred_root)
+                else:
+                    effective_desc = None
+            except Exception:
+                effective_desc = None
+        if effective_desc is not None:
+            current_val_sha = validation_digest(validation_inputs(effective_desc, board_path=board))
     verdicts: dict[str, str] = {}
     for path in sorted(reports.iterdir()):
         if not path.is_file() or path.name == PROVENANCE_NAME:
@@ -123,9 +264,13 @@ def classify(reports: pathlib.Path, board: pathlib.Path) -> dict[str, str]:
         if not isinstance(record, dict):
             verdicts[path.name] = "unknown"
             continue
+        val_ok = True
+        if current_val_sha is not None and "validation_sha256" in record:
+            val_ok = record.get("validation_sha256") == current_val_sha
         matches = (
             current["board_sha256"] != "absent"
             and all(record.get(key, "absent") == digest for key, digest in current.items())
+            and val_ok
             and "report_sha256" in record
             and sha256(path) == record["report_sha256"]
         )

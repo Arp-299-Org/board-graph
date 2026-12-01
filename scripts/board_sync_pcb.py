@@ -19,7 +19,9 @@ if str(HERE) not in sys.path:
 import board_bom_export  # noqa: E402
 import board_description  # noqa: E402
 import board_sync_models  # noqa: E402
+import kicad_footprints_to_library as fp_lib_mod  # noqa: E402
 import kicad_sexp  # noqa: E402
+import kicad_upgrade  # noqa: E402
 import tool_paths  # noqa: E402
 
 if __name__ == "__main__":
@@ -284,8 +286,6 @@ def _sync_fp_attrs(fp: list, *, dnp: bool, exclude_from_bom: bool, exclude_from_
 
 
 def _sync_pcb_sexp(spec: dict) -> dict:
-    import kicad_footprints_to_library as fp_lib_mod
-
     pcb_file = pathlib.Path(spec["pcb_path"])
     root = kicad_sexp.parse(pcb_file.read_text(encoding="utf-8")) if pcb_file.is_file() else _empty_board_tree(spec.get("copper_layers"))
     net_ids: dict[str, int] = {}
@@ -467,6 +467,69 @@ def _check_schematic_parity(root: pathlib.Path, invoke_cli: pathlib.Path, pcb: p
     return {"parity_status": "mismatches" if mismatches else "ok", "parity_mismatches": mismatches}
 
 
+def _localize_stock_footprints(
+    parsed: dict,
+    sch_text: str,
+    libs: dict[str, pathlib.Path],
+    fp_lib: pathlib.Path,
+    stage: pathlib.Path,
+) -> tuple[str, dict[pathlib.Path, pathlib.Path], list[str]]:
+    """Copy referenced stock footprints into a staged `.pretty`, upgrade them, and rewrite schematic refs."""
+    stock_root = pathlib.Path(_stock_fp_root())
+    staged_pretty = stage / fp_lib.name
+    staged_pretty.mkdir(parents=True, exist_ok=True)
+    if fp_lib.is_dir():
+        for existing_mod in fp_lib.glob("*.kicad_mod"):
+            shutil.copyfile(existing_mod, staged_pretty / existing_mod.name)
+    localized_mods: dict[pathlib.Path, pathlib.Path] = {}
+    rewrites: dict[str, str] = {}
+    for comp in parsed["components"]:
+        nick, fp_name = comp["lib_nick"], comp["fp_name"]
+        if not nick or nick == fp_lib.stem:
+            continue
+        src_dir = libs.get(nick)
+        if not src_dir:
+            candidate = stock_root / f"{nick}.pretty"
+            if candidate.is_dir():
+                src_dir = candidate
+        if not src_dir:
+            continue
+        mod_src = pathlib.Path(src_dir) / f"{fp_name}.kicad_mod"
+        if not mod_src.is_file():
+            continue
+        mod_dst = staged_pretty / f"{fp_name}.kicad_mod"
+        shutil.copyfile(mod_src, mod_dst)
+        localized_mods[mod_dst] = fp_lib / f"{fp_name}.kicad_mod"
+        old_id = comp["footprint"]
+        new_id = f"{fp_lib.stem}:{fp_name}"
+        rewrites[old_id] = new_id
+        comp["footprint"] = new_id
+        comp["lib_nick"] = fp_lib.stem
+    if localized_mods:
+        kicad_upgrade.upgrade_footprint_library(staged_pretty)
+        libs[fp_lib.stem] = staged_pretty
+        for old_id, new_id in rewrites.items():
+            sch_text = sch_text.replace(f'"{old_id}"', f'"{new_id}"')
+    return sch_text, localized_mods, sorted(rewrites.values())
+
+
+def _publish_staged(moves: list[tuple[pathlib.Path, pathlib.Path]]) -> None:
+    """Publish staged files atomically with best-effort rollback on OSError."""
+    backups: list[tuple[pathlib.Path, bytes | None]] = []
+    try:
+        for src, dst in moves:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            backups.append((dst, dst.read_bytes() if dst.is_file() else None))
+            os.replace(src, dst)
+    except OSError:
+        for dst, prev in reversed(backups):
+            if prev is None:
+                dst.unlink(missing_ok=True)
+            else:
+                kicad_upgrade.atomic_write_bytes(dst, prev)
+        raise
+
+
 def sync_pcb(
     root: pathlib.Path,
     *,
@@ -476,6 +539,7 @@ def sync_pcb(
     prune: bool = False,
     export_bom: bool = False,
     check_parity: bool = True,
+    localize_stock: bool = False,
     board_description_path: pathlib.Path | None = None,
 ) -> dict:
     """Export schematic netlist via kicad-cli and sync footprints, fields, and nets into PCB offline."""
@@ -505,18 +569,33 @@ def sync_pcb(
         cli_done = subprocess.run(cli_cmd, cwd=str(root), capture_output=True, text=True, check=False)
         if cli_done.returncode != 0 or not net_file.is_file():
             raise RuntimeError(cli_done.stderr.strip() or cli_done.stdout.strip() or "netlist export failed")
-        parsed = parse_netlist(net_file.read_text(encoding="utf-8"), sch.read_text(encoding="utf-8"))
+        sch_text = sch.read_text(encoding="utf-8")
+        parsed = parse_netlist(net_file.read_text(encoding="utf-8"), sch_text)
         libs = parse_fp_lib_table(table_source, pcb.parent, default_lib=(fp_lib.stem, fp_lib))
+        localized_mods: dict[pathlib.Path, pathlib.Path] = {}
+        localized_ids: list[str] = []
+        effective_sch = sch
+        if localize_stock:
+            new_sch_text, localized_mods, localized_ids = _localize_stock_footprints(parsed, sch_text, libs, fp_lib, stage)
+            if localized_mods:
+                sch_stage = stage if sch.parent == pcb.parent else pathlib.Path(stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix=".sync-pcb-", dir=sch.parent)))
+                effective_sch = sch_stage / sch.name
+                effective_sch.write_text(new_sch_text, encoding="utf-8")
+
         staged_pcb = stage / pcb.name
         if check_parity:
             # KiCad CLI derives the schematic path from the board filename.
-            staged_sch = _stage_schematic(sch, stage / "parity")
+            staged_sch = _stage_schematic(effective_sch, stage / "parity")
             staged_pcb = staged_sch.with_suffix(".kicad_pcb")
             for suffix in (".kicad_pro", ".kicad_dru"):
                 companion = pcb.with_suffix(suffix)
                 if companion.is_file():
                     shutil.copyfile(companion, staged_pcb.with_suffix(suffix))
             shutil.copyfile(table_source, staged_pcb.parent / "fp-lib-table")
+            if localized_mods:
+                parity_pretty = staged_pcb.parent / fp_lib.name
+                shutil.copytree(libs[fp_lib.stem], parity_pretty, dirs_exist_ok=True)
         if pcb.is_file():
             shutil.copy2(pcb, staged_pcb)
         spec = {
@@ -525,27 +604,50 @@ def sync_pcb(
             "components": parsed["components"],
             "nets": parsed["nets"],
             "lib_dirs": {k: str(v) for k, v in libs.items()},
-            "replace_footprints": replace_footprints,
+            "replace_footprints": replace_footprints or bool(localized_mods),
             "prune": prune,
         }
         summary = _sync_pcb_sexp(spec)
+        if localized_ids:
+            summary["localized_footprints"] = localized_ids
+        kicad_upgrade.upgrade_pcb(staged_pcb)
         if check_parity:
             summary.update(_check_schematic_parity(root, invoke_cli, staged_pcb))
             if summary["parity_status"] != "ok":
                 return summary
         else:
             summary["parity_status"] = "skipped"
+
+        staged_bom: pathlib.Path | None = None
+        bom_target: pathlib.Path | None = None
+        if export_bom:
+            bom_target = desc.path("bom_export").resolve()
+            bom_stage = stage if bom_target.parent == pcb.parent else pathlib.Path(stack.enter_context(
+                tempfile.TemporaryDirectory(prefix=".sync-pcb-", dir=bom_target.parent)))
+            staged_bom = bom_stage / bom_target.name
+            bom = board_bom_export.export_bom(
+                root,
+                out=staged_bom,
+                check_pcb=True,
+                sch_path=effective_sch,
+                pcb_path=staged_pcb,
+                board_description_path=board_description_path,
+            )
+            summary["bom"] = {"fitted_components": bom["fitted_components"], "pcb_mismatches": bom["pcb_mismatches"]}
+            if bom["pcb_mismatches"]:
+                return summary
+
+        moves: list[tuple[pathlib.Path, pathlib.Path]] = []
+        for src_mod, dst_mod in localized_mods.items():
+            moves.append((src_mod, dst_mod))
         if new_table:
-            table_source.replace(table)
-        try:
-            staged_pcb.replace(pcb)
-        except OSError:
-            if new_table:
-                table.unlink()
-            raise
-    if export_bom:
-        bom = board_bom_export.export_bom(root, check_pcb=True, board_description_path=board_description_path)
-        summary["bom"] = {"fitted_components": bom["fitted_components"], "pcb_mismatches": bom["pcb_mismatches"]}
+            moves.append((table_source, table))
+        if effective_sch != sch:
+            moves.append((effective_sch, sch))
+        moves.append((staged_pcb, pcb))
+        if staged_bom is not None:
+            moves.append((staged_bom, bom_target))
+        _publish_staged(moves)
     return summary
 
 
@@ -556,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--replace-footprints", action="store_true", help="Reload matching footprints from library")
     parser.add_argument("--prune", action="store_true", help="Remove PCB footprints absent from schematic")
     parser.add_argument("--export-bom", action="store_true", help="Also run board-graph export-bom --check-pcb")
+    parser.add_argument("--localize-stock", action="store_true", help="Copy referenced stock footprints into project .pretty and update schematic refs")
     parser.add_argument("--no-parity-check", action="store_true", help="Skip the KiCad schematic-parity check before publishing")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     board_description.add_argument(parser)
@@ -570,6 +673,7 @@ def main(argv: list[str] | None = None) -> int:
             prune=args.prune,
             export_bom=args.export_bom,
             check_parity=not args.no_parity_check,
+            localize_stock=args.localize_stock,
             board_description_path=args.board_description,
         )
     except (OSError, ValueError, RuntimeError) as error:

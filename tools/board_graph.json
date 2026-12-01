@@ -196,7 +196,7 @@
       "stage": "schematic",
       "label": "Schematic",
       "who": "agent",
-      "task": "Use `board-graph part-eda --lcsc <CODE>` for any missing EasyEDA symbols and footprints. Verify pin numbers, pin names, and pad mappings against the datasheets before wiring the selected parts. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --export-bom` to sync nets, footprints, part fields (including `LCSC Part #`), and `exclude_from_sim` flags offline. It creates the footprint table if needed, resolves stock KiCad footprints, checks schematic parity, and writes the grouped BOM CSV. Next runs KiCad ERC. Render the pages and run the schematic critic. Resolve or decline each finding with a reason and cite only immutable schematic artifacts. On a new board, finish with the rules file, synced PCB, BOM, and schematic exports.",
+      "task": "Use `board-graph part-eda --lcsc <CODE>` for any missing EasyEDA symbols and footprints. Verify pin numbers, pin names, and pad mappings against the datasheets before wiring the selected parts. Keep the schematic the source and set every fitted symbol's `Reference`, `Value`, `Manufacturer`, `Manufacturer Part`/`MPN`, `Supplier`, and `Supplier Part`. Use `board-graph sync-pcb --localize-stock --export-bom` to localize stock footprints into the project library, sync nets, footprints, part fields (including `LCSC Part #`), and `exclude_from_sim` flags offline, check schematic parity, and write the grouped BOM CSV. Next runs KiCad ERC. Render the pages and run the schematic critic. Resolve or decline each finding with a reason and cite only immutable schematic artifacts. On a new board, finish with the rules file, synced PCB, BOM, and schematic exports.",
       "pass_when": "ERC reports 0 errors and 0 warnings; schematic critic findings are resolved; the pages read cleanly: signal left to right, power up, ground down, net labels instead of long crossing wires.",
       "docs": [
         "board/DECISIONS.md",
@@ -617,7 +617,7 @@
           "orientation_preview"
         ]
       },
-      "pass_check": "supply_receipt"
+      "pass_check": "order_supply_receipt"
     },
     {
       "id": "delivery",

@@ -107,7 +107,15 @@ def _scan_routing_receipts(repo: pathlib.Path) -> dict:
     totals = {"total_s": 0.0, "llm_s": 0.0, "tool_s": 0.0, "review_s": 0.0, "harness_s": 0.0, "refusal_s": 0.0, "thinking_tokens": 0}
     tokens_total = 0
     refusals: collections.Counter = collections.Counter()
-    receipt_files = sorted(board_dir.rglob("run-*.jsonl")) if board_dir.is_dir() else []
+    search_dirs = [d for d in (repo / "routing", board_dir) if d.is_dir()]
+    seen_receipts: set[pathlib.Path] = set()
+    receipt_files: list[pathlib.Path] = []
+    for base in search_dirs:
+        for candidate in sorted(base.rglob("run-*.jsonl")):
+            resolved = candidate.resolve()
+            if resolved not in seen_receipts:
+                seen_receipts.add(resolved)
+                receipt_files.append(candidate)
     for path in receipt_files:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()

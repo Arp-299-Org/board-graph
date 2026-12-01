@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -14,6 +16,7 @@ if str(HERE) not in sys.path:
 
 import board_description  # noqa: E402
 import kicad_sexp  # noqa: E402
+import kicad_upgrade  # noqa: E402
 import tool_paths  # noqa: E402
 
 if __name__ == "__main__":
@@ -158,7 +161,11 @@ def apply_models_pure_python(board_path: pathlib.Path, bindings: list[dict]) -> 
                 text = text[:s] + new_block + text[e:]
                 changed = True
     if changed:
-        board_path.write_text(text, encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix=".sync-models-", dir=board_path.parent) as tmp:
+            staged = pathlib.Path(tmp) / board_path.name
+            staged.write_text(text, encoding="utf-8")
+            kicad_upgrade.upgrade_pcb(staged)
+            os.replace(staged, board_path)
     print(f"synced {len(bindings)} footprint(s), updated={changed}")
     return changed
 

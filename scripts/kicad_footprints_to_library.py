@@ -23,7 +23,9 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import board_description  # noqa: E402
+import kicad_canon  # noqa: E402
 import kicad_sexp as sexp  # noqa: E402
+import kicad_upgrade  # noqa: E402
 import tool_paths  # noqa: E402
 
 if __name__ == "__main__":
@@ -214,7 +216,9 @@ def _differs(board_fp: list, name: str, lib_path: pathlib.Path) -> bool:
     if not lib_path.is_file():
         return True
     lib_fp = sexp.parse(lib_path.read_text(encoding="utf-8"))
-    return _normalize_for_library(board_fp, name) != _normalize_for_library(lib_fp, name) or _models(board_fp) != _models(lib_fp)
+    left = kicad_canon.canonicalize_guard_node(sexp.normalize_angles(_normalize_for_library(board_fp, name)), {})
+    right = kicad_canon.canonicalize_guard_node(sexp.normalize_angles(_normalize_for_library(lib_fp, name)), {})
+    return left != right or _models(board_fp) != _models(lib_fp)
 
 
 def source_of(name: str, fps: list):
@@ -267,9 +271,11 @@ def main() -> None:
     library.mkdir(parents=True, exist_ok=True)
     for name, source, _ in todo:
         lib_path = library / f"{name}.kicad_mod"
-        lib_path.write_text(_format_sexp(_normalize_for_library(source, name)) + "\n", encoding="utf-8")
+        kicad_upgrade.atomic_write_text(lib_path, _format_sexp(_normalize_for_library(source, name)) + "\n")
     for path in unused:
         path.unlink()
+    if todo:
+        kicad_upgrade.upgrade_footprint_library(library)
     left = [name for name, fps in sorted(used.items())
             if any(_differs(fp, name, library / f"{name}.kicad_mod") for fp in fps)]
     print(f"wrote back {len(todo)}, deleted {len(unused)}; still differing: {left or 'none'}")
