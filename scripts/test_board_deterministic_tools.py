@@ -1307,6 +1307,83 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(summary["bom"]["fitted_components"], 1)
         self.assertEqual(summary["bom"]["pcb_mismatches"], [])
 
+    def test_starter_gitattributes_preserves_crlf_step_bytes_across_worktrees(self) -> None:
+        import hashlib
+        import shutil
+
+        proj = self.root / "proj"
+        proj.mkdir()
+        rc = board_graph_cli._run_init(proj, [])
+        self.assertEqual(rc, 0)
+        attrs = (proj / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("*.step -text", attrs)
+        self.assertIn("*.stp -text", attrs)
+
+        def git(*args: str) -> str:
+            done = subprocess.run(["git", *args], cwd=str(proj), capture_output=True, text=True, check=True)
+            return done.stdout.strip()
+
+        git("init", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@local.invalid")
+        step_bytes = b"ISO-10303-21;\r\nHEADER;\r\nENDSEC;\r\nDATA;\r\nENDSEC;\r\nEND-ISO-10303-21;\r\n"
+        step = proj / "board" / "models" / "part.step"
+        step.parent.mkdir(parents=True, exist_ok=True)
+        step.write_bytes(step_bytes)
+        git("add", ".gitattributes", "board/models/part.step")
+        git("commit", "-m", "Add CRLF STEP")
+
+        wt = self.root / "wt"
+        git("worktree", "add", "--detach", str(wt), "HEAD")
+        try:
+            wt_bytes = (wt / "board" / "models" / "part.step").read_bytes()
+            self.assertEqual(wt_bytes, step_bytes)
+            self.assertEqual(hashlib.sha256(wt_bytes).hexdigest(), hashlib.sha256(step_bytes).hexdigest())
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=str(proj), capture_output=True, check=False)
+            shutil.rmtree(wt, ignore_errors=True)
+
+    def test_routing_finish_resolve_base_ref_falls_back_on_single_branch_build(self) -> None:
+        import board_routing_finish
+
+        bare = self.root / "origin.git"
+        subprocess.run(["git", "init", "--bare", str(bare)], capture_output=True, check=True)
+        repo = self.root / "repo"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            done = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, check=True)
+            return done.stdout.strip()
+
+        git("init", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@local.invalid")
+        git("remote", "add", "origin", str(bare))
+        (repo / "README.md").write_text("seed\n", encoding="utf-8")
+        git("add", "README.md")
+        git("commit", "-m", "Seed without PCB")
+        git("push", "-u", "origin", "main")
+
+        git("checkout", "-b", "feat/build")
+        board = repo / "board" / "demo.kicad_pcb"
+        board.parent.mkdir(parents=True, exist_ok=True)
+        board.write_text("(kicad_pcb (version 20260306))\n", encoding="utf-8")
+        git("add", "board/demo.kicad_pcb")
+        git("commit", "-m", "Placement")
+        placement_sha = git("rev-parse", "HEAD")
+
+        # Uncommitted routing edits -> HEAD is pre-routing base
+        board.write_text('(kicad_pcb (version 20260306) (segment (start 0 0) (end 1 0)))\n', encoding="utf-8")
+        self.assertEqual(board_routing_finish.resolve_base_ref("origin/main", board, repo), "HEAD")
+
+        # Committed routing edits -> previous commit touching board is pre-routing base
+        git("add", "board/demo.kicad_pcb")
+        git("commit", "-m", "Routed")
+        self.assertEqual(board_routing_finish.resolve_base_ref("origin/main", board, repo), placement_sha)
+
+        # Explicit missing custom ref is NOT silently overridden
+        self.assertEqual(board_routing_finish.resolve_base_ref("nonexistent-ref", board, repo), "nonexistent-ref")
+
 
 if __name__ == "__main__":
     unittest.main()
