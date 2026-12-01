@@ -7,10 +7,10 @@ authoritative. That is how a stale audit gets cited as current truth, and how a
 manufacturing package can be certified against gates that were run on a
 different board.
 
-This tool closes that gap by binding every report to the SHA-256 of the sources
-it describes:
+This tool closes that gap by recording SHA-256 hashes of each report and the
+design sources it describes:
 
-  stamp    record the current board/schematic hashes for a report just produced
+  stamp    record the report and current design source hashes
   check    classify every report as fresh, stale, or unknown, and fail if a
            required report is not fresh
   dispose  move non-fresh reports into reports/superseded/<date>/ so nothing
@@ -42,9 +42,11 @@ def sha256(path: pathlib.Path) -> str:
 
 def source_hashes(board: pathlib.Path) -> dict[str, str]:
     hashes = {"board_sha256": sha256(board)}
-    schematic = board.with_suffix(".kicad_sch")
-    if schematic.is_file():
-        hashes["schematic_sha256"] = sha256(schematic)
+    for key, suffix in (("schematic_sha256", ".kicad_sch"), ("dru_sha256", ".kicad_dru"),
+                        ("project_sha256", ".kicad_pro")):
+        source = board.with_suffix(suffix)
+        if source.is_file():
+            hashes[key] = sha256(source)
     return hashes
 
 
@@ -90,14 +92,16 @@ def refuse_stale_stamp(path: pathlib.Path, board: pathlib.Path) -> str | None:
     July 25 board with a generator string about reviewing 3D renders. The stamp
     made a stale file look fresh, and the safeguard became the vector.
     """
-    board_mtime = datetime.datetime.fromtimestamp(board.stat().st_mtime)
+    utc = datetime.timezone.utc
+    board_mtime = datetime.datetime.fromtimestamp(board.stat().st_mtime, utc)
     declared = self_declared_date(path)
-    if declared is not None and declared < board_mtime:
+    # astimezone interprets a naive report date in the local time zone.
+    if declared is not None and declared.astimezone(utc) < board_mtime:
         return (f"{path.name} says it was generated {declared.isoformat(timespec='seconds')}, "
                 f"before the board was last saved "
                 f"{board_mtime.isoformat(timespec='seconds')}. Regenerate it; "
                 f"stamping cannot make it describe this board.")
-    file_mtime = datetime.datetime.fromtimestamp(path.stat().st_mtime)
+    file_mtime = datetime.datetime.fromtimestamp(path.stat().st_mtime, utc)
     if file_mtime < board_mtime - datetime.timedelta(seconds=1):
         return (f"{path.name} was last written {file_mtime.isoformat(timespec='seconds')}, "
                 f"before the board at {board_mtime.isoformat(timespec='seconds')}. "
@@ -116,12 +120,12 @@ def classify(reports: pathlib.Path, board: pathlib.Path) -> dict[str, str]:
         if path.suffix.lower() not in {".json", ".md"}:
             continue
         record = provenance.get(path.name)
-        if not record:
+        if not isinstance(record, dict):
             verdicts[path.name] = "unknown"
             continue
-        matches = record.get("board_sha256") == current["board_sha256"]
-        if "schematic_sha256" in current and "schematic_sha256" in record:
-            matches = matches and record["schematic_sha256"] == current["schematic_sha256"]
+        matches = all(record.get(key) == digest for key, digest in current.items())
+        if matches and "report_sha256" in record:
+            matches = sha256(path) == record["report_sha256"]
         verdicts[path.name] = "fresh" if matches else "stale"
     return verdicts
 
@@ -183,9 +187,11 @@ def main() -> int:
         if refusals:
             print("Refusing to stamp:\n  " + "\n  ".join(refusals), file=sys.stderr)
             return 2
+        hashes = source_hashes(board)
         for name in args.report:
             provenance[name] = {
-                **source_hashes(board),
+                **hashes,
+                "report_sha256": sha256(reports / name),
                 "board": board.name,
                 "generated_utc": stamped_at,
                 "generator": args.generator,

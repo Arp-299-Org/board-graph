@@ -29,7 +29,7 @@ import zipfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from kicad_sexp import copper_layers, parse  # noqa: E402
 
-KICAD_CLI = pathlib.Path(__file__).resolve().parents[1] / 'tools/kicad/invoke_kicad_cli.py'
+KICAD_CLI = pathlib.Path(__file__).resolve().parents[1] / "tools" / "kicad" / "invoke_kicad_cli.py"
 
 # Every layer the archive holds besides copper, by KiCad's own names, which kicad-cli takes even when a project
 # has renamed a layer (e.g., Edge.Cuts renamed in a legacy library import). Order matters only for readability.
@@ -124,8 +124,7 @@ def fabrication_member_suffixes(extra: list[str] | tuple[str, ...] = ()) -> set[
 
 
 def run(cmd: list[str]) -> None:
-    result = subprocess.run([sys.executable, '-X', 'utf8', *cmd], capture_output=True,
-                            text=True, creationflags=0x08000000 if sys.platform == 'win32' else 0)
+    result = subprocess.run([sys.executable, "-X", "utf8", *cmd], capture_output=True, text=True)
     if result.returncode != 0:
         raise SystemExit(f"{cmd[1:3]} failed:\n{result.stdout}\n{result.stderr}")
 
@@ -138,7 +137,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if not KICAD_CLI.is_file():
-        raise SystemExit(f"kicad-cli not found at {KICAD_CLI}")
+        raise SystemExit(f"KiCad CLI launcher not found at {KICAD_CLI}")
     board = args.board.resolve()
     try:
         copper = board_copper(board)

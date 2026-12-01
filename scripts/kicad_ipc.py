@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import hashlib
 import json
 import math
@@ -21,9 +22,11 @@ import time
 import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+for path in (HERE, HERE.parent / "tools" / "kicad"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
+import kicad_install  # noqa: E402
 import kicad_rules_geom as rg  # noqa: E402
 import tool_paths  # noqa: E402
 
@@ -74,6 +77,20 @@ def invoke_kicad_cli_path() -> pathlib.Path:
     return INVOKE_KICAD_CLI
 
 
+@functools.lru_cache(maxsize=None)
+def _cli_version(cli_path: pathlib.Path) -> str:
+    if cli_path == INVOKE_KICAD_CLI:
+        cli_path = kicad_install.KICAD_CLI
+    elif cli_path.suffix == ".py":
+        # Alternate Python launchers do not identify the binary they wrap.
+        return "unknown"
+    try:
+        result = subprocess.run([str(cli_path), "--version"], capture_output=True, text=True, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
 def cached_drc_report(
     project_dir: pathlib.Path,
     board_name: str,
@@ -84,8 +101,12 @@ def cached_drc_report(
 ) -> dict:
     """Run `kicad-cli pcb drc --refill-zones` or return a cached JSON report keyed by inputs SHA-256."""
     project_dir = pathlib.Path(project_dir)
+    version = _cli_version(pathlib.Path(cli_path))
+    drc_flags = ("--format", "json", "--severity-all", "--refill-zones")
+    schema_tag = "drc-report-v2"
     hasher = hashlib.sha256()
     hasher.update(f"{cli_path}\0{board_name}\0".encode("utf-8"))
+    hasher.update(json.dumps((version, drc_flags, schema_tag)).encode("utf-8") + b"\0")
     for suffix in (".kicad_pro", ".kicad_dru"):
         src = project_dir / f"{board_name}{suffix}"
         hasher.update(suffix.encode("ascii") + b"\0")
@@ -119,19 +140,7 @@ def cached_drc_report(
         pcb.write_text(pcb_text, encoding="utf-8")
         out = tmp_dir / "drc.json"
         done = subprocess.run(
-            [
-                sys.executable,
-                str(cli_path),
-                "pcb",
-                "drc",
-                "--format",
-                "json",
-                "--severity-all",
-                "--refill-zones",
-                "--output",
-                str(out),
-                str(pcb),
-            ],
+            [sys.executable, str(cli_path), "pcb", "drc", *drc_flags, "--output", str(out), str(pcb)],
             capture_output=True,
             text=True,
             check=False,

@@ -6,21 +6,29 @@ on:
     paths:
       - "docker/**"
       - "tools/kicad/kicad_install.py"
+      - "tools/kicad/render_board_views.py"
+      - "scripts/board_sync_pcb.py"
       - "scripts/editor_step_kicad.py"
       - "scripts/kicad_edit.py"
       - "scripts/kicad_render_look.py"
       - "scripts/kicad_lay.py"
       - "scripts/kicad_ipc.py"
+      - "scripts/kicad_runner.py"
+      - "scripts/kicad-ipc-requirements.txt"
       - ".github/workflows/linux-kicad-smoke.yml"
   pull_request:
     paths:
       - "docker/**"
       - "tools/kicad/kicad_install.py"
+      - "tools/kicad/render_board_views.py"
+      - "scripts/board_sync_pcb.py"
       - "scripts/editor_step_kicad.py"
       - "scripts/kicad_edit.py"
       - "scripts/kicad_render_look.py"
       - "scripts/kicad_lay.py"
       - "scripts/kicad_ipc.py"
+      - "scripts/kicad_runner.py"
+      - "scripts/kicad-ipc-requirements.txt"
       - ".github/workflows/linux-kicad-smoke.yml"
   workflow_dispatch:
 

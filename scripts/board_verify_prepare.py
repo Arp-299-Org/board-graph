@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run verification checks, refresh exclusions, and stamp every report against the current board hash."""
+"""Run verification checks, refresh exclusions, and stamp reports against current design sources."""
 from __future__ import annotations
 
 import argparse
@@ -47,6 +47,7 @@ def _stamp_folder(folder: pathlib.Path, names: list[str], board_path: pathlib.Pa
             raise ValueError(reason)
         provenance[name] = {
             **hashes,
+            "report_sha256": kicad_report_freshness.sha256(report),
             "board": board_path.name,
             "generated_utc": stamped_at,
             "generator": generator,

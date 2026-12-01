@@ -118,7 +118,7 @@
       "stage": "requirements",
       "label": "Constraints",
       "who": "agent",
-      "task": "Review the circuit, datasheets and actual firmware interface settings, where the board runs firmware, against the electrical contract and the decisions. Justify spacing, return paths, the timing of each bus the board carries, decoupling and power widths; separate source-backed requirements from local choices. Define the first routing batch: its nets, routing mode (`ipc` for clean open channels/buses, `hybrid` for mixed, `interactive` for dense Push-and-Shove), and stop.",
+      "task": "Review the circuit, datasheets and actual firmware interface settings, where the board runs firmware, against the electrical contract and the decisions. Justify spacing, return paths, the timing of each bus the board carries, decoupling and power widths; separate source-backed requirements from local choices. Define the nets and stop for the first routing batch in Mode: ipc.",
       "pass_when": "Every rule in the electrical contract is current for this revision, and the first routing batch is defined with nets, routing mode and stop.",
       "docs": [
         "board/ELECTRICAL_AUDIT_CONTRACT.md",
@@ -211,6 +211,7 @@
         "board/example.kicad_dru"
       ],
       "action": "erc",
+      "pass_check": "erc",
       "outcomes": {
         "pass": "bom",
         "returned": [
@@ -231,6 +232,9 @@
     {
       "id": "bom",
       "approval_view": "purchasing",
+      "requires_current": [
+        "schematic"
+      ],
       "approval_files": [
         "board/example.kicad_sch",
         "board/exports/example-bom.csv"
@@ -302,6 +306,10 @@
     },
     {
       "id": "placement",
+      "requires_current": [
+        "models",
+        "footprints"
+      ],
       "approval_files": [
         "board/owner_placement.json",
         "board/SPACE.md"
@@ -489,8 +497,8 @@
       "stage": "package",
       "label": "Quote",
       "who": "owner",
-      "task": "Refresh stock for the final BOM. Obtain the assembler's quotes at each service level it offers for the same board, quantity and assembly scope, at each quantity the owner names, itemized as PCB fabrication, components, setup and stencil, feeder loading, minimum quantities and attrition, SMT assembly, through-hole or hand assembly, special inspection or processes, sourcing or consignment, and shipping and taxes, including any factory-soldered through-hole parts. Show total delivered cost and the incremental cost of fuller assembly. Run docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md on the final files; its rows on hand-soldered joints are checked first at the Footprints card and by CI on every board change, and are read again here. The owner chooses assembly scope and quantity.",
-      "pass_when": "Stock is current for the final BOM; the quotes are itemized; the checklist passes with direct evidence; the owner has chosen assembly scope and quantity.",
+      "task": "Refresh stock for the final BOM. Obtain the assembler's quotes at each service level it offers for the same board, quantity and assembly scope, at each quantity the owner names, itemized as PCB fabrication, components, setup and stencil, feeder loading, minimum quantities and attrition, SMT assembly, through-hole or hand assembly, special inspection or processes, sourcing or consignment, and shipping and taxes, including any factory-soldered through-hole parts. Show total delivered cost and the incremental cost of fuller assembly. Review the hand-soldered joint evidence from Footprints and CI when pricing assembly. The owner chooses assembly scope and quantity. Sign off G1 to G12 and the full order checklist at Order, after Package and Orientation preview pass.",
+      "pass_when": "Stock is current for the final BOM, the quotes are itemized, and the owner has chosen assembly scope and quantity.",
       "docs": [
         "docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md",
         "board/DECISIONS.md"
@@ -549,11 +557,8 @@
       "stage": "package",
       "label": "Orientation preview",
       "who": "owner",
-      "task": "Gate G11: the owner looks at the assembler's placement preview for every polarized or orientation-sensitive part and writes the result in board/DECISIONS.md with the date.",
-      "pass_when": "The owner has written the preview result for every polarized part in DECISIONS with the date.",
-      "docs": [
-        "board/DECISIONS.md"
-      ],
+      "task": "For gate G11, the owner reviews the assembler's placement preview for every polarized or orientation-sensitive part from the exact sealed archive. Record the dated results on this Orientation preview card and cite the supplier preview images for that archive.",
+      "pass_when": "The owner's Orientation preview record gives the dated result for every polarized or orientation-sensitive part and binds the supplier preview evidence to the sealed archive SHA-256.",
       "owns": [],
       "action": null,
       "outcomes": {
@@ -580,8 +585,8 @@
       "stage": "order",
       "label": "Order",
       "who": "owner",
-      "task": "Present the exact files, quantity, total cost, manual work and known tradeoffs. List what the owner buys apart from the factory order, set against the parts on hand recorded in board/DECISIONS.md: modules, displays, cables and enclosure hardware the board needs, and the bench items to have before the boards arrive: a power source with current limiting, cables, and loads and measurement equipment for the first-article tests. Recheck the exact BOM's availability after the quote. Place the order only with the owner's explicit authorization.",
-      "pass_when": "The owner authorized; the order number, quantity, cost and supplier confirmation are recorded.",
+      "task": "After Package and Orientation preview pass, sign off gates G1 to G12 and docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md with direct evidence for the sealed archive and its supplier preview. Present the exact files, quantity, total cost, manual work and known tradeoffs. List what the owner buys apart from the factory order, set against the parts on hand recorded in board/DECISIONS.md: modules, displays, cables and enclosure hardware the board needs, and the bench items to have before the boards arrive: a power source with current limiting, cables, and loads and measurement equipment for the first-article tests. Recheck the exact BOM's availability after the quote. Place the order only with the owner's explicit authorization.",
+      "pass_when": "G1 to G12 and the order checklist are signed off for the sealed archive. The owner authorized the order, and the order number, quantity, cost and supplier confirmation are recorded.",
       "docs": [
         "docs/BOARD_ORDER_COMMON_SENSE_CHECKLIST.md",
         "board/ORDER_PACKAGE_CONTRACT.md",

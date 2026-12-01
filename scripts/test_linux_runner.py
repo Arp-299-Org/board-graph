@@ -29,6 +29,7 @@ import editor_step_kicad  # noqa: E402
 import benchmark_report  # noqa: E402
 import board_heal  # noqa: E402
 import kicad_install  # noqa: E402
+import kicad_ipc  # noqa: E402
 import routing_run  # noqa: E402
 
 
@@ -69,6 +70,53 @@ class EditorStepKicadLinuxTests(unittest.TestCase):
                 self.assertTrue(editor_step_kicad.is_locked(board))
                 editor_step_kicad.lock(board, False)
                 self.assertFalse(editor_step_kicad.is_locked(board))
+
+
+class DrcCacheTests(unittest.TestCase):
+    def test_cli_version_probes_the_launcher_binary_once_and_handles_errors(self):
+        kicad_ipc._cli_version.cache_clear()
+        self.addCleanup(kicad_ipc._cli_version.cache_clear)
+        launcher = kicad_ipc.invoke_kicad_cli_path()
+        executable = pathlib.Path("kicad-cli-nightly")
+        with (
+            mock.patch.object(kicad_install, "KICAD_CLI", executable),
+            mock.patch.object(kicad_ipc.subprocess, "run", return_value=SimpleNamespace(stdout="10.99.0\n")) as probe,
+        ):
+            self.assertEqual(kicad_ipc._cli_version(launcher), "10.99.0")
+            self.assertEqual(kicad_ipc._cli_version(launcher), "10.99.0")
+            probe.assert_called_once_with([str(executable), "--version"], capture_output=True, text=True, check=True, timeout=10)
+            probe.side_effect = FileNotFoundError
+            self.assertEqual(kicad_ipc._cli_version(pathlib.Path("missing-cli")), "unknown")
+
+    def test_cached_drc_report_separates_versions_at_the_same_cli_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            cache_dir = root / "cache"
+            cli_path = kicad_ipc.invoke_kicad_cli_path()
+            report = {"violations": [], "unconnected_items": []}
+
+            def write_report(command, **_kwargs):
+                self.assertEqual(command[:2], [sys.executable, str(cli_path)])
+                output = pathlib.Path(command[command.index("--output") + 1])
+                output.write_text(json.dumps(report), encoding="utf-8")
+
+            with (
+                mock.patch.object(kicad_ipc, "_cli_version", return_value="10.99.0-first") as version,
+                mock.patch.object(kicad_ipc.subprocess, "run", side_effect=write_report) as drc,
+            ):
+                args = (root, "demo", "(kicad_pcb)", cli_path)
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                first_keys = {entry.name for entry in cache_dir.glob("*.json")}
+                self.assertEqual(len(first_keys), 1)
+
+                version.return_value = "10.99.0-second"
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+                second_keys = {entry.name for entry in cache_dir.glob("*.json")}
+                self.assertEqual(len(second_keys - first_keys), 1)
+                self.assertEqual(kicad_ipc.cached_drc_report(*args, cache_dir=cache_dir), report)
+
+            self.assertEqual(version.call_args_list, [mock.call(cli_path)] * 3)
+            self.assertEqual(drc.call_count, 2)
 
 
 class RoutingLinuxTests(unittest.TestCase):

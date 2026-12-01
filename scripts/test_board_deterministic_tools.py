@@ -69,6 +69,20 @@ class DeterministicToolsTests(unittest.TestCase):
         ):
             self.assertEqual(board_graph_cli.SUBCOMMANDS[cmd], script)
 
+    def test_starter_graph_uses_a_package_bound_orientation_preview_record(self) -> None:
+        graph = board_graph.Graph(SCRIPTS_DIR.parent / "tools" / "board_graph.json")
+        preview = graph.nodes["orientation_preview"]
+        self.assertNotIn("board/DECISIONS.md", preview.get("docs", []))
+        self.assertEqual(preview["approval_source"], "sealed_package")
+        self.assertEqual(preview["presentation"], "assembler_preview")
+        self.assertIn("package", preview["requires_current"])
+
+    def test_starter_graph_checks_schematic_bom_and_placement_prerequisites(self) -> None:
+        graph = board_graph.Graph(SCRIPTS_DIR.parent / "tools" / "board_graph.json")
+        self.assertEqual(graph.nodes["schematic"]["pass_check"], "erc")
+        self.assertEqual(graph.nodes["bom"]["requires_current"], ["schematic"])
+        self.assertEqual(graph.nodes["placement"]["requires_current"], ["models", "footprints"])
+
     def test_part_fetch_writes_valid_pre_schematic_listings_and_parts_json(self) -> None:
         sample = {
             "data": {
@@ -457,6 +471,66 @@ class DeterministicToolsTests(unittest.TestCase):
         snap = board_placement_snapshot.extract_placement(k11)
         self.assertEqual(snap["parts"], {"J1": {"x": 117.0, "y": 125.2, "rotation": 90.0, "side": "front"}})
 
+    def test_stale_stamp_compares_offset_dates_to_board_mtime(self) -> None:
+        board = self.root / "demo.kicad_pcb"
+        board.write_text("(kicad_pcb)\n", encoding="utf-8")
+        board_time = datetime.datetime(2026, 11, 27, 12, tzinfo=datetime.timezone.utc).timestamp()
+        os.utime(board, (board_time, board_time))
+        report = self.root / "drc.json"
+        for date, stale in (("2026-11-27T17:29:59+05:30", True), ("2026-11-27T05:00:01-07:00", False)):
+            with self.subTest(date=date):
+                report.write_text(json.dumps({"date": date}), encoding="utf-8")
+                os.utime(report, (board_time + 10, board_time + 10))
+                reason = kicad_report_freshness.refuse_stale_stamp(report, board)
+                if stale:
+                    self.assertIn("says it was generated", reason)
+                else:
+                    self.assertIsNone(reason)
+
+    def test_cli_report_stamp_detects_missing_or_changed_inputs_and_changed_report(self) -> None:
+        board = self.root / "demo.kicad_pcb"
+        sources = {
+            "board_sha256": (board, b"(kicad_pcb)"),
+            "schematic_sha256": (board.with_suffix(".kicad_sch"), b"(kicad_sch)"),
+            "dru_sha256": (board.with_suffix(".kicad_dru"), b"(version 1)"),
+            "project_sha256": (board.with_suffix(".kicad_pro"), b"{}"),
+        }
+        for path, content in sources.values():
+            path.write_bytes(content)
+        reports = self.root / "reports"
+        reports.mkdir()
+        report = reports / "drc.json"
+        report.write_bytes(b'{"violations": []}')
+        argv = ["kicad_report_freshness.py", "stamp", "--board", str(board), "--reports", str(reports),
+                "--report", report.name]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(kicad_report_freshness.main(), 0)
+
+        provenance = kicad_report_freshness.load_provenance(reports)
+        record = provenance[report.name]
+        self.assertEqual(record["report_sha256"], kicad_report_freshness.sha256(report))
+        self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "fresh"})
+        for key, (path, content) in sources.items():
+            with self.subTest(input=key):
+                self.assertEqual(record[key], kicad_report_freshness.sha256(path))
+                path.write_bytes(content + b"\n")
+                self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
+                path.write_bytes(content)
+                incomplete = dict(record)
+                del incomplete[key]
+                kicad_report_freshness.save_provenance(reports, {report.name: incomplete})
+                self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
+                kicad_report_freshness.save_provenance(reports, provenance)
+
+        kicad_report_freshness.save_provenance(reports, {report.name: {}})
+        self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
+        kicad_report_freshness.save_provenance(reports, provenance)
+        report.write_bytes(b'{"violations": ["changed"]}')
+        self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "stale"})
+        del record["report_sha256"]
+        kicad_report_freshness.save_provenance(reports, provenance)
+        self.assertEqual(kicad_report_freshness.classify(reports, board), {report.name: "fresh"})
+
     def test_verify_prepare_stamps_checks_and_exclusions_fresh(self) -> None:
         board = self.root / "board" / "b.kicad_pcb"
         board.parent.mkdir(parents=True)
@@ -470,6 +544,11 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertEqual(res["stamped_checks"], ["summary.json", "summary.md"])
         self.assertEqual(kicad_report_freshness.classify(checks_dir, board), {"summary.json": "fresh", "summary.md": "fresh"})
         self.assertEqual(kicad_report_freshness.classify(excl.parent, board)[excl.name], "fresh")
+        for report in (checks_dir / "summary.json", checks_dir / "summary.md", excl):
+            record = kicad_report_freshness.load_provenance(report.parent)[report.name]
+            self.assertEqual(record["report_sha256"], kicad_report_freshness.sha256(report))
+            report.write_bytes(report.read_bytes() + b"\n")
+            self.assertEqual(kicad_report_freshness.classify(report.parent, board)[report.name], "stale")
 
     def test_kicad_preset_make_step_and_datasheet_render(self) -> None:
         written = board_kicad_preset.write_kicad_presets(self.root, "demo", "jlcpcb-2layer")
