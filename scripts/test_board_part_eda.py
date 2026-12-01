@@ -285,6 +285,97 @@ class PartEdaTests(unittest.TestCase):
                     self.assertIn("rendered=1p", output.getvalue())
                     self.assertIn(board_part_eda.format_part(imported), output.getvalue())
 
+    def test_negative_z_step_is_kept_and_aligned_from_wrl_including_rotation_and_fallbacks(self):
+        def make_box_step(xs, ys, zs) -> bytes:
+            pts = [(x, y, z) for x in xs for y in ys for z in zs]
+            lines = ["ISO-10303-21;", "HEADER;", "ENDSEC;", "DATA;"]
+            for i, (x, y, z) in enumerate(pts, 1):
+                lines.append(f"#{i} = CARTESIAN_POINT('p{i}', ({x}, {y}, {z}));")
+            for i in range(1, len(pts) + 1):
+                lines.append(f"#{100 + i} = VERTEX_POINT('v{i}', #{i});")
+            lines += ["ENDSEC;", "END-ISO-10303-21;"]
+            return ("\n".join(lines) + "\n").encode("utf-8")
+
+        def make_box_wrl(xs, ys, zs) -> bytes:
+            pts = [f"{x / 2.54:.6f} {y / 2.54:.6f} {z / 2.54:.6f}" for x in xs for y in ys for z in zs]
+            return f"#VRML V2.0 utf8\nShape {{ geometry IndexedFaceSet {{ coord Coordinate {{ point [ {', '.join(pts)} ] }} }} }}\n".encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            # 1. Recessed -Z STEP (C3000212-like) aligned from WRL
+            step = d / "rj45.step"
+            wrl = d / "rj45.wrl"
+            step.write_bytes(make_box_step((-8.8, 8.8), (-6.675, 6.675), (-11.55, 0.0)))
+            wrl.write_bytes(make_box_wrl((-8.8, 8.8), (-12.875, 0.175), (-2.7, 8.65)))
+            fp = d / "rj45.kicad_mod"
+            fp.write_text(
+                '(footprint "rj45" (layer "F.Cu")\n'
+                '  (model "/tmp/rj45.wrl"\n'
+                '    (offset\n      (xyz 0 0 0)\n    )\n'
+                '    (scale\n      (xyz 1 1 1)\n    )\n'
+                '    (rotate\n      (xyz 0 0 0)\n    )\n'
+                '  )\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            fp_text, chosen, status, height, offset, san, warns = board_part_eda._prepare_footprint(fp, d)
+            self.assertEqual(chosen, step)
+            self.assertEqual(status, "ok")
+            self.assertEqual(height, 8.75)
+            self.assertEqual(offset, [0.0, -6.35, 8.75])
+            self.assertEqual(warns, [])
+            self.assertTrue(any("aligned STEP 3D model offset" in s for s in san))
+            parsed_model = kicad_sexp.child(kicad_sexp.parse(fp_text), "model")
+            self.assertEqual(kicad_sexp.child(parsed_model, "offset"), ["offset", ["xyz", "0", "-6.35", "8.75"]])
+
+            # 2. Rotated footprint (rotate Z=180, C165948-like): offset must be in post-rotation space
+            step_rot = d / "usbc.step"
+            wrl_rot = d / "usbc.wrl"
+            step_rot.write_bytes(make_box_step((-4.47, 4.47), (-5.3, 2.6), (-0.85, 3.251)))
+            wrl_rot.write_bytes(make_box_wrl((-4.47, 4.47), (-5.05, 2.85), (-0.85, 3.251)))
+            fp_rot = d / "usbc.kicad_mod"
+            fp_rot.write_text(
+                '(footprint "usbc" (layer "F.Cu")\n'
+                '  (model "/tmp/usbc.wrl" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 180)))\n'
+                ')\n',
+                encoding="utf-8",
+            )
+            _, chosen_r, status_r, height_r, offset_r, _, warns_r = board_part_eda._prepare_footprint(fp_rot, d)
+            self.assertEqual(chosen_r, step_rot)
+            self.assertEqual(status_r, "ok")
+            self.assertEqual(height_r, 3.25)
+            self.assertEqual(offset_r, [0.0, -0.25, 0.0])
+            self.assertEqual(warns_r, [])
+
+            # 3. Span mismatch between STEP and WRL: keep STEP, do not apply bogus offset, emit warning
+            wrl_bad = d / "mismatch.wrl"
+            step_bad = d / "mismatch.step"
+            step_bad.write_bytes(make_box_step((-10, 10), (-2, 2), (0, 5)))
+            wrl_bad.write_bytes(make_box_wrl((-2, 2), (-10, 10), (0, 5)))
+            chosen_m, status_m, _, offset_m, changed_m, warns_m = board_part_eda._validate_and_align_model(
+                step_bad, models_dir=d, reference="mismatch.wrl", existing_offset=(0.0, 0.0, 0.0)
+            )
+            self.assertEqual(chosen_m, step_bad)
+            self.assertEqual(status_m, "ok")
+            self.assertFalse(changed_m)
+            self.assertEqual(offset_m, (0.0, 0.0, 0.0))
+            self.assertTrue(any("bounding boxes differ" in w for w in warns_m))
+
+            # 4. Truly flat STEP is still rejected; -Z STEP with no WRL is kept with warning
+            flat = d / "flat.step"
+            flat.write_bytes(FLAT_STEP)
+            chosen_f, status_f, _, _, _, _ = board_part_eda._validate_and_align_model(flat)
+            self.assertIsNone(chosen_f)
+            self.assertEqual(status_f, "rejected_flat_or_unmeasurable")
+
+            neg_only = d / "neg_only.step"
+            neg_only.write_bytes(make_box_step((-5, 5), (-5, 5), (-4, 0)))
+            chosen_n, status_n, height_n, _, _, warns_n = board_part_eda._validate_and_align_model(neg_only)
+            self.assertEqual(chosen_n, neg_only)
+            self.assertEqual(status_n, "ok")
+            self.assertEqual(height_n, 0.0)
+            self.assertTrue(any("without WRL alignment" in w for w in warns_n))
+
 
 if __name__ == "__main__":
     unittest.main()

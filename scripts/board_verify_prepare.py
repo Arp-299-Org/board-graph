@@ -6,10 +6,12 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -29,14 +31,23 @@ TOOL_ROOT = tool_paths.TOOL_ROOT
 ROOT = tool_paths.project_root()
 
 
-def _refresh_exclusions(exclusions_path: pathlib.Path) -> None:
-    """Ensure exclusions JSON exists and has a current mtime so stamping succeeds cleanly."""
+def _refresh_exclusions(exclusions_path: pathlib.Path, board_path: pathlib.Path | None = None) -> None:
+    """Ensure exclusions JSON exists and has a current mtime without rewriting unchanged bytes."""
     if exclusions_path.is_file():
-        data = json.loads(exclusions_path.read_text(encoding="utf-8"))
-    else:
-        data = {"accepted_warning_refs": []}
+        json.loads(exclusions_path.read_text(encoding="utf-8"))
+        if board_path is not None and board_path.is_file():
+            board_mtime = board_path.stat().st_mtime
+            if exclusions_path.stat().st_mtime < board_mtime:
+                now = max(time.time(), board_mtime)
+                os.utime(exclusions_path, (now, now))
+        else:
+            os.utime(exclusions_path, None)
+        return
     exclusions_path.parent.mkdir(parents=True, exist_ok=True)
-    exclusions_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    exclusions_path.write_text('{"accepted_warning_refs": []}\n', encoding="utf-8")
+    if board_path is not None and board_path.is_file() and exclusions_path.stat().st_mtime < board_path.stat().st_mtime:
+        now = max(time.time(), board_path.stat().st_mtime)
+        os.utime(exclusions_path, (now, now))
 
 
 def _stamp_folder(folder: pathlib.Path, names: list[str], board_path: pathlib.Path, generator: str, stamped_at: str, *, extra_hashes: dict[str, str] | None = None) -> list[str]:
@@ -75,7 +86,7 @@ def stamp_verification_outputs(
         raise ValueError(f"missing board file: {board_path}")
     if not checks_dir.is_dir():
         raise ValueError(f"missing checks folder: {checks_dir}")
-    _refresh_exclusions(exclusions_path)
+    _refresh_exclusions(exclusions_path, board_path)
     report_names = sorted(
         p.name
         for p in checks_dir.iterdir()

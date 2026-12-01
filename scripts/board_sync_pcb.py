@@ -622,6 +622,7 @@ def sync_pcb(
         bom_target: pathlib.Path | None = None
         if export_bom:
             bom_target = desc.path("bom_export").resolve()
+            bom_target.parent.mkdir(parents=True, exist_ok=True)
             bom_stage = stage if bom_target.parent == pcb.parent else pathlib.Path(stack.enter_context(
                 tempfile.TemporaryDirectory(prefix=".sync-pcb-", dir=bom_target.parent)))
             staged_bom = bom_stage / bom_target.name
