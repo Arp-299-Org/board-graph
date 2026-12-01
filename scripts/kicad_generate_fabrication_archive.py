@@ -92,17 +92,32 @@ def board_copper(board: pathlib.Path) -> list[str]:
     return copper
 
 
+def _declared_layers(parsed: list) -> set[str]:
+    """Layer names and display aliases enabled in the board's top-level (layers ...) table."""
+    declared: set[str] = set()
+    for item in parsed[1:]:
+        if isinstance(item, list) and item and item[0] == "layers":
+            for entry in item[1:]:
+                if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], str):
+                    declared.add(entry[1])
+                    if len(entry) >= 4 and isinstance(entry[3], str):
+                        declared.add(entry[3])
+    return declared
+
+
 def board_extra_layers(board: pathlib.Path) -> list[str]:
-    """Optional fabrication drawing/comment layers populated on the saved board (beyond standard copper/mask/silk/paste/Edge.Cuts)."""
+    """Optional fabrication drawing/comment layers enabled in (layers ...) and populated on the saved board."""
     parsed = parse(pathlib.Path(board).read_text(encoding="utf-8"))
+    declared = _declared_layers(parsed)
     used: set[str] = set()
     for item in parsed[1:]:
         if isinstance(item, list) and item and item[0] not in _BOARD_HEADER_TAGS:
             _collect_used_layers(item, used)
+    # kicad-cli pcb export gerbers skips any optional layer absent from the board's (layers ...) table.
     return [
         layer
         for layer, (aliases, _suffix) in OPTIONAL_USER_LAYERS.items()
-        if any(alias in used for alias in aliases)
+        if any(alias in declared for alias in aliases) and any(alias in used for alias in aliases)
     ]
 
 

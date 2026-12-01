@@ -132,31 +132,41 @@ class CopperLayerTests(unittest.TestCase):
 
     def test_extra_user_comments_layer_detection_and_suffixes(self):
         base = board_text(0)
+        with_cmts_declared = base.replace(
+            '(25 "Edge.Cuts" user "Multi-Layer")',
+            '(25 "Edge.Cuts" user "Multi-Layer")\n  (40 "Cmts.User" user "User.Comments")',
+        )
         with tempfile.TemporaryDirectory() as folder:
             root = pathlib.Path(folder)
             plain = root / "plain.kicad_pcb"
-            plain.write_text(base.replace(
-                '(25 "Edge.Cuts" user "Multi-Layer")',
-                '(25 "Edge.Cuts" user "Multi-Layer")\n  (40 "Cmts.User" user)',
-            ), encoding="utf-8")
+            plain.write_text(with_cmts_declared, encoding="utf-8")
             self.assertEqual(fabrication.board_extra_layers(plain), [])
 
             hidden_prop = root / "hidden.kicad_pcb"
-            hidden_prop.write_text(base.replace(
+            hidden_prop.write_text(with_cmts_declared.replace(
                 '(pad "1" smd rect',
                 '(property "Note" "x" (layer "Cmts.User") (effects (hide yes))) (pad "1" smd rect',
             ), encoding="utf-8")
             self.assertEqual(fabrication.board_extra_layers(hidden_prop), [])
 
+            # Stock footprints (e.g. MountingHole_3.2mm_M3) may carry Cmts.User graphics on boards whose
+            # (layers ...) table omits Cmts.User; kicad-cli does not emit a Gerber for disabled layers.
+            disabled_cmts = root / "disabled_cmts.kicad_pcb"
+            disabled_cmts.write_text(base.replace(
+                '(pad "1" smd rect',
+                '(fp_circle (center 0 0) (end 3.2 0) (stroke (width 0.15) (type solid)) (fill no) (layer "Cmts.User")) (pad "1" smd rect',
+            ), encoding="utf-8")
+            self.assertEqual(fabrication.board_extra_layers(disabled_cmts), [])
+
             top_cmts = root / "top_cmts.kicad_pcb"
-            top_cmts.write_text(base.replace(
+            top_cmts.write_text(with_cmts_declared.replace(
                 '(segment ',
                 '(gr_rect (start 1 1) (end 8 8) (stroke (width 0.1) (type default)) (fill no) (layer "Cmts.User"))\n (segment ',
             ), encoding="utf-8")
             self.assertEqual(fabrication.board_extra_layers(top_cmts), ["Cmts.User"])
 
             fp_cmts = root / "fp_cmts.kicad_pcb"
-            fp_cmts.write_text(base.replace(
+            fp_cmts.write_text(with_cmts_declared.replace(
                 '(pad "1" smd rect',
                 '(fp_line (start 0 0) (end 2 2) (layer "User.Comments")) (pad "1" smd rect',
             ), encoding="utf-8")
