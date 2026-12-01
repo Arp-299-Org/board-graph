@@ -3243,7 +3243,7 @@ class ViewTests(unittest.TestCase):
 
     def test_the_graph_names_views_that_exist(self):
         named = {node.get("unchanged_pass") for node in Graph().data["nodes"] if node.get("unchanged_pass")}
-        self.assertEqual(named, {"placement", "copper_and_silk"})
+        self.assertEqual(named, {"placement", "copper_and_silk", "models", "footprints"})
         self.assertEqual(named - set(board_graph_actions.VIEWS), set())
 
     def test_kicad10_first_save_normalizations_preserve_placement_and_purchasing_views(self):

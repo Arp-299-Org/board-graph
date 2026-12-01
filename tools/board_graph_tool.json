@@ -103,7 +103,7 @@
     "scripts/test_board_copper_origin.py": "82ce5bf88a2bada9b57125076defeaa6f875ea54d429716603c97d1dcd21f660",
     "scripts/test_board_description.py": "af5af1bdb89966401dec037275d914e185907c66c71d6f4496f6d1d060a6f8b3",
     "scripts/test_board_deterministic_tools.py": "2498f61740cb8ec33c5c8f822deb9a410612762f5320b77d29429a435b7403b7",
-    "scripts/test_board_graph.py": "60748170beb705a5d60b4d529c307746be0cf8cf34a98d9b04dcbb56ebaa3385",
+    "scripts/test_board_graph.py": "1191255430e5bcb12785a54cce2d30ada28ed2eddfe6818b4c3e4116e5c7f8cc",
     "scripts/test_board_graph_codex.py": "1b1fd24d26159e341c30a025d5c9ecd2c1e19cce561d335e762e5940d676138a",
     "scripts/test_board_graph_e2e.py": "033cbbea822f8c3c606184e7447af8dc872d89087db0c583c9170b37e0732d5d",
     "scripts/test_board_graph_hub.py": "e0526d0c8222c2968c26b44faa7da35bfd365452457fac93ea382df40db125b3",
