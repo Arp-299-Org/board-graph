@@ -183,8 +183,8 @@ def main() -> int:
         import board_sync_models  # noqa: E402
         import render_board_views  # noqa: E402
         stripped = out_dir / "stripped.kicad_pcb"
-        if not render_board_views.strip_zones(pcb, stripped) or not stripped.is_file():
-            raise SystemExit("render_board_views.strip_zones failed")
+        if render_board_views.strip_zones(pcb, stripped):
+            raise SystemExit("render_board_views.strip_zones should return False on a 0-zone board")
         board_sync_models.apply_models_pure_python(stripped, [{"ref": "R1", "model_path": "${KIPRJMOD}/models/R0603.step"}])
         if "R0603.step" not in stripped.read_text(encoding="utf-8"):
             raise SystemExit("board_sync_models.apply_models_pure_python did not attach model")
