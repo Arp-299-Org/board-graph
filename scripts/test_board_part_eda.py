@@ -91,6 +91,8 @@ class PartEdaTests(unittest.TestCase):
         self.model_suffixes = (".wrl", ".step")
 
     def _fake_export(self, command, **kwargs):
+        if "upgrade" in command:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         code = command[2].split("=")[1]
         output = pathlib.Path(command[4])
         self.assertEqual(command, ["easyeda", "--full", f"--lcsc_id={code}", "--output", str(output), "--overwrite"])
@@ -118,7 +120,8 @@ class PartEdaTests(unittest.TestCase):
                 mock.patch.object(board_part_eda.subprocess, "run", side_effect=self._fake_export) as run:
             result = board_part_eda.fetch_eda_parts(codes, self.desc, **kwargs)
         which.assert_called_once_with("easyeda2kicad")
-        self.assertEqual(run.call_count, len(codes))
+        easyeda_calls = [call for call in run.call_args_list if call.args and call.args[0] and call.args[0][0] == "easyeda"]
+        self.assertEqual(len(easyeda_calls), len(codes))
         return result
 
     def _read(self, path):
@@ -212,7 +215,9 @@ class PartEdaTests(unittest.TestCase):
 
         # Second-part failure must leave project completely untouched (first part not published).
         def fail_second(command, **kwargs):
-            if SECOND_CODE in command[2]:
+            if "upgrade" in command:
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            if len(command) > 2 and SECOND_CODE in command[2]:
                 return subprocess.CompletedProcess(command, 1, stdout="", stderr="boom")
             return self._fake_export(command, **kwargs)
 

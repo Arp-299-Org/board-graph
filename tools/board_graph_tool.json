@@ -117,7 +117,7 @@
     "scripts/test_board_graph_view.py": "1a36601d414f8df4b49dcfe2d95ff0ee4ef27ddd3673a6604a79919b3fbe3ed7",
     "scripts/test_board_heal.py": "ec5cf71802a9304ed27791b34dfbb16e14d9f84a4ac2d7764ee8aec5b26bcec4",
     "scripts/test_board_manual_joints.py": "1c5b515e2ef9ce425bb279d8ada5dffdd351aea588d4e9834923fcd101c3a44a",
-    "scripts/test_board_part_eda.py": "72d2ca1e6f6b12333497fd675c125c171e16bbeef41343e5c8b62a51c7fe4ec3",
+    "scripts/test_board_part_eda.py": "7986ad8ff1b767449fabdf0f4f4b3e80f4cf948af22e3555c89245f52fde8093",
     "scripts/test_board_runner_status.py": "68ca53cab2b4c71624064fa6682918c0adc23f819cd7b770ccad9a61d1d190d4",
     "scripts/test_board_space.py": "9ec4d179085b20350366c35e78c371cbf144880f7594df4c816a22fbe68be1ab",
     "scripts/test_boards.py": "8c6d3950680a1107eeb8ecacc89677ea9cda6068279e38d64430cbca40413e4f",

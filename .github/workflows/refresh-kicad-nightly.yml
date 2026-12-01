@@ -159,6 +159,15 @@ jobs:
           echo "digest_ref=${DIGEST_REF}" >> "$GITHUB_OUTPUT"
           echo "Promoted verified image: ${DIGEST_REF}"
 
+      - name: Close resolved nightly regression issue
+        if: success() && steps.meta.outputs.changed == 'true'
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          EXISTING_ISSUE="$(gh issue list --label kicad-nightly-regression --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue close "$EXISTING_ISSUE" --comment "Resolved by verified promotion \`${{ steps.promote.outputs.digest_ref }}\` (${RUN_URL})."
+          fi
+
       - name: Open or update pin-bump PR
         if: success() && steps.meta.outputs.changed == 'true' && (github.event_name != 'workflow_dispatch' || inputs.open_pr == true)
         run: |
@@ -190,9 +199,4 @@ jobs:
             gh pr edit "$EXISTING_PR" --title "chore: pin verified KiCad nightly (${{ steps.meta.outputs.dpkg }})" --body "$(printf '%b' "$PR_BODY")"
           else
             gh pr create --base main --head "$BRANCH" --title "chore: pin verified KiCad nightly (${{ steps.meta.outputs.dpkg }})" --body "$(printf '%b' "$PR_BODY")"
-          fi
-
-          EXISTING_ISSUE="$(gh issue list --label kicad-nightly-regression --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$EXISTING_ISSUE" ]; then
-            gh issue close "$EXISTING_ISSUE" --comment "Resolved by verified promotion \`${{ steps.promote.outputs.digest_ref }}\` (${RUN_URL})."
           fi
