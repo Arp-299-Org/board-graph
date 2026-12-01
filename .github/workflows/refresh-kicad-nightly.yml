@@ -154,7 +154,12 @@ jobs:
           docker tag board-graph-kicad-nightly-base:candidate "${GHCR_IMAGE}:verified"
           docker push "${GHCR_IMAGE}:${IMMUTABLE_TAG}"
           docker push "${GHCR_IMAGE}:verified"
-          DIGEST_REF="$(docker inspect --format='{{index .RepoDigests 0}}' "${GHCR_IMAGE}:${IMMUTABLE_TAG}")"
+          DIGEST_REF="$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${GHCR_IMAGE}:${IMMUTABLE_TAG}" | grep "^${GHCR_IMAGE}@" | head -n 1)"
+          if [ -z "$DIGEST_REF" ]; then
+            echo "Failed to resolve ${GHCR_IMAGE}@sha256 digest from RepoDigests" >&2
+            docker inspect --format='{{json .RepoDigests}}' "${GHCR_IMAGE}:${IMMUTABLE_TAG}" >&2
+            exit 1
+          fi
           echo "tag=${IMMUTABLE_TAG}" >> "$GITHUB_OUTPUT"
           echo "digest_ref=${DIGEST_REF}" >> "$GITHUB_OUTPUT"
           echo "Promoted verified image: ${DIGEST_REF}"
