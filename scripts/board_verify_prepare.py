@@ -6,6 +6,7 @@ import argparse
 import datetime
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -85,10 +86,46 @@ def stamp_verification_outputs(
     }
 
 
+def _reuse_board_checks(desc: board_description.Description, checks_dir: pathlib.Path, board_path: pathlib.Path) -> bool:
+    """Reuse fresh passing `board_checks` reports when their checked board & schematic hashes match."""
+    src_dir = desc.path("reports").resolve() / "board_checks"
+    report_file = src_dir / "board_checks.json"
+    if not report_file.is_file() or not (src_dir / "summary.json").is_file():
+        return False
+    try:
+        data = json.loads(report_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if data.get("findings"):
+        return False
+    scope = data.get("checked_scope")
+    if not isinstance(scope, dict):
+        return False
+    hashes = kicad_report_freshness.source_hashes(board_path)
+    pcb_key = f"file:{desc.rel('pcb')}"
+    sch_key = f"file:{desc.rel('schematic')}"
+    if scope.get(pcb_key) != hashes.get("board_sha256"):
+        return False
+    if hashes.get("schematic_sha256") and scope.get(sch_key) != hashes.get("schematic_sha256"):
+        return False
+    checks_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for item in sorted(src_dir.iterdir()):
+        if (
+            item.is_file()
+            and item.name not in ("board_checks.json", kicad_report_freshness.PROVENANCE_NAME)
+            and item.suffix.lower() in (".json", ".md")
+        ):
+            shutil.copyfile(item, checks_dir / item.name)
+            copied += 1
+    return copied > 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=pathlib.Path, help="Checks folder (default <reports>/verification/checks)")
     parser.add_argument("--skip-validate", action="store_true", help="Only stamp existing check reports and exclusions")
+    parser.add_argument("--force-validate", action="store_true", help="Run validate_board.py even if board_checks is fresh")
     parser.add_argument("--json", action="store_true", help="Print JSON summary")
     board_description.add_argument(parser)
     args = parser.parse_args(argv)
@@ -99,12 +136,16 @@ def main(argv: list[str] | None = None) -> int:
     exclusions_path = desc.path("drc_exclusions").resolve()
 
     validate_rc = 0
+    reused_board_checks = False
     if not args.skip_validate:
-        cmd = [sys.executable, "-B", str(TOOL_ROOT / "scripts" / "validate_board.py"), "--out", str(checks_dir)]
-        if args.board_description:
-            cmd += ["--board-description", str(args.board_description)]
-        done = subprocess.run(cmd, cwd=str(ROOT), check=False)
-        validate_rc = done.returncode
+        if not args.force_validate and _reuse_board_checks(desc, checks_dir, board_path):
+            reused_board_checks = True
+        else:
+            cmd = [sys.executable, "-B", str(TOOL_ROOT / "scripts" / "validate_board.py"), "--out", str(checks_dir)]
+            if args.board_description:
+                cmd += ["--board-description", str(args.board_description)]
+            done = subprocess.run(cmd, cwd=str(ROOT), check=False)
+            validate_rc = done.returncode
 
     try:
         stamped = stamp_verification_outputs(checks_dir, exclusions_path, board_path)
@@ -113,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     fresh = board_graph_actions.freshness(ROOT)
-    result = {**stamped, "validate_exit": validate_rc, "freshness_findings": fresh["findings"]}
+    result = {**stamped, "validate_exit": validate_rc, "reused_board_checks": reused_board_checks, "freshness_findings": fresh["findings"]}
     if args.json:
         print(json.dumps(result, indent=2))
     else:

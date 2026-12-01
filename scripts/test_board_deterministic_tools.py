@@ -726,6 +726,37 @@ class DeterministicToolsTests(unittest.TestCase):
         self.assertIn("3d_top.png", called)
         self.assertNotIn("front_no_pour.png", called)
 
+    def test_verify_prepare_reuses_fresh_board_checks_when_hashes_match(self) -> None:
+        bdir = self.root / "board"
+        bdir.mkdir(parents=True)
+        pcb = bdir / "demo.kicad_pcb"
+        sch = bdir / "demo.kicad_sch"
+        pcb.write_text("(kicad_pcb (version 20260306))\n", encoding="utf-8")
+        sch.write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
+        desc = types.SimpleNamespace(
+            path=lambda k: {"reports": bdir / "reports", "pcb": pcb, "schematic": sch}[k],
+            rel=lambda k: {"pcb": "board/demo.kicad_pcb", "schematic": "board/demo.kicad_sch"}[k],
+        )
+        hashes = kicad_report_freshness.source_hashes(pcb)
+        bc_dir = bdir / "reports" / "board_checks"
+        bc_dir.mkdir(parents=True)
+        (bc_dir / "summary.json").write_text('{"pass": true}\n', encoding="utf-8")
+        (bc_dir / "drc.json").write_text('{"violations": []}\n', encoding="utf-8")
+        (bc_dir / "board_checks.json").write_text(json.dumps({
+            "findings": [],
+            "checked_scope": {
+                f"file:{desc.rel('pcb')}": hashes["board_sha256"],
+                f"file:{desc.rel('schematic')}": hashes["schematic_sha256"],
+            },
+        }), encoding="utf-8")
+        checks_dir = bdir / "reports" / "verification" / "checks"
+        self.assertTrue(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+        self.assertTrue((checks_dir / "summary.json").is_file())
+        self.assertTrue((checks_dir / "drc.json").is_file())
+
+        pcb.write_text("(kicad_pcb (version 20260306) (net 1 \"A\"))\n", encoding="utf-8")
+        self.assertFalse(board_verify_prepare._reuse_board_checks(desc, checks_dir, pcb))
+
 
 if __name__ == "__main__":
     unittest.main()
