@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse, concurrent.futures, json, os, pathlib, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+import kicad_lib
 UA = {"User-Agent": "Mozilla/5.0 (compatible; simple-parts/1.0)"}
 DK_URL = "https://api.digikey.com/products/v4/search/keyword"
 CATS = {
@@ -173,20 +176,27 @@ def _ok_candidate(row: dict, spec: dict) -> bool:
 def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[dict], list[str], float]:
     t0 = time.monotonic()
     def one(spec: dict) -> dict:
+        cspec = spec.get("_cspec")
         if spec.get("module"):
             n = str(spec["module"])
-            return {"mpn": n, "manufacturer": n, "supplier": "module", "sku": n, "assembly": "module", "stock": 1, "unit_price_usd": 0.0, "description": str(spec.get("role") or "")}
+            return {"mpn": n, "manufacturer": n, "supplier": "module", "sku": n, "assembly": "module", "stock": 1, "unit_price_usd": 0.0, "description": str(spec.get("role") or ""), "footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom"}
         if spec.get("mpn"):
             rows = dk_search(str(spec["mpn"]), min_stock=int(spec.get("min_stock", 1)), limit=5)
             pick = next((r for r in rows if r["mpn"].upper() == str(spec["mpn"]).upper()), rows[0] if rows else None)
             if not pick:
                 raise ValueError(f"MPN not in stock on DigiKey: {spec['mpn']}")
+            hyd = kicad_lib.hydrate_part(pick, cspec)
         else:
-            rows = dk_search(str(spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10)), sort=str(spec.get("sort") or "stock"), limit=10)
+            rows = dk_search(str(spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10)), sort=str(spec.get("sort") or "stock"), limit=20)
             rows = [r for r in rows if _ok_candidate(r, spec)]
             if not rows:
                 raise ValueError(f"0 matching in-stock DigiKey hits for {spec}")
-            pick = rows[0]
+            scored = [(kicad_lib.hydrate_part(r, cspec), r) for r in rows]
+            hyd, pick = max(scored, key=lambda x: (x[0]["tier"], x[1]["stock"], -x[1]["unit_price_usd"]))
+        pick["footprint"] = hyd["footprint"]
+        pick["model_3d"] = hyd["model_3d"]
+        pick["pin_map"] = hyd["pin_map"]
+        pick["hydration"] = hyd["hydration"]
         pick["datasheet"] = try_download_pdf(pick["datasheet_url"], project_dir / "datasheets", pick["mpn"])
         return pick
 
@@ -281,17 +291,17 @@ def spec_to_digikey(spec: dict) -> dict:
 
 def resolve_circuit(project_dir: pathlib.Path) -> tuple[list[dict], list[str], float]:
     circuit = json.loads((project_dir / "circuit.json").read_text(encoding="utf-8"))
-    groups: dict[str, tuple[dict, list[str]]] = {}
+    groups: dict[str, tuple[dict, dict, list[str]]] = {}
     for ref, spec in (circuit.get("parts") or {}).items():
         dk = spec_to_digikey(spec)
         key = json.dumps(dk, sort_keys=True)
-        groups.setdefault(key, (dk, []))[1].append(ref)
-    unique = [dk for dk, _ in groups.values()]
+        groups.setdefault(key, (dk, spec, []))[2].append(ref)
+    unique = [{**dk, "_cspec": cspec} for dk, cspec, _ in groups.values()]
     added, errors, dt = resolve_specs(project_dir, unique)
     pj = project_dir / "parts.json"
     data = json.loads(pj.read_text(encoding="utf-8"))
     if not errors and len(added) == len(groups):
-        for item, (_, refs) in zip(added, groups.values()):
+        for item, (_, _, refs) in zip(added, groups.values()):
             if item["mpn"] in data["parts"]:
                 data["parts"][item["mpn"]]["refs"] = sorted(refs)
                 data["parts"][item["mpn"]]["qty"] = len(refs)
@@ -347,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd in ("resolve", "resolve-circuit"):
         added, errors, dt = resolve_circuit(args.project) if args.cmd == "resolve-circuit" else resolve_specs(args.project, json.loads(sys.stdin.read()))
         for item in added:
-            print(f"OK  {item['mpn']} ({item['supplier']} {item['sku']}, {item['assembly']}, stk={item['stock']}, ${item['unit_price_usd']:.2f})")
+            print(f"OK  {item['mpn']} ({item['supplier']} {item['sku']}, {item['assembly']}, stk={item['stock']}, ${item['unit_price_usd']:.2f}, hyd={item.get('hydration')}, fp={item.get('footprint') or 'custom'})")
         for err in errors:
             print(f"ERR {err}", file=sys.stderr)
         print(f"DET_SEC={dt:.2f}")

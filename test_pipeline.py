@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import kicad_lib
 import parts
 import pipeline
 import sim
@@ -166,6 +167,50 @@ class SimplePipelineTests(unittest.TestCase):
 
         self.assertFalse(parts._ok_candidate({"parameters": {"Number of Positions": "24", "Number of Rows": "2"}}, h1))
         self.assertTrue(parts._ok_candidate({"parameters": {"Number of Positions": "24", "Number of Rows": "1"}}, h1))
+
+    def test_kicad_lib_hydration_and_candidate_ranking(self) -> None:
+        fp_dir = self.proj / "_kicad_fp"
+        m_dir = self.proj / "_kicad_3d"
+        for rel, body, has_step in (
+            ("Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod", '(pad "1" smd roundrect) (pad "2" smd roundrect)', True),
+            ("Diode_SMD.pretty/D_SMA.kicad_mod", '(pad "1" smd roundrect) (pad "2" smd roundrect)', True),
+            ("Connector_Audio.pretty/Jack_3.5mm_CUI_SJ1-3533NG_Horizontal.kicad_mod", '(pad "T" thru_hole) (pad "R" thru_hole) (pad "S" thru_hole)', False),
+            ("Connector_Audio.pretty/Jack_3.5mm_CUI_SJ1-3523N_Horizontal.kicad_mod", '(pad "T" thru_hole) (pad "R" thru_hole) (pad "S" thru_hole)', True),
+        ):
+            p = fp_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+            if has_step:
+                sp = m_dir / f"{p.parent.stem}.3dshapes" / f"{p.stem}.step"
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text("STEP", encoding="utf-8")
+
+        idx = kicad_lib.KiCadIndex(fp_dir, m_dir)
+        d_hyd = kicad_lib.hydrate_part({"mpn": "SS14", "package": "DO-214AC, SMA", "assembly": "smt"}, {"type": "diode", "pins": {"A": "IN", "K": "OUT"}}, idx)
+        self.assertEqual(d_hyd["hydration"], "stock_full")
+        self.assertEqual(d_hyd["pin_map"], {"A": "2", "K": "1"})
+
+        j_fp = kicad_lib.hydrate_part({"mpn": "SJ1-3533NG", "package": "", "assembly": "tht"}, {"type": "jack_3_5", "pins": {"Tip": "L", "Ring": "R", "Sleeve": "GND"}}, idx)
+        self.assertEqual(j_fp["hydration"], "stock_fp")
+        self.assertIsNone(j_fp["model_3d"])
+        self.assertEqual(j_fp["pin_map"], {"Tip": "T", "Ring": "R", "Sleeve": "S"})
+
+        j_full = kicad_lib.hydrate_part({"mpn": "SJ1-3523N", "package": "", "assembly": "tht"}, {"type": "jack_3_5", "pins": {"Tip": "L", "Ring": "R", "Sleeve": "GND"}}, idx)
+        self.assertEqual(j_full["hydration"], "stock_full")
+        self.assertIsNotNone(j_full["model_3d"])
+
+        # Ranking: Tier 3 (stock=500) must beat Tier 2 (stock=10000) and Tier 0 (stock=50000)
+        candidates = [
+            {"mpn": "UNKNOWN-JACK", "supplier": "DigiKey", "sku": "U-ND", "manufacturer": "X", "stock": 50000, "unit_price_usd": 0.5, "assembly": "tht", "package": "", "description": "", "datasheet_url": "", "parameters": {}},
+            {"mpn": "SJ1-3533NG", "supplier": "DigiKey", "sku": "3533-ND", "manufacturer": "CUI", "stock": 10000, "unit_price_usd": 0.8, "assembly": "tht", "package": "", "description": "", "datasheet_url": "", "parameters": {}},
+            {"mpn": "SJ1-3523N", "supplier": "DigiKey", "sku": "3523-ND", "manufacturer": "CUI", "stock": 500, "unit_price_usd": 0.9, "assembly": "tht", "package": "", "description": "", "datasheet_url": "", "parameters": {}},
+        ]
+        with mock.patch.object(kicad_lib, "index", return_value=idx), mock.patch.object(parts, "dk_search", return_value=candidates), mock.patch.object(parts, "try_download_pdf", return_value=None):
+            added, errors, _ = parts.resolve_specs(self.proj, [{"cat": "audio_jack", "q": "3.5mm stereo", "_cspec": {"type": "jack_3_5", "pins": {"Tip": "L", "Ring": "R", "Sleeve": "GND"}}}])
+        self.assertEqual(errors, [])
+        self.assertEqual(added[0]["mpn"], "SJ1-3523N")
+        self.assertEqual(added[0]["hydration"], "stock_full")
+        self.assertEqual(added[0]["pin_map"], {"Tip": "T", "Ring": "R", "Sleeve": "S"})
 
 
 if __name__ == "__main__":
