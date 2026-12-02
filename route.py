@@ -122,12 +122,11 @@ class GridRouter:
             rv = 0.60 + self.clr + 0.05
             self._mark_box(via_blk, vx - rv, vy - rv, vx + rv, vy + rv, 1)
 
-        # Explicitly unblock cur_net's own pad centers so fine-pitch entry/exit always works
+        # Unblock cur_net's own pad copper so fine-pitch pads (SOIC-8/TSSOP-20) can always exit cleanly
         for p in self.pads:
             if p.net == cur_net:
-                gx, gy = self._gp(p.x, p.y)
                 for lay in p.layers:
-                    blocked[lay][gy * nx + gx] = 0
+                    self._mark_box(blocked[lay], p.xmin, p.ymin, p.xmax, p.ymax, 0)
         return blocked, via_blk
 
     def _astar(self, starts: list[tuple[int, int, int]], goals: set[tuple[int, int, int]], blocked: list[bytearray], via_blk: bytearray) -> list[tuple[int, int, int]] | None:
