@@ -493,6 +493,7 @@ def auto_place(
 
     placed: dict[str, dict] = {}
     boxes: list[tuple[str, float, float, float, float]] = []
+    gap_scale = 1.0
     for _step in range(40):
         placed = {}
         boxes = _hole_boxes(W, H, holes, hole_bbox)
@@ -518,7 +519,7 @@ def auto_place(
             placed[it["ref"]] = {"x": x, "y": y, "rot": rot, "w": round(box[2] - box[0], 2), "h": round(box[3] - box[1], 2), "fp": it["fp_ref"], "_auto": [x, y, rot]}
             boxes.append((it["ref"], *box))
 
-        # 2. Interior net-affinity pass
+        # 2. Interior net-affinity pass (2.5mm fanout channel around active ICs/headers, 1.2mm around passives)
         remaining = list(interior_items)
         placed_centers: dict[str, tuple[float, float, set[str]]] = {
             r: ((b[1] + b[3]) / 2.0, (b[2] + b[4]) / 2.0, by_ref[r]["nets"])
@@ -534,7 +535,8 @@ def auto_place(
             nbrs = [(cx, cy) for cx, cy, cn in placed_centers.values() if it["nets"] & cn]
             tx = sum(p[0] for p in nbrs) / len(nbrs) if nbrs else W * 0.5
             ty = sum(p[1] for p in nbrs) / len(nbrs) if nbrs else H * 0.5
-            res = _place_interior(it, tx, ty, W, H, boxes, gap=0.5)
+            igap = (2.5 if it["type"] in _ACTIVE_TYPES else 1.2) * gap_scale
+            res = _place_interior(it, tx, ty, W, H, boxes, gap=igap)
             if not res:
                 failed.append(it["ref"])
                 break
@@ -546,6 +548,9 @@ def auto_place(
         if not failed:
             break
         if fixed_w and fixed_h:
+            if gap_scale > 0.5:
+                gap_scale = 0.4
+                continue
             raise ValueError(f"auto_place: cannot fit {failed} inside fixed {W}x{H}mm board without courtyard overlap")
         if not fixed_w and (fixed_h or W <= H):
             W += 5.0
