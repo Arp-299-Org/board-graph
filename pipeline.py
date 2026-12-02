@@ -21,8 +21,9 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parent
 SCRIPTS = REPO_ROOT / "scripts"
 KICAD_TOOLS = REPO_ROOT / "tools" / "kicad"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
+for _p in (REPO_ROOT, SCRIPTS):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 # ---------------------------------------------------------------------------
 # 1. The stages (the state variable simply increments 0 -> 1 -> 2 -> 3 -> 4 -> 5)
@@ -39,7 +40,8 @@ STAGES = [
 STATE_FILE = "state.txt"
 LOG_FILE = "pipeline.log"
 DRAFT_DIR = "_draft"
-SAVED_FOLDERS = ("board", "hardware", "docs")
+SAVED_FOLDERS = ("board", "hardware", "docs", "datasheets")
+SAVED_FILES = ("parts.json",)
 
 # Named files inside a project folder (all paths relative to the project or draft root).
 def project_files(root: pathlib.Path, board_name: str = "rj45_breakout") -> dict[str, pathlib.Path]:
@@ -105,18 +107,26 @@ def save_as_draft(project_dir: pathlib.Path) -> pathlib.Path:
         src = project_dir / folder
         if src.is_dir():
             shutil.copytree(src, draft / folder)
+    for fname in SAVED_FILES:
+        src = project_dir / fname
+        if src.is_file():
+            shutil.copy2(src, draft / fname)
     return draft
 
 
 def accept_draft(project_dir: pathlib.Path, draft: pathlib.Path) -> None:
     """Draft passed verification: overwrite saved files with the draft and delete the draft."""
-    for folder in ("board", "hardware"):
+    for folder in ("board", "hardware", "datasheets"):
         src = draft / folder
         dst = project_dir / folder
         if src.is_dir():
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.copytree(src, dst)
+    for fname in SAVED_FILES:
+        src = draft / fname
+        if src.is_file():
+            shutil.copy2(src, project_dir / fname)
     shutil.rmtree(draft, ignore_errors=True)
 
 
@@ -327,11 +337,11 @@ def do_stage(
     if stage == "parts":
         prompt = (
             f"Stage 1 (parts) in {draft}.\n"
-            "Read docs/PRODUCT_TRUTH.md and board/DECISIONS.md.\n"
-            f"1. Use `{py} {TOOL_ROOT / 'parts.py'} search <query> --source digikey|mouser` to pick in-stock parts for PCBWay.\n"
-            f"2. Use `{py} {TOOL_ROOT / 'parts.py'} libs <query>` to find exact KiCad Lib:Symbol and Lib:Footprint names.\n"
-            f"3. Run `{py} {TOOL_ROOT / 'parts.py'} add {draft} <SKU> --source digikey|mouser --sym <Lib:Sym> --fp <Lib:Fp> --height <mm>` for each part.\n"
-            "Do not run git commands."
+            "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
+            f"1. Use `{py} {REPO_ROOT / 'parts.py'} search <query> --source digikey|mouser` to pick in-stock parts for PCBWay.\n"
+            f"2. Use `{py} {REPO_ROOT / 'parts.py'} libs <query>` to find exact KiCad Lib:Symbol and Lib:Footprint names.\n"
+            f"3. Run `{py} {REPO_ROOT / 'parts.py'} add {draft} <SKU> --source digikey|mouser --sym <Lib:Sym> --fp <Lib:Fp> --height <mm>` for each part.\n"
+            "Note: `parts.py add` enforces live stock, real PDF datasheet, and a real .step 3D model matching --height. Do not run git commands."
         )
         session.say(prompt)
 
@@ -474,6 +484,7 @@ def run_pipeline(
     project_dir: pathlib.Path,
     *,
     max_retries: int = 3,
+    stop_after: str | None = None,
     do_fn=do_stage,
     check_fn=check_stage,
 ) -> int:
@@ -528,6 +539,9 @@ def run_pipeline(
         state += 1
         write_state(project_dir, state)
         log_event(project_dir, f"SAVED stage {stage} ({time.monotonic() - stage_start:.1f}s) -> next state={state} ({STAGES[state]})")
+        if stop_after and stage == stop_after:
+            log_event(project_dir, f"STOPPED after stage {stage} as requested ({time.monotonic() - t_start:.1f}s)")
+            return 0
 
     log_event(project_dir, f"DONE all stages passed in {time.monotonic() - t_start:.1f}s")
     return 0
@@ -537,8 +551,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=pathlib.Path, help="Project directory")
     parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries per stage")
+    parser.add_argument("--stop-after", choices=STAGES[:-1], default=None, help="Stop after saving this stage")
     args = parser.parse_args(argv)
-    return run_pipeline(args.project, max_retries=args.max_retries)
+    return run_pipeline(args.project, max_retries=args.max_retries, stop_after=args.stop_after)
 
 
 if __name__ == "__main__":
