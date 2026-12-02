@@ -406,6 +406,58 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["failed_nets"], [])
 
+    def test_pass1_pass2_subtractive_invariants(self) -> None:
+        # 1. R-notation & numeric normalization
+        self.assertEqual(parts._norm_r("4k7"), "4.7 kOhms")
+        self.assertEqual(parts._norm_r("4R7"), "4.7 Ohms")
+        self.assertEqual(parts._norm_r("2M2"), "2.2 MOhms")
+        self.assertEqual(parts._norm_r("1000"), "1 kOhms")
+        self.assertEqual(parts._num_val("1,000V"), 1000.0)
+        self.assertAlmostEqual(parts._num_val("10μF"), 1e-5)
+
+        # 2. Numeric sorting before [:12] slice in match_parametric_filters
+        fvs = [{"ValueId": str(i), "ValueName": f"{v}V"} for i, v in enumerate((1000, 800, 630, 500, 450, 400, 350, 250, 200, 160, 100, 63, 50, 35, 25))]
+        pfs = parts.match_parametric_filters([{"ParameterId": 1, "ParameterName": "Voltage - Rated", "FilterValues": fvs}], {"Voltage - Rated": ">=25V"})
+        picked_ids = {x["Id"] for x in pfs[0]["FilterValues"]}
+        self.assertIn("14", picked_ids)  # 25V kept!
+        self.assertIn("12", picked_ids)  # 50V kept!
+
+        # 3. Word boundaries: "Small Signal" DO-35 is THT, not SMA/smt; 28-SOIC != 8-SOIC; 0.100W != 2.54mm pitch
+        d = parts.parse_mouser_product({
+            "ManufacturerPartNumber": "1N4148", "AvailabilityInStock": "5000",
+            "Category": "Small Signal Switching Diodes", "Description": "100V DO-35 Axial 0.100W",
+            "ProductAttributes": [], "PriceBreaks": [],
+        })
+        self.assertEqual((d["assembly"], d["package"]), ("tht", "DO-35"))
+        self.assertNotIn("Pitch - Mating", d["parameters"])
+        self.assertEqual(parts._extract_pkg("28-SOIC"), "")
+        self.assertEqual(parts._extract_pkg("SOT-23-6"), "")
+
+        # 4. Strict _ok_candidate: rejects 0603 for 0805, 16V for 25V, MagJack for rj45, Dual Row for 1-row
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "package": "0603", "assembly": "smt", "description": "10k 0603"}, {}, {"type": "resistor", "pkg": "0805"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "package": "0805", "assembly": "smt", "description": "0.1uF 16V X7R 0805"}, {}, {"type": "cap_cer", "pkg": "0805", "v": 25}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "package": "", "assembly": "smt", "description": "RJ45 10/100 Magnetic PoE"}, {}, {"type": "rj45"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "package": "", "assembly": "tht", "description": "24 Pos Dual Row Header"}, {"cat": "header", "params": {"Number of Rows": "1"}}, {"type": "header"}))
+
+        # 5. kicad_lib root invariants: pin_map=None -> tier=0, no cspec pkg hallucination, board_slug(_draft)
+        fp_dir = self.proj / "_kicad_fp2"
+        for rel, body in (
+            ("Package_TO_SOT_SMD.pretty/SOT-223-3_TabPin2.kicad_mod", '(pad "1" smd) (pad "2" smd) (pad "3" smd)'),
+            ("Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod", '(pad "1" smd) (pad "2" smd)'),
+            ("Connector_PinSocket_2.54mm.pretty/PinSocket_2x08_P2.54mm_Vertical_SMD.kicad_mod", '(pad "1" smd)'),
+        ):
+            p = fp_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        idx = kicad_lib.KiCadIndex(fp_dir, None)
+        ldo_h = kicad_lib.hydrate_part({"mpn": "AMS1117", "package": "SOT-223", "assembly": "smt"}, {"type": "ldo", "pins": {"IN": "V9", "OUT": "V3", "GND": "GND"}}, idx)
+        self.assertEqual((ldo_h["tier"], ldo_h["footprint"], ldo_h["hydration"]), (0, None, "custom"))
+        no_pkg = kicad_lib.hydrate_part({"mpn": "R_UNKNOWN", "package": "", "assembly": "smt"}, {"type": "resistor", "pkg": "0805", "pins": {"1": "A", "2": "B"}}, idx)
+        self.assertIsNone(no_pkg["footprint"])
+        sock = kicad_lib.hydrate_part({"mpn": "S2X8", "package": "", "assembly": "smt", "description": "Female Socket", "parameters": {"Pitch - Mating": "2.54mm", "Number of Positions": "16", "Number of Rows": "2"}}, {"type": "header", "positions": 16, "rows": 2, "pins": {"1": "A"}}, idx)
+        self.assertEqual(sock["footprint"], "Connector_PinSocket_2.54mm:PinSocket_2x08_P2.54mm_Vertical_SMD")
+        self.assertEqual(kicad_lib.board_slug(self.proj / "_draft"), self.proj.name)
+
 
 if __name__ == "__main__":
     unittest.main()
