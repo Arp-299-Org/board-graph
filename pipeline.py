@@ -341,6 +341,26 @@ def run_pipeline(
     project_dir = project_dir.resolve()
     t_start = time.monotonic()
     run_full = (do_fn is do_design and check_fn is check_design) if full is None else full
+    pid_file = project_dir / "pipeline.pid"
+    pid_file.write_text(str(os.getpid()) + "\n", encoding="utf-8")
+    try:
+        return _run_pipeline_body(project_dir, t_start, max_retries=max_retries, use_sim=use_sim, supplier=supplier, speculative=speculative, run_full=run_full, do_fn=do_fn, check_fn=check_fn)
+    finally:
+        pid_file.unlink(missing_ok=True)
+
+
+def _run_pipeline_body(
+    project_dir: pathlib.Path,
+    t_start: float,
+    *,
+    max_retries: int,
+    use_sim: bool,
+    supplier: str | None,
+    speculative: bool,
+    run_full: bool,
+    do_fn,
+    check_fn,
+) -> int:
     log_event(project_dir, f"START project={project_dir.name} sim={'on' if use_sim else 'off'}")
 
     draft = save_as_draft(project_dir)

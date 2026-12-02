@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Minimal, zero-stale observability dashboard: OS process truth + hash/lineage-verified circuit truth."""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import http.server
+import json
+import mimetypes
+import os
+import pathlib
+import sys
+import urllib.parse
+import zipfile
+
+REPO = pathlib.Path(__file__).resolve().parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+import kicad_lib
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _mtime(p: pathlib.Path | None) -> float:
+    return p.stat().st_mtime if p and p.is_file() else 0.0
+
+
+def _read_json(p: pathlib.Path) -> dict | None:
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _read_csv_rows(p: pathlib.Path) -> tuple[list[str], list[list[str]]]:
+    if not p.is_file():
+        return [], []
+    with p.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    return (rows[0], rows[1:]) if rows else ([], [])
+
+
+def _drc_summary(p: pathlib.Path) -> dict | None:
+    data = _read_json(p)
+    if not data:
+        return None
+    unconn = len(data.get("unconnected_items") or [])
+    errs, warns = [], 0
+    for v in data.get("violations") or []:
+        vt, sev = str(v.get("type") or ""), str(v.get("severity") or "")
+        if vt in ("unconnected_items", "unconnected"):
+            continue
+        if sev == "error" or vt in kicad_lib.HARD_DRC_TYPES:
+            errs.append(f"{vt}: {v.get('description', '')}")
+        else:
+            warns += 1
+    return {"unconnected": unconn, "errors": errs, "warnings": warns}
+
+
+def inspect_board(project_dir: pathlib.Path) -> dict:
+    project_dir = project_dir.resolve()
+    # 1. OS Process Truth (never a proxy)
+    pid_file = project_dir / "pipeline.pid"
+    pid, proc_state, started_at = None, "idle", 0.0
+    if pid_file.is_file():
+        try:
+            cand = int(pid_file.read_text(encoding="utf-8").strip())
+            if _pid_alive(cand):
+                pid, proc_state, started_at = cand, "running", _mtime(pid_file)
+        except Exception:
+            pass
+
+    draft_dir = project_dir / "_draft"
+    has_draft = draft_dir.is_dir()
+    root = draft_dir if has_draft else project_dir
+    scope = "DRAFT" if has_draft else "SAVED"
+    rel_prefix = "_draft/" if has_draft else ""
+
+    log_file = project_dir / "pipeline.log"
+    logs: list[str] = []
+    if log_file.is_file():
+        lines = [ln for ln in log_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        logs = list(reversed(lines[-200:]))  # newest-first!
+
+    # 2. Circuit Truth Chain (mathematically freshness-checked from real file mtimes + SHA-256)
+    cj_p = root / "circuit.json"
+    pj_p = root / "parts.json"
+    sr_p = root / "sim_report.json"
+    board_dir = root / "board"
+    pcbs = sorted(board_dir.glob("*.kicad_pcb")) if board_dir.is_dir() else []
+    slug = kicad_lib.board_slug(root)
+    pcb_p = (board_dir / f"{slug}.kicad_pcb") if (board_dir / f"{slug}.kicad_pcb").is_file() else (pcbs[0] if pcbs else None)
+    drc_pre_p = board_dir / "renders" / "drc.json"
+    drc_rt_p = board_dir / "renders" / "drc_routed.json"
+    fab_dir = board_dir / "fab"
+    sums_p = fab_dir / "SHA256SUMS.txt"
+
+    mt_cj, mt_pj, mt_sr, mt_pcb = _mtime(cj_p), _mtime(pj_p), _mtime(sr_p), _mtime(pcb_p)
+    cj = _read_json(cj_p)
+    pj = _read_json(pj_p)
+    sr = _read_json(sr_p)
+
+    # Circuit node
+    if not cj_p.is_file():
+        st_circuit = {"state": "missing", "detail": "no circuit.json"}
+    elif not cj or not cj.get("parts"):
+        st_circuit = {"state": "fail", "detail": "invalid/empty circuit.json"}
+    else:
+        st_circuit = {"state": "verified", "detail": f"{len(cj['parts'])} parts"}
+
+    # Parts node
+    if not pj_p.is_file() or not pj:
+        st_parts = {"state": "missing", "detail": "no parts.json"}
+    elif mt_pj + 0.05 < mt_cj:
+        st_parts = {"state": "stale", "detail": "older than circuit.json"}
+    else:
+        unres = pj.get("unresolved") or []
+        pmap = pj.get("parts") or {}
+        unhyd = [m for m, i in pmap.items() if not i.get("footprint") or not i.get("pin_map")]
+        if unres or unhyd:
+            st_parts = {"state": "fail", "detail": f"{len(unres)} unresolved, {len(unhyd)} unhydrated"}
+        else:
+            st_parts = {"state": "verified", "detail": f"{len(pmap)} MPNs hydrated"}
+
+    # Sim node
+    if not sr_p.is_file() or not sr:
+        st_sim = {"state": "missing", "detail": "no sim_report.json"}
+    elif mt_sr + 0.05 < mt_cj:
+        st_sim = {"state": "stale", "detail": "older than circuit.json"}
+    elif sr.get("skipped"):
+        st_sim = {"state": "skipped", "detail": "skipped"}
+    elif sr.get("ok"):
+        st_sim = {"state": "verified", "detail": f"ok ({sr.get('det_sim_sec', 0)}s)"}
+    else:
+        st_sim = {"state": "fail", "detail": "; ".join(sr.get("fails") or ["failed"])[:80]}
+
+    # PCB node
+    drc_pre = _drc_summary(drc_pre_p)
+    if not pcb_p:
+        st_pcb = {"state": "missing", "detail": "no .kicad_pcb"}
+    elif mt_pcb + 0.05 < max(mt_cj, mt_pj):
+        st_pcb = {"state": "stale", "detail": "older than circuit/parts"}
+    elif not drc_pre:
+        st_pcb = {"state": "pending", "detail": pcb_p.name}
+    elif _mtime(drc_pre_p) + 0.05 < mt_pcb:
+        st_pcb = {"state": "stale", "detail": "drc.json older than .kicad_pcb"}
+    elif drc_pre["errors"]:
+        st_pcb = {"state": "fail", "detail": f"{len(drc_pre['errors'])} DRC errors"}
+    else:
+        st_pcb = {"state": "verified", "detail": f"0 err ({drc_pre['warnings']} warn)"}
+
+    # Route node
+    drc_rt = _drc_summary(drc_rt_p)
+    if not drc_rt:
+        st_route = {"state": "missing", "detail": "not routed"}
+    elif _mtime(drc_rt_p) + 0.05 < mt_pcb:
+        st_route = {"state": "stale", "detail": "older than .kicad_pcb"}
+    elif drc_rt["unconnected"] > 0 or drc_rt["errors"]:
+        st_route = {"state": "fail", "detail": f"unconn={drc_rt['unconnected']} err={len(drc_rt['errors'])}"}
+    else:
+        st_route = {"state": "verified", "detail": f"0 unconn, 0 err"}
+
+    # Fab / Order Truth node (cryptographically verified against live disk bytes!)
+    bom_hdr, bom_rows, cpl_hdr, cpl_rows, zip_members, sha_lines = [], [], [], [], [], []
+    fab_source = "NONE"
+    if not sums_p.is_file():
+        st_fab = {"state": "missing", "detail": "not packaged"}
+    else:
+        mt_fab = _mtime(sums_p)
+        hash_errs = []
+        for ln in sums_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts_ln = ln.strip().split(None, 1)
+            if len(parts_ln) != 2:
+                continue
+            want_sha, fname = parts_ln[0], parts_ln[1].strip()
+            fpath = fab_dir / fname
+            if not fpath.is_file():
+                hash_errs.append(f"missing {fname}")
+            else:
+                got_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                if got_sha != want_sha:
+                    hash_errs.append(f"sha mismatch {fname}")
+                sha_lines.append({"file": fname, "sha256": want_sha[:12], "ok": got_sha == want_sha})
+        boms = sorted(fab_dir.glob("*_BOM.csv"))
+        cpls = sorted(fab_dir.glob("*_CPL.csv"))
+        zips = sorted(fab_dir.glob("*_gerbers.zip"))
+        if boms:
+            bom_hdr, bom_rows = _read_csv_rows(boms[0])
+            fab_source = f"{rel_prefix}board/fab/{boms[0].name}"
+        if cpls:
+            cpl_hdr, cpl_rows = _read_csv_rows(cpls[0])
+        if zips:
+            try:
+                with zipfile.ZipFile(zips[0], "r") as zf:
+                    zip_members = sorted(zf.namelist())
+            except Exception:
+                hash_errs.append("corrupt gerbers.zip")
+        if hash_errs:
+            st_fab = {"state": "fail", "detail": "; ".join(hash_errs)[:80]}
+        elif mt_fab + 0.05 < max(mt_cj, mt_pj, mt_pcb):
+            st_fab = {"state": "stale", "detail": "older than pcb/parts/circuit"}
+        else:
+            st_fab = {"state": "verified", "detail": f"BOM={len(bom_rows)} CPL={len(cpl_rows)} SHA256 OK"}
+
+    # Pre-fab fallback view (explicitly labeled PRE-FAB, never disguised as Order Truth)
+    if not bom_rows and pj and (pj.get("parts") or {}):
+        fab_source = f"PRE-FAB ({rel_prefix}parts.json)"
+        bom_hdr = ["MPN", "Refs", "Supplier", "SKU", "Assembly", "Footprint"]
+        for mpn, info in (pj.get("parts") or {}).items():
+            bom_rows.append([mpn, ", ".join(info.get("refs") or []), info.get("supplier", ""), info.get("sku", ""), info.get("assembly", ""), info.get("footprint") or "custom"])
+
+    # Renders (with mtime_ns so browser only reloads changed images)
+    renders = []
+    rdir = board_dir / "renders"
+    if rdir.is_dir():
+        order = ("routed_3d_top.png", "routed_3d_bottom.png", "routed_2d_top.svg", "3d_top.png", "3d_bottom.png", "3d_iso.png", "2d_top.svg")
+        for fn in order:
+            fp = rdir / fn
+            if fp.is_file() and fp.stat().st_size > 0:
+                renders.append({"name": fn, "rel": f"{rel_prefix}board/renders/{fn}", "v": fp.stat().st_mtime_ns, "stale": fp.stat().st_mtime + 0.05 < mt_pcb})
+
+    # LLM transcripts (newest turn first!)
+    chats = []
+    for cp in sorted(project_dir.glob("chat_*.txt")):
+        txt = cp.read_text(encoding="utf-8", errors="replace").strip()
+        if not txt:
+            continue
+        turns = [t.strip() for t in txt.split("\n=== [") if t.strip()]
+        turns = [("=== [" + t if not t.startswith("=== [") else t) for t in reversed(turns)]
+        chats.append({"file": cp.name, "turns": turns[:12]})
+
+    return {
+        "id": project_dir.name,
+        "path": str(project_dir),
+        "proc": {"state": proc_state, "pid": pid, "started_at": started_at, "scope": scope},
+        "chain": {"circuit": st_circuit, "parts": st_parts, "sim": st_sim, "pcb": st_pcb, "route": st_route, "fab": st_fab},
+        "logs": logs,
+        "order": {"source": fab_source, "bom_hdr": bom_hdr, "bom_rows": bom_rows, "cpl_hdr": cpl_hdr, "cpl_rows": cpl_rows, "gerbers": zip_members, "sha": sha_lines},
+        "renders": renders,
+        "sim_report": sr,
+        "drc": {"pre": drc_pre, "routed": drc_rt},
+        "chats": chats,
+    }
+
+
+def discover_boards(paths: list[pathlib.Path]) -> list[pathlib.Path]:
+    found: list[pathlib.Path] = []
+    seen: set[pathlib.Path] = set()
+    for raw in paths:
+        p = raw.resolve()
+        if not p.is_dir():
+            continue
+        if any((p / f).exists() for f in ("circuit.json", "pipeline.log", "docs/PRODUCT_TRUTH.md", "parts.json")):
+            if p not in seen:
+                found.append(p)
+                seen.add(p)
+        else:
+            for child in sorted(p.iterdir()):
+                if child.is_dir() and not child.name.startswith(".") and any((child / f).exists() for f in ("circuit.json", "pipeline.log", "docs/PRODUCT_TRUTH.md", "parts.json")):
+                    if child not in seen:
+                        found.append(child)
+                        seen.add(child)
+    return found
+
+
+_HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>board-graph live truth</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--bdr:#262b36;--txt:#e6e9ef;--mut:#8b93a7;--ok:#2ecc71;--warn:#f1c40f;--err:#e74c3c;--run:#3498db;--stale:#e67e22}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--bdr);background:#12151b}
+header h1{margin:0;font-size:14px;font-weight:600;letter-spacing:.3px}
+.meta{color:var(--mut);font-size:12px;display:flex;gap:12px;align-items:center}
+.strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;padding:12px 16px;border-bottom:1px solid var(--bdr)}
+.card{background:var(--card);border:1px solid var(--bdr);border-radius:6px;padding:10px;cursor:pointer;transition:border-color .15s}
+.card:hover,.card.sel{border-color:var(--run)}
+.card-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-weight:600}
+.badge{font-size:10px;padding:1px 6px;border-radius:10px;text-transform:uppercase;border:1px solid var(--bdr)}
+.b-running{color:var(--run);border-color:var(--run)}.b-idle{color:var(--mut)}.b-draft{color:var(--warn);border-color:var(--warn)}.b-verified{color:var(--ok);border-color:var(--ok)}.b-stale{color:var(--stale);border-color:var(--stale)}.b-fail{color:var(--err);border-color:var(--err)}
+.dots{display:flex;gap:6px;margin:6px 0;flex-wrap:wrap}
+.dot{font-size:10px;padding:2px 5px;border-radius:4px;background:#1f2430;color:var(--mut)}
+.dot.verified{background:#143022;color:var(--ok)}.dot.fail{background:#34181b;color:var(--err)}.dot.stale{background:#332312;color:var(--stale)}.dot.skipped,.dot.pending{background:#232834;color:var(--warn)}
+.lastlog{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.main{display:grid;grid-template-columns:1fr 1.35fr;gap:12px;padding:12px 16px;height:calc(100vh - 175px);min-height:420px}
+.pane{background:var(--card);border:1px solid var(--bdr);border-radius:6px;display:flex;flex-direction:column;overflow:hidden}
+.pane-hdr{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid var(--bdr);background:#14171e}
+.tabs{display:flex;gap:6px}
+button{background:#1f2430;color:var(--txt);border:1px solid var(--bdr);border-radius:4px;padding:3px 9px;font:inherit;font-size:12px;cursor:pointer}
+button.act{border-color:var(--run);color:var(--run)}
+.body{padding:10px 12px;overflow:auto;flex:1}
+.log-line{padding:2px 0;border-bottom:1px solid #1e222c;font-size:12px;white-space:pre-wrap;word-break:break-word}
+.log-PASS,.log-DONE{color:var(--ok)}.log-FAIL,.log-STOP,.log-ERR{color:var(--err)}
+table{width:100%;border-collapse:collapse;font-size:11.5px;margin-bottom:12px}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid #222733}th{color:var(--mut);position:sticky;top:0;background:var(--card)}
+.rgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+.rcard{border:1px solid var(--bdr);border-radius:5px;padding:6px;background:#101319;cursor:pointer}
+.rcard img{width:100%;height:170px;object-fit:contain;background:#090b0f;display:block;border-radius:3px}
+.rcap{display:flex;justify-content:space-between;font-size:11px;margin-top:4px;color:var(--mut)}
+#lb{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;align-items:center;justify-content:center;flex-direction:column;z-index:99;padding:24px}
+#lb.open{display:flex}#lb img{max-width:92vw;max-height:84vh;object-fit:contain;border:1px solid var(--bdr)}
+#lb .cap{margin-top:10px;color:var(--txt);font-size:13px}
+pre{margin:0 0 10px;padding:8px;background:#101319;border:1px solid var(--bdr);border-radius:4px;white-space:pre-wrap;font-size:11.5px}
+</style></head><body>
+<header><h1>board-graph // live truth (zero-reload)</h1><div class="meta"><span id="poll-st">connecting...</span><button id="pause-btn" onclick="togglePause()">Pause feed</button></div></header>
+<div class="strip" id="strip"></div>
+<div class="main">
+  <div class="pane"><div class="pane-hdr"><strong id="log-title">Process Log (newest first)</strong><span class="meta" id="proc-meta"></span></div><div class="body" id="log-body"></div></div>
+  <div class="pane"><div class="pane-hdr"><div class="tabs"><button id="t-order" class="act" onclick="setTab('order')">Order Truth</button><button id="t-renders" onclick="setTab('renders')">Renders</button><button id="t-drc" onclick="setTab('drc')">DRC &amp; Sim</button><button id="t-chat" onclick="setTab('chat')">LLM Chat</button></div><span class="meta" id="truth-meta"></span></div><div class="body" id="detail-body"></div></div>
+</div>
+<div id="lb" onclick="this.classList.remove('open')"><img id="lb-img"><div class="cap" id="lb-cap"></div></div>
+<script>
+let state=[], selId=null, tab='order', paused=false, lastHash='';
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function togglePause(){paused=!paused;document.getElementById('pause-btn').textContent=paused?'Resume feed':'Pause feed';document.getElementById('pause-btn').classList.toggle('act',paused);}
+function setTab(t){tab=t;['order','renders','drc','chat'].forEach(k=>document.getElementById('t-'+k).classList.toggle('act',k===t));renderDetail(true);}
+function selBoard(id){selId=id;renderStrip();renderDetail(true);}
+function openLb(src,cap){document.getElementById('lb-img').src=src;document.getElementById('lb-cap').textContent=cap;document.getElementById('lb').classList.add('open');}
+function renderStrip(){
+  const el=document.getElementById('strip');
+  el.innerHTML=state.map(b=>{
+    const dots=['circuit','parts','sim','pcb','route','fab'].map(k=>`<span class="dot ${b.chain[k].state}" title="${k}: ${esc(b.chain[k].detail)}">${k}</span>`).join('');
+    const pcls=b.proc.state==='running'?'b-running':'b-idle';
+    const sc=b.proc.scope==='DRAFT'?'<span class="badge b-draft">DRAFT</span>':'';
+    return `<div class="card ${b.id===selId?'sel':''}" onclick="selBoard('${esc(b.id)}')">
+      <div class="card-top"><span>${esc(b.id)}</span><span>${sc} <span class="badge ${pcls}">${b.proc.state}</span></span></div>
+      <div class="dots">${dots}</div>
+      <div class="lastlog">${esc(b.logs[0]||b.chain.fab.detail||b.chain.route.detail||'no events yet')}</div>
+    </div>`;
+  }).join('');
+}
+function renderDetail(force){
+  const b=state.find(x=>x.id===selId)||state[0]; if(!b)return;
+  document.getElementById('log-title').textContent=`${b.id} // Process Log (newest first)`;
+  document.getElementById('proc-meta').textContent=`${b.proc.scope}${b.proc.pid?' · pid '+b.proc.pid:''} · ${b.logs.length} lines`;
+  if(!paused || force){
+    document.getElementById('log-body').innerHTML=b.logs.length?b.logs.map(l=>{
+      const cls=l.includes('PASS')||l.includes('DONE')?'log-PASS':(l.includes('FAIL')||l.includes('STOP')||l.includes('ERR')?'log-FAIL':'');
+      return `<div class="log-line ${cls}">${esc(l)}</div>`;
+    }).join(''):'<div class="meta">No pipeline.log entries yet.</div>';
+  }
+  const fabSt=b.chain.fab.state;
+  document.getElementById('truth-meta').innerHTML=`<span class="badge b-${fabSt}">FAB: ${fabSt}</span>`;
+  const box=document.getElementById('detail-body');
+  if(tab==='order'){
+    const o=b.order;
+    let h=`<div class="meta" style="margin-bottom:8px">Source: <strong>${esc(o.source)}</strong> &middot; ${esc(b.chain.fab.detail)}</div>`;
+    if(o.sha.length){h+='<div style="margin-bottom:8px">'+o.sha.map(s=>`<span class="badge ${s.ok?'b-verified':'b-fail'}" style="margin-right:4px">${esc(s.file)} (${s.sha256})</span>`).join('')+'</div>';}
+    if(o.bom_rows.length){
+      h+=`<h4>BOM (${o.bom_rows.length} lines)</h4><table><thead><tr>${o.bom_hdr.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${o.bom_rows.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    }else{h+='<div class="meta">No BOM yet.</div>';}
+    if(o.cpl_rows.length){
+      h+=`<h4>SMT CPL (${o.cpl_rows.length} placements)</h4><table><thead><tr>${o.cpl_hdr.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${o.cpl_rows.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+    }
+    if(o.gerbers.length){h+=`<h4>Gerbers ZIP (${o.gerbers.length} files)</h4><pre>${esc(o.gerbers.join('\n'))}</pre>`;}
+    box.innerHTML=h;
+  }else if(tab==='renders'){
+    if(!b.renders.length){box.innerHTML='<div class="meta">No renders generated yet.</div>';return;}
+    box.innerHTML='<div class="rgrid">'+b.renders.map(r=>{
+      const url=`/file/${encodeURIComponent(b.id)}/${r.rel}?v=${r.v}`;
+      const st=r.stale?'<span class="badge b-stale">STALE</span>':'<span class="badge b-verified">FRESH</span>';
+      return `<div class="rcard" onclick="openLb('${url}','${esc(b.id)} / ${esc(r.name)}')"><img src="${url}" loading="lazy"><div class="rcap"><span>${esc(r.name)}</span>${st}</div></div>`;
+    }).join('')+'</div>';
+  }else if(tab==='drc'){
+    let h=`<h4>Simulation (${esc(b.chain.sim.state)})</h4><pre>${esc(JSON.stringify(b.sim_report||{status:'none'},null,2))}</pre>`;
+    h+=`<h4>Routed DRC (${esc(b.chain.route.state)})</h4><pre>${esc(JSON.stringify(b.drc.routed||{status:'not routed'},null,2))}</pre>`;
+    h+=`<h4>Pre-Route PCB DRC (${esc(b.chain.pcb.state)})</h4><pre>${esc(JSON.stringify(b.drc.pre||{status:'none'},null,2))}</pre>`;
+    box.innerHTML=h;
+  }else if(tab==='chat'){
+    if(!b.chats.length){box.innerHTML='<div class="meta">No LLM chat transcripts yet.</div>';return;}
+    box.innerHTML=b.chats.map(c=>`<h4>${esc(c.file)} (newest turn first)</h4>`+c.turns.map(t=>`<pre>${esc(t)}</pre>`).join('')).join('');
+  }
+}
+async function poll(){
+  try{
+    const r=await fetch('/api/state',{cache:'no-store'});
+    const txt=await r.text();
+    document.getElementById('poll-st').textContent='live · '+new Date().toLocaleTimeString();
+    if(txt===lastHash)return;
+    lastHash=txt;
+    state=JSON.parse(txt);
+    if(!selId && state.length) selId=state[0].id;
+    renderStrip();
+    if(!paused) renderDetail(false);
+  }catch(e){document.getElementById('poll-st').textContent='disconnected';}
+}
+poll(); setInterval(poll,2500);
+</script></body></html>
+"""
+
+
+def serve(paths: list[pathlib.Path], *, host: str = "127.0.0.1", port: int = 8001) -> None:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            u = urllib.parse.urlsplit(self.path)
+            if u.path in ("/", "/index.html"):
+                self._send(200, _HTML.encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if u.path == "/api/state":
+                data = [inspect_board(b) for b in discover_boards(paths)]
+                self._send(200, json.dumps(data).encode("utf-8"), "application/json")
+                return
+            if u.path.startswith("/file/"):
+                parts = u.path[6:].split("/", 1)
+                if len(parts) == 2:
+                    bid, rel = urllib.parse.unquote(parts[0]), urllib.parse.unquote(parts[1])
+                    by_id = {b.name: b for b in discover_boards(paths)}
+                    if bid in by_id:
+                        base = by_id[bid].resolve()
+                        target = (base / rel).resolve()
+                        if target.is_file() and str(target).startswith(str(base) + os.sep):
+                            ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                            self._send(200, target.read_bytes(), ctype)
+                            return
+                self._send(404, b"not found", "text/plain")
+                return
+            self._send(404, b"not found", "text/plain")
+
+    srv = http.server.ThreadingHTTPServer((host, port), Handler)
+    print(f"WATCH http://{host}:{port} boards={[b.name for b in discover_boards(paths)]}", flush=True)
+    srv.serve_forever()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("paths", nargs="+", type=pathlib.Path, help="Board directories or parent folders")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8001)
+    args = ap.parse_args(argv)
+    serve(args.paths, host=args.host, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

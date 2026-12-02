@@ -19,6 +19,7 @@ import route
 import sim
 import threading
 import time
+import watch
 
 
 class SimplePipelineTests(unittest.TestCase):
@@ -673,6 +674,38 @@ class SimplePipelineTests(unittest.TestCase):
             g_ok, g_msg, patch = pipeline.gaze_placement(self.proj, rdir)
         self.assertFalse(g_ok)
         self.assertEqual(patch, {"parts": {"J1": {"x": 12.0, "y": 5.0, "rot": 180}}})
+
+    def test_watch_truth_freshness_hash_and_newest_first(self) -> None:
+        import hashlib, os
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "A", "2": "GND"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"R10K": {"refs": ["R1"], "footprint": "R:0805", "pin_map": {"1": "1", "2": "2"}, "assembly": "smt"}}}), encoding="utf-8")
+        (self.proj / "board" / "proj.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
+        fab = self.proj / "board" / "fab"
+        fab.mkdir(parents=True)
+        bom = fab / "proj_BOM.csv"
+        bom.write_text("Item #,Designator\n1,R1\n", encoding="utf-8")
+        sha = hashlib.sha256(bom.read_bytes()).hexdigest()
+        (fab / "SHA256SUMS.txt").write_text(f"{sha}  proj_BOM.csv\n", encoding="utf-8")
+        (self.proj / "pipeline.log").write_text("[1] FIRST\n[2] SECOND\n", encoding="utf-8")
+        (self.proj / "pipeline.pid").write_text("99999999\n", encoding="utf-8")
+
+        st = watch.inspect_board(self.proj)
+        self.assertEqual(st["proc"]["state"], "idle")  # dead PID never shows running
+        self.assertEqual(st["logs"][0], "[2] SECOND")  # newest-first
+        self.assertEqual(st["chain"]["fab"]["state"], "verified")
+
+        # Touch circuit.json 2s into the future -> parts, pcb, fab must mathematically flip to stale
+        future = time.time() + 2.0
+        os.utime(self.proj / "circuit.json", (future, future))
+        st2 = watch.inspect_board(self.proj)
+        self.assertEqual(st2["chain"]["parts"]["state"], "stale")
+        self.assertEqual(st2["chain"]["pcb"]["state"], "stale")
+        self.assertEqual(st2["chain"]["fab"]["state"], "stale")
+
+        # Tamper BOM -> SHA-256 verification must fail loudly
+        bom.write_text("Item #,Designator\n1,R99\n", encoding="utf-8")
+        st3 = watch.inspect_board(self.proj)
+        self.assertEqual(st3["chain"]["fab"]["state"], "fail")
 
 
 if __name__ == "__main__":
