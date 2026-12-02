@@ -388,7 +388,7 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
 
         res = GridRouter(W, H, pads).route_all(cancel=cancel)
         if not res["ok"]:
-            return {"ok": False, "failed_nets": res["failed_nets"], "unconnected": -1, "errors": [f"unrouted: {res['failed_nets']}"], "tracks": 0, "vias": 0, "det_route_sec": round(time.monotonic() - t0, 3), "det_drc_sec": 0.0}
+            return {"ok": False, "failed_nets": res["failed_nets"], "unconnected": -1, "errors": [f"unrouted: {res['failed_nets']}"], "tracks": 0, "vias": 0, "det_route_sec": round(time.monotonic() - t0, 3), "det_drc_sec": 0.0, "det_render_sec": 0.0}
 
         # Clear old copper & commit new tracks, vias, and B.Cu GND zone
         old_items = list(board.get_tracks()) + list(board.get_vias()) + list(board.get_zones())
