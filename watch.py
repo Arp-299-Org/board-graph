@@ -148,10 +148,14 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     else:
         st_sim = {"state": "fail", "detail": "; ".join(sr.get("fails") or ["failed"])[:80]}
 
-    # PCB & Route nodes (post-route DRC also validates PCB if newer than pre-route DRC)
+    # PCB & Route nodes (prefer SHA-256 lineage match against .kicad_pcb, fallback to mtime)
     drc_pre = _drc_summary(drc_pre_p)
     drc_rt = _drc_summary(drc_rt_p)
-    rt_fresh = bool(drc_rt and _mtime(drc_rt_p) + 0.05 >= mt_pcb)
+    pcb_sha = kicad_lib.file_sha256(pcb_p) if pcb_p and pcb_p.is_file() else None
+    rt_raw = _read_json(drc_rt_p)
+    rt_fresh = bool(drc_rt and ((pcb_sha and rt_raw and rt_raw.get("pcb_sha256") == pcb_sha) or (not (rt_raw or {}).get("pcb_sha256") and _mtime(drc_rt_p) + 0.05 >= mt_pcb)))
+    pre_raw = _read_json(drc_pre_p)
+    pre_fresh = bool(drc_pre and ((pcb_sha and pre_raw and pre_raw.get("pcb_sha256") == pcb_sha) or (not (pre_raw or {}).get("pcb_sha256") and _mtime(drc_pre_p) + 0.05 >= mt_pcb)))
     if not pcb_p:
         st_pcb = {"state": "missing", "detail": "no .kicad_pcb"}
     elif mt_pcb + 0.05 < max(mt_cj, mt_pj):
@@ -160,7 +164,7 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
         st_pcb = {"state": "verified", "detail": f"0 err ({drc_rt['warnings']} warn)"}
     elif not drc_pre:
         st_pcb = {"state": "pending", "detail": pcb_p.name}
-    elif _mtime(drc_pre_p) + 0.05 < mt_pcb:
+    elif not pre_fresh:
         st_pcb = {"state": "stale", "detail": "drc.json older than .kicad_pcb"}
     elif drc_pre["errors"]:
         st_pcb = {"state": "fail", "detail": f"{len(drc_pre['errors'])} DRC errors"}
@@ -229,7 +233,7 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     renders = []
     rdir = board_dir / "renders"
     if rdir.is_dir():
-        order = ("routed_3d_top.png", "routed_3d_bottom.png", "routed_2d_top.svg", "3d_top.png", "3d_bottom.png", "3d_iso.png", "2d_top.svg")
+        order = ("3d_top.png", "3d_bottom.png", "3d_iso.png", "2d_top.svg", "routed_3d_top.png", "routed_3d_bottom.png", "routed_2d_top.svg")
         for fn in order:
             fp = rdir / fn
             if fp.is_file() and fp.stat().st_size > 0:

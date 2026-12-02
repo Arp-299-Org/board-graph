@@ -97,9 +97,11 @@ def package_project(project_dir: pathlib.Path, *, skip_drc: bool = False) -> dic
     cli = kicad_lib.kicad_cli()
 
     if not skip_drc:
-        drc_path = project_dir / "board" / "_pkg_drc.json"
-        drc = kicad_lib.run_drc(pcb_path, drc_path, refill_zones=True, allow_unconnected=False)
-        drc_path.unlink(missing_ok=True)
+        drc = kicad_lib.drc_matches_pcb(pcb_path.parent / "renders" / "drc_routed.json", pcb_path, allow_unconnected=False)
+        if drc is None:
+            drc_path = project_dir / "board" / "_pkg_drc.json"
+            drc = kicad_lib.run_drc(pcb_path, drc_path, refill_zones=True, allow_unconnected=False)
+            drc_path.unlink(missing_ok=True)
         if not drc["ok"]:
             raise RuntimeError(f"cannot package unverified PCB: unconnected={drc['unconnected']}, errors={len(drc['errors'])} ({'; '.join(drc['errors'][:3])})")
 
@@ -148,9 +150,7 @@ def package_project(project_dir: pathlib.Path, *, skip_drc: bool = False) -> dic
         (stage_dir / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
         fab_dir = project_dir / "board" / "fab"
-        if fab_dir.exists():
-            shutil.rmtree(fab_dir)
-        stage_dir.rename(fab_dir)
+        kicad_lib.atomic_swap_dir(stage_dir, fab_dir)
     except Exception:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise

@@ -589,7 +589,7 @@ def _find_ipc_python() -> str | None:
     return None
 
 
-def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading.Event | None = None) -> dict:
+def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading.Event | None = None, stage_renders: bool = False) -> dict:
     from kipy import KiCad
     from kipy.board_types import BoardLayer, PadType, Track, Via, Zone
     from kipy.geometry import PolyLineNode, PolygonWithHoles, Vector2
@@ -719,13 +719,19 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
         err_log.unlink(missing_ok=True)
         sock.unlink(missing_ok=True)
 
-    out_dir = pcb_path.parent / "renders"
-    drc = kicad_lib.run_drc(pcb_path, out_dir / "drc_routed.json", refill_zones=True, allow_unconnected=False)
+    stage_dir = pcb_path.parent / "_renders_routed"
+    if stage_dir.exists():
+        import shutil
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    drc = kicad_lib.run_drc(pcb_path, stage_dir / "drc_routed.json", refill_zones=True, allow_unconnected=False)
     errs = list(drc["errors"])
     det_render = 0.0
     if render:
-        _, r_errs, det_render = kicad_lib.render_views(pcb_path, out_dir, prefix="routed_", include_iso=False, svg_layers="F.Cu,B.Cu,Edge.Cuts")
+        _, r_errs, det_render = kicad_lib.render_views(pcb_path, stage_dir, prefix="", include_iso=True, svg_layers="F.Cu,B.Cu,Edge.Cuts")
         errs += r_errs
+    if not stage_renders:
+        kicad_lib.atomic_swap_dir(stage_dir, pcb_path.parent / "renders")
 
     return {
         "ok": drc["unconnected"] == 0 and len(errs) == 0,
@@ -734,6 +740,7 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
         "errors": errs,
         "tracks": len(res["tracks"]),
         "vias": len(res["vias"]),
+        "renders_stage": str(stage_dir) if stage_renders else None,
         "det_route_sec": det_route,
         "det_drc_sec": drc["det_drc_sec"],
         "det_render_sec": det_render,

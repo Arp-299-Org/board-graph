@@ -707,6 +707,30 @@ class SimplePipelineTests(unittest.TestCase):
         st3 = watch.inspect_board(self.proj)
         self.assertEqual(st3["chain"]["fab"]["state"], "fail")
 
+    def test_atomic_swap_and_sha256_drc_reuse(self) -> None:
+        # 1. atomic_swap_dir replaces old generation cleanly with zero leftovers
+        old_d = self.proj / "board" / "renders"
+        old_d.mkdir(parents=True)
+        (old_d / "stale.png").write_bytes(b"OLD")
+        stage = self.proj / "board" / "_renders_routed"
+        stage.mkdir(parents=True)
+        (stage / "3d_top.png").write_bytes(b"NEW")
+        kicad_lib.atomic_swap_dir(stage, old_d)
+        self.assertFalse(stage.exists())
+        self.assertFalse((old_d / "stale.png").exists())
+        self.assertEqual((old_d / "3d_top.png").read_bytes(), b"NEW")
+
+        # 2. drc_matches_pcb reuses verified DRC when SHA-256 matches, rejects if .kicad_pcb changes by 1 byte
+        pcb_p = self.proj / "board" / "proj.kicad_pcb"
+        pcb_p.write_text("(kicad_pcb)\n", encoding="utf-8")
+        drc_p = old_d / "drc_routed.json"
+        drc_p.write_text(json.dumps({"pcb_sha256": kicad_lib.file_sha256(pcb_p), "unconnected_items": [], "violations": []}), encoding="utf-8")
+        hit = kicad_lib.drc_matches_pcb(drc_p, pcb_p)
+        self.assertIsNotNone(hit)
+        self.assertTrue(hit["ok"])
+        pcb_p.write_text("(kicad_pcb )\n", encoding="utf-8")
+        self.assertIsNone(kicad_lib.drc_matches_pcb(drc_p, pcb_p))
+
 
 if __name__ == "__main__":
     unittest.main()

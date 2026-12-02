@@ -302,16 +302,19 @@ def _run_downstream(project_dir: pathlib.Path, draft: pathlib.Path, *, speculati
             return ok, msg
 
         if speculative:
-            g_ok, g_msg, r_rep = speculate(_gaze_gate, lambda cancel: route.route_pcb(pcb_path, render=True, cancel=cancel))
+            g_ok, g_msg, r_rep = speculate(_gaze_gate, lambda cancel: route.route_pcb(pcb_path, render=True, cancel=cancel, stage_renders=True))
         else:
             g_ok, g_msg = _gaze_gate()
-            r_rep = route.route_pcb(pcb_path, render=True) if g_ok else None
+            r_rep = route.route_pcb(pcb_path, render=True, stage_renders=False) if g_ok else None
 
         if g_ok:
             if not r_rep or not r_rep["ok"]:
                 raise RuntimeError(f"Routing failed: {r_rep}")
+            if r_rep.get("renders_stage") and pathlib.Path(r_rep["renders_stage"]).is_dir():
+                kicad_lib.atomic_swap_dir(pathlib.Path(r_rep["renders_stage"]), renders_dir)
             log_event(project_dir, f"ROUTE ok=True tracks={r_rep['tracks']} vias={r_rep['vias']} det_route={r_rep['det_route_sec']}s det_drc={r_rep['det_drc_sec']}s")
             break
+        shutil.rmtree(draft / "board" / "_renders_routed", ignore_errors=True)
         log_event(project_dir, f"GAZE attempt {g_attempt}: {g_msg}")
         if g_attempt == 2 or not patch_holder[0]:
             raise RuntimeError(f"GAZE rejected placement: {g_msg}")

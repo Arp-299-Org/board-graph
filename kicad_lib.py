@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import pathlib
@@ -137,6 +138,49 @@ def load_project_refs(project_dir: pathlib.Path) -> tuple[dict, dict, dict[str, 
     return circuit, parts_data, ref_to_part
 
 
+def file_sha256(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def atomic_swap_dir(stage_dir: pathlib.Path, target_dir: pathlib.Path) -> None:
+    """Atomically replace target_dir with stage_dir without leaving mixed generations."""
+    old_dir = target_dir.parent / f"_{target_dir.name}_old_{os.getpid()}"
+    if old_dir.exists():
+        shutil.rmtree(old_dir, ignore_errors=True)
+    if target_dir.exists():
+        target_dir.rename(old_dir)
+    stage_dir.rename(target_dir)
+    if old_dir.exists():
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _eval_drc_dict(drc: dict, *, allow_unconnected: bool = False) -> dict:
+    unconn = len(drc.get("unconnected_items") or [])
+    errors, warns = [], 0
+    for v in drc.get("violations") or []:
+        vtype, sev = str(v.get("type") or ""), str(v.get("severity") or "")
+        if vtype in ("unconnected_items", "unconnected"):
+            continue
+        if sev == "error" or vtype in HARD_DRC_TYPES:
+            errors.append(f"{vtype}: {v.get('description', '')}")
+        else:
+            warns += 1
+    ok = len(errors) == 0 and (allow_unconnected or unconn == 0)
+    return {"ok": ok, "unconnected": unconn, "errors": errors, "warnings": warns, "pcb_sha256": drc.get("pcb_sha256")}
+
+
+def drc_matches_pcb(drc_json: pathlib.Path, pcb_path: pathlib.Path, *, allow_unconnected: bool = False) -> dict | None:
+    if not drc_json.is_file() or not pcb_path.is_file():
+        return None
+    try:
+        drc = json.loads(drc_json.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(drc, dict) or drc.get("pcb_sha256") != file_sha256(pcb_path):
+        return None
+    return _eval_drc_dict(drc, allow_unconnected=allow_unconnected)
+
+
 def run_drc(pcb_path: pathlib.Path, out_json: pathlib.Path, *, refill_zones: bool = False, allow_unconnected: bool = False) -> dict:
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.unlink(missing_ok=True)
@@ -153,18 +197,11 @@ def run_drc(pcb_path: pathlib.Path, out_json: pathlib.Path, *, refill_zones: boo
     if r.returncode != 0 or not out_json.is_file():
         return {"ok": False, "unconnected": -1, "errors": [f"kicad-cli drc failed: {(r.stderr or r.stdout)[-250:].strip()}"], "warnings": 0, "det_drc_sec": dt}
     drc = json.loads(out_json.read_text(encoding="utf-8"))
-    unconn = len(drc.get("unconnected_items") or [])
-    errors, warns = [], 0
-    for v in drc.get("violations") or []:
-        vtype, sev = str(v.get("type") or ""), str(v.get("severity") or "")
-        if vtype in ("unconnected_items", "unconnected"):
-            continue
-        if sev == "error" or vtype in HARD_DRC_TYPES:
-            errors.append(f"{vtype}: {v.get('description', '')}")
-        else:
-            warns += 1
-    ok = len(errors) == 0 and (allow_unconnected or unconn == 0)
-    return {"ok": ok, "unconnected": unconn, "errors": errors, "warnings": warns, "det_drc_sec": dt}
+    drc["pcb_sha256"] = file_sha256(pcb_path)
+    out_json.write_text(json.dumps(drc, indent=2) + "\n", encoding="utf-8")
+    res = _eval_drc_dict(drc, allow_unconnected=allow_unconnected)
+    res["det_drc_sec"] = dt
+    return res
 
 
 def render_views(pcb_path: pathlib.Path, out_dir: pathlib.Path, *, prefix: str = "", include_iso: bool = True, svg_layers: str = "F.Cu,F.SilkS,F.CrtYd,Edge.Cuts") -> tuple[list[str], list[str], float]:
