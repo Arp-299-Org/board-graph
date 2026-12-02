@@ -111,6 +111,8 @@ def parse_mouser_product(p: dict) -> dict:
     if "2.54" in txt or "0.100" in txt:
         params.setdefault("Pitch - Mating", '0.100" (2.54mm)')
     asm = _infer_assembly(cat, pkg, desc)
+    if asm == "other" and any(w in txt.lower() for w in ("pcb", "pin", "dip", "radial", "axial", "phone connector", "dc power", "din", "xlr", "potentiometer", "encoder", "led")):
+        asm = "tht"
     return {"supplier": "Mouser", "sku": str(p.get("MouserPartNumber") or p.get("ManufacturerPartNumber") or ""), "mpn": str(p.get("ManufacturerPartNumber") or ""), "manufacturer": str(p.get("Manufacturer") or ""), "stock": stock, "unit_price_usd": price, "assembly": asm, "mounting": cat, "package": pkg, "description": desc, "datasheet_url": str(p.get("DataSheetUrl") or ""), "parameters": params}
 
 
@@ -371,17 +373,17 @@ def spec_to_mouser(spec: dict) -> dict:
         return {"q": f"Bourns PTV09A {spec['value']} {'audio' if 'log' in str(spec.get('taper', '')).lower() else 'linear'}"}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "")
-        return {"mpn": part} if len(part) >= 4 else {"q": f"{part} {spec.get('pkg', '')}".strip()}
+        return {"q": f"{part} {spec.get('pkg', '')}".strip()}
     if t == "led":
-        return {"q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')} LED through hole" if mnt != "smt" else f"{spec.get('color', 'red')} {pkg} SMD LED", "single_led": True}
+        return {"q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')} LED", "single_led": True}
     if t == "ferrite":
         return {"q": f"{spec.get('value', '600')} ohm {pkg} ferrite bead"}
     if t == "jack_1_4":
-        return {"q": f"Neutrik 6.35mm PCB jack {spec.get('poles', 'mono')}"}
+        return {"q": "NMJ4" if str(spec.get("poles", "mono")).lower() == "mono" else "NMJ6"}
     if t == "jack_3_5":
-        return {"q": "CUI SJ1-3523N"}
+        return {"q": "SJ1-3523N"}
     if t == "dc_jack":
-        return {"q": "CUI PJ-102AH"}
+        return {"q": "PJ-102AH"}
     if t == "xlr":
         return {"q": "Neutrik NC3FAH" if str(spec.get("gender", "female")).lower() == "female" else "Neutrik NC3MAH"}
     if t == "midi_din":
