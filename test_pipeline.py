@@ -1081,14 +1081,24 @@ class SimplePipelineTests(unittest.TestCase):
             {"ref": "J1", "type": "jack_1_4", "value": "IN", "fp_ref": "Connector_Audio:Jack_Horizontal", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-16.95, -10.1, 16.95, 10.1), "w": 33.9, "h": 20.2, "outward_axis": "+X", "pad_to_net": {}, "nets": {"IN"}},
             {"ref": "J2", "type": "jack_1_4", "value": "OUT", "fp_ref": "Connector_Audio:Jack_Horizontal", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-16.95, -10.1, 16.95, 10.1), "w": 33.9, "h": 20.2, "outward_axis": "+X", "pad_to_net": {}, "nets": {"OUT"}},
             {"ref": "J3", "type": "dc_jack", "value": "9V", "fp_ref": "Connector_BarrelJack:DC_Horizontal", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-5.75, -8.0, 5.75, 8.0), "w": 11.5, "h": 16.0, "outward_axis": "-Y", "pad_to_net": {}, "nets": {"V9"}},
-            {"ref": "RV1", "type": "pot", "value": "500k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": None, "pad_to_net": {}, "nets": {"G"}},
-            {"ref": "RV2", "type": "pot", "value": "20k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": None, "pad_to_net": {}, "nets": {"T"}},
-            {"ref": "RV3", "type": "pot", "value": "100k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": None, "pad_to_net": {}, "nets": {"L"}},
+            {"ref": "RV1", "type": "pot", "value": "500k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": "-Y", "pad_to_net": {}, "nets": {"G"}},
+            {"ref": "RV2", "type": "pot", "value": "20k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": "+X", "pad_to_net": {}, "nets": {"T"}},
+            {"ref": "RV3", "type": "pot", "value": "100k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": "-Y", "pad_to_net": {}, "nets": {"L"}},
             {"ref": "LED1", "type": "led", "value": "RED", "fp_ref": "LED_THT:LED_D3.0mm", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-2.0, -2.0, 2.0, 2.0), "w": 4.0, "h": 4.0, "outward_axis": None, "pad_to_net": {}, "nets": {"V9"}},
         ]
-        env_meta, _ = pcb.auto_place(env_items, {"max_width_mm": 52, "max_height_mm": 95, "holes": "4xM3", "edges": {"top": ["J3"], "left": ["J2"], "right": ["J1"], "bottom": ["RV1", "RV2", "RV3", "LED1"]}})
+        env_meta, env_pl = pcb.auto_place(env_items, {"max_width_mm": 52, "max_height_mm": 95, "holes": "none", "edges": {"top": ["J3", "RV1", "RV2", "RV3"], "left": ["J2"], "right": ["J1"], "bottom": ["LED1"]}})
         self.assertLessEqual(env_meta["width_mm"], 52.0)
         self.assertLessEqual(env_meta["height_mm"], 95.0)
+        j3_rb = pcb.rot_bbox(env_items[2]["bbox"], env_pl["J3"]["rot"])
+        self.assertLessEqual(env_pl["J3"]["y"] + j3_rb[1], 1.0)  # J3 flush on top edge, never recessed behind pots
+
+        # Overfull fixed edge of real connectors must fail loudly instead of silently burying a connector in the interior
+        overfull = [
+            {"ref": f"J{i}", "type": "jack_1_4", "value": "J", "fp_ref": "Connector_Audio:Jack_Horizontal", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-10.0, -10.0, 10.0, 10.0), "w": 20.0, "h": 20.0, "outward_axis": "+X", "pad_to_net": {}, "nets": {f"N{i}"}}
+            for i in range(1, 4)
+        ]
+        with self.assertRaises(ValueError):
+            pcb.auto_place(overfull, {"width_mm": 50.0, "height_mm": 90.0, "holes": "none", "edges": {"top": ["J1", "J2", "J3"]}})
 
         # custom_fp hard %PDF- gate: refuses JSON if agent did not save a real %PDF-; succeeds once %PDF- is saved
         (self.proj / "circuit.json").write_text(json.dumps({"parts": {"RV1": {"type": "pot", "value": "100k", "taper": "log", "pins": {"CCW": "GND", "WIPER": "W", "CW": "IN"}}}}), encoding="utf-8")

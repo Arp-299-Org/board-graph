@@ -321,38 +321,31 @@ def _place_on_edge(
         if side in ("top", "bottom"):
             if rw > W - 2 * edge_m + 1e-6 or rh > H - 2 * edge_m + 1e-6:
                 continue
-            max_depth = H - edge_m - rh
-            y_vals = [edge_m + d for d in range(0, int(math.ceil(max_depth)) + 1)]
-            if side == "bottom":
-                y_vals = [H - edge_m - rh - d for d in range(0, int(math.ceil(max_depth)) + 1)]
+            by0 = edge_m if side == "top" else (H - edge_m - rh)
             xs = [edge_m + i for i in range(0, int(math.floor(W - 2 * edge_m - rw)) + 1)]
             if not xs or abs(xs[-1] - (W - edge_m - rw)) > 0.05:
                 xs.append(W - edge_m - rw)
-            # Prefer centered along edge at minimum depth from edge
             mid_x = (W - rw) / 2.0
+            xs.append(mid_x)
             xs.sort(key=lambda x: abs(x - mid_x))
-            for by0 in y_vals:
-                for bx0 in xs:
-                    cand = (bx0, by0, bx0 + rw, by0 + rh)
-                    if _in_board(cand, W, H, edge_m) and not _overlaps(cand, boxes, gap):
-                        return round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand
+            for bx0 in xs:
+                cand = (bx0, by0, bx0 + rw, by0 + rh)
+                if _in_board(cand, W, H, edge_m) and not _overlaps(cand, boxes, gap):
+                    return round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand
         else:
             if rw > W - 2 * edge_m + 1e-6 or rh > H - 2 * edge_m + 1e-6:
                 continue
-            max_depth = W - edge_m - rw
-            x_vals = [edge_m + d for d in range(0, int(math.ceil(max_depth)) + 1)]
-            if side == "right":
-                x_vals = [W - edge_m - rw - d for d in range(0, int(math.ceil(max_depth)) + 1)]
+            bx0 = edge_m if side == "left" else (W - edge_m - rw)
             ys = [edge_m + i for i in range(0, int(math.floor(H - 2 * edge_m - rh)) + 1)]
             if not ys or abs(ys[-1] - (H - edge_m - rh)) > 0.05:
                 ys.append(H - edge_m - rh)
             mid_y = (H - rh) / 2.0
+            ys.append(mid_y)
             ys.sort(key=lambda y: abs(y - mid_y))
-            for bx0 in x_vals:
-                for by0 in ys:
-                    cand = (bx0, by0, bx0 + rw, by0 + rh)
-                    if _in_board(cand, W, H, edge_m) and not _overlaps(cand, boxes, gap):
-                        return round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand
+            for by0 in ys:
+                cand = (bx0, by0, bx0 + rw, by0 + rh)
+                if _in_board(cand, W, H, edge_m) and not _overlaps(cand, boxes, gap):
+                    return round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand
     return None
 
 
@@ -462,7 +455,7 @@ def auto_place(
         if side == "left" and it["ref"] not in explicit_edges:
             side = "left" if lr_toggle % 2 == 0 else "right"
             lr_toggle += 1
-        is_edge_mech = (it["type"] in _CONNECTOR_TYPES) or ("Horizontal" in it["fp_ref"]) or (it.get("outward_axis") is not None)
+        is_edge_mech = (it["type"] in _CONNECTOR_TYPES) or ("Horizontal" in it["fp_ref"])
         if side in _EDGE_ANGLE and is_edge_mech:
             edge_items.append((it, side))
         else:
