@@ -77,7 +77,7 @@ def search_digikey(query: str, limit: int = 8) -> list[dict]:
     token = _digikey_token()
     body = json.dumps({"Keywords": query, "Limit": limit, "FilterOptionsRequest": {"MinimumQuantityAvailable": 1}}).encode()
     res = _http_json("https://api.digikey.com/products/v4/search/keyword", data=body, headers=_dk_headers(token))
-    return [parse_digikey_product(p) for p in (res.get("Products") or [])[:limit]]
+    return [r for p in (res.get("Products") or []) if (r := parse_digikey_product(p))["stock"] > 0][:limit]
 
 
 def lookup_digikey(sku: str) -> dict:
@@ -121,12 +121,32 @@ def search_mouser(query: str, limit: int = 8, *, by_part: bool = False) -> list[
 
 
 def _kicad_dirs(kind: str) -> list[pathlib.Path]:
-    env = os.environ.get("KICAD_SYMBOL_DIR" if kind == "symbols" else "KICAD_FOOTPRINT_DIR")
+    env = os.environ.get({"symbols": "KICAD_SYMBOL_DIR", "footprints": "KICAD_FOOTPRINT_DIR", "3dmodels": "KICAD_3DMODEL_DIR"}[kind])
     candidates = [pathlib.Path(env)] if env else []
     candidates += [pathlib.Path(f"/usr/share/kicad-nightly/{kind}"), pathlib.Path(f"/usr/share/kicad/{kind}")]
     for ver in ("10.0", "9.0", "8.0"):
         candidates.append(pathlib.Path(rf"C:\Program Files\KiCad\{ver}\share\kicad\{kind}"))
     return [d for d in candidates if d.is_dir()]
+
+
+def resolve_model(project_dir: pathlib.Path, fp_path: pathlib.Path) -> pathlib.Path:
+    refs = re.findall(r'\(model\s+"([^"]+)"', fp_path.read_text(encoding="utf-8", errors="ignore"))
+    if not refs:
+        raise FileNotFoundError(f"{fp_path.stem}: no (model ...) in footprint")
+    for raw in refs:
+        if "${KIPRJMOD}" in raw:
+            p = project_dir / "board" / raw.split("${KIPRJMOD}/", 1)[1]
+            if p.is_file():
+                return p
+        elif re.search(r"\$\{KICAD\d*_3DMODEL_DIR\}", raw):
+            rel = re.sub(r"^\$\{KICAD\d*_3DMODEL_DIR\}/?", "", raw)
+            for base in _kicad_dirs("3dmodels"):
+                p = base / rel
+                if p.is_file():
+                    return p
+        elif pathlib.Path(raw).is_file():
+            return pathlib.Path(raw)
+    raise FileNotFoundError(f"{fp_path.stem}: 3D model missing on disk ({refs[0]})")
 
 
 def find_kicad_libs(query: str, kind: str = "all", limit: int = 20) -> list[str]:
@@ -211,7 +231,9 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
         for fn, key in ((resolve_symbol, "symbol"), (resolve_footprint, "footprint")):
             if p.get(key):
                 try:
-                    fn(project_dir, p[key])
+                    res = fn(project_dir, p[key])
+                    if key == "footprint":
+                        resolve_model(project_dir, res)
                 except Exception as exc:
                     errors.append(f"{mpn}: {exc}")
     return (False, "; ".join(errors)) if errors else (True, f"{len(parts)} parts verified")
@@ -259,13 +281,14 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"part not found: {args.sku}")
         resolve_symbol(args.project, args.sym)
         fp_path = resolve_footprint(args.project, args.fp)
+        model_path = resolve_model(args.project, fp_path)
         assembly = "tht" if "thru_hole" in fp_path.read_text(encoding="utf-8", errors="ignore") else "smt"
         sheet = download_datasheet(item["datasheet_url"], args.project / "datasheets", item["mpn"])
         pj = args.project / "parts.json"
         data = json.loads(pj.read_text(encoding="utf-8")) if pj.is_file() else {"parts": {}}
-        data["parts"][item["mpn"]] = {**item, "assembly": assembly, "symbol": args.sym, "footprint": args.fp, "datasheet": sheet, "height_mm": args.height}
+        data["parts"][item["mpn"]] = {**item, "assembly": assembly, "symbol": args.sym, "footprint": args.fp, "model": model_path.name, "datasheet": sheet, "height_mm": args.height}
         pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        print(f"added {item['mpn']} ({item['supplier']} {item['sku']}, {assembly})")
+        print(f"added {item['mpn']} ({item['supplier']} {item['sku']}, {assembly}, model={model_path.name})")
         return 0
     ok, msg = check_project(args.project)
     print(msg)

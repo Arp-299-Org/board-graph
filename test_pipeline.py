@@ -114,7 +114,9 @@ class SimplePipelineTests(unittest.TestCase):
 
         (self.proj / "board" / "local.kicad_sym").write_text('(kicad_symbol_lib (symbol "TL072"))', encoding="utf-8")
         (self.proj / "board" / "local.pretty").mkdir(parents=True)
-        (self.proj / "board" / "local.pretty" / "SOIC-8.kicad_mod").write_text('(footprint "SOIC-8" (pad "1" smd rect))', encoding="utf-8")
+        (self.proj / "board" / "local.pretty" / "SOIC-8.kicad_mod").write_text('(footprint "SOIC-8" (pad "1" smd rect) (model "${KIPRJMOD}/models/SOIC-8.step"))', encoding="utf-8")
+        (self.proj / "board" / "models").mkdir(parents=True)
+        (self.proj / "board" / "models" / "SOIC-8.step").write_text("ISO-10303-21;", encoding="utf-8")
         (self.proj / "datasheets").mkdir()
         (self.proj / "datasheets" / "TL072IDR.pdf").write_bytes(b"%PDF-1.4\n")
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": {
