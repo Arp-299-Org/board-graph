@@ -344,7 +344,7 @@ def do_stage(
             '  - Parametric DigiKey search: `{"cat": "<cat>", "q": "<keywords>", "params": {"Voltage - Rated": ">=25V"}}`\n'
             '  - Module/board feature: `{"module": "Daisy_Seed", "role": "DSP module"}`\n'
             "Valid `cat` names: resistor, mlcc, electrolytic, film, pot, opamp, ldo, dac, diode, led, ferrite, opto, audio_jack, dc_jack, xlr, header, encoder, tactile, pushbutton, toggle.\n"
-            "DigiKey tips: use `0.1uF` (not `100nF`), `6.35mm` (not `1/4 inch`), `cat: pot` for 9mm panel pots (never trimpots). If any item fails, fix ONLY the failed items with a follow-up `resolve` call. Do not run git commands."
+            "DigiKey rules: use `0.1uF` (not `100nF`), `6.35mm` (not `1/4 inch`), `cat: pot` for 9mm panel pots, exact `\"Resistance\": \"220 Ohms\"` / `\"10 kOhms\"` on resistors (never bare numbers like `220`), and `\"Mounting Type\": \"Through Hole\"` on PCB-mount pots/switches/jacks/XLRs (never panel-mount solder-lug). Every part MUST resolve with exit 0; if any item errors, fix ONLY those failed items with a follow-up `resolve` call. Do not run git commands."
         )
         session.say(prompt)
 
@@ -520,6 +520,13 @@ def run_pipeline(
                 log_event(project_dir, f"STAGE {state}:{stage} DO ERROR ({time.monotonic() - t0:.1f}s): {last_error}")
                 continue
             do_sec = time.monotonic() - t0
+            det_sec = 0.0
+            if stage == "parts" and (draft / "parts.json").is_file():
+                try:
+                    det_sec = float(json.loads((draft / "parts.json").read_text(encoding="utf-8")).get("det_sec") or 0.0)
+                except Exception:
+                    det_sec = 0.0
+            timing = f"do={do_sec:.1f}s llm={max(0.0, do_sec - det_sec):.1f}s det={det_sec:.2f}s" if stage == "parts" else f"do={do_sec:.1f}s"
 
             t1 = time.monotonic()
             if check_fn is check_stage:
@@ -528,10 +535,10 @@ def run_pipeline(
                 passed, reason = check_fn(stage, draft, board_name)
             chk_sec = time.monotonic() - t1
             if passed:
-                log_event(project_dir, f"STAGE {state}:{stage} PASS (do={do_sec:.1f}s check={chk_sec:.1f}s): {reason}")
+                log_event(project_dir, f"STAGE {state}:{stage} PASS ({timing} check={chk_sec:.1f}s): {reason}")
                 break
             last_error = reason
-            log_event(project_dir, f"STAGE {state}:{stage} FAIL (do={do_sec:.1f}s check={chk_sec:.1f}s): {reason}")
+            log_event(project_dir, f"STAGE {state}:{stage} FAIL ({timing} check={chk_sec:.1f}s): {reason}")
 
         if not passed:
             discard_draft(draft)

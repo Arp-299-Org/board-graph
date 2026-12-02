@@ -106,18 +106,19 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(dk["sku"], "296-1775-1-ND")
         self.assertEqual(dk["unit_price_usd"], 0.55)
         pfs = parts.match_parametric_filters(
-            [{"ParameterId": 14, "ParameterName": "Voltage - Rated", "FilterValues": [{"ValueId": "1", "ValueName": "16V"}, {"ValueId": "2", "ValueName": "25V"}, {"ValueId": "3", "ValueName": "50V"}]}],
-            {"Voltage - Rated": ">=25V"},
+            [{"ParameterId": 14, "ParameterName": "Voltage - Rated", "FilterValues": [{"ValueId": "1", "ValueName": "16V"}, {"ValueId": "2", "ValueName": "25V"}, {"ValueId": "3", "ValueName": "50V"}]},
+             {"ParameterId": 1, "ParameterName": "Resistance", "FilterValues": [{"ValueId": "10", "ValueName": "220 Ohms"}, {"ValueId": "11", "ValueName": "220 kOhms"}]}],
+            {"Voltage - Rated": ">=25V", "Resistance": "220 Ohms"},
         )
-        self.assertEqual(pfs, [{"ParameterId": 14, "FilterValues": [{"Id": "2"}, {"Id": "3"}]}])
+        self.assertEqual(pfs, [{"ParameterId": 14, "FilterValues": [{"Id": "2"}, {"Id": "3"}]}, {"ParameterId": 1, "FilterValues": [{"Id": "10"}]}])
 
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": dk}}), encoding="utf-8")
         ok, msg = parts.check_project(self.proj)
         self.assertTrue(ok, msg)
-        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": {**dk, "stock": 0}}}), encoding="utf-8")
-        ok2, msg2 = parts.check_project(self.proj)
-        self.assertFalse(ok2)
-        self.assertIn("stock <= 0", msg2)
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": dk}, "unresolved": ["PCM5102A: 500"]}), encoding="utf-8")
+        self.assertFalse(parts.check_project(self.proj)[0])
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"SW1": {**dk, "assembly": "panel_only"}}}), encoding="utf-8")
+        self.assertFalse(parts.check_project(self.proj)[0])
 
 
 if __name__ == "__main__":

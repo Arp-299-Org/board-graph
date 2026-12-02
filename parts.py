@@ -2,7 +2,7 @@
 """Minimal Stage 1 parts tool: DigiKey v4 parametric + parallel batch sourcing. Zero fallbacks."""
 from __future__ import annotations
 
-import argparse, concurrent.futures, json, os, pathlib, re, sys, threading, urllib.parse, urllib.request
+import argparse, concurrent.futures, json, os, pathlib, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent
 UA = {"User-Agent": "Mozilla/5.0 (compatible; simple-parts/1.0)"}
@@ -27,8 +27,15 @@ def _load_dotenv() -> None:
 
 
 def _http_json(url: str, *, data: bytes | None = None, headers: dict[str, str] | None = None) -> dict:
-    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers={**UA, **(headers or {})}), timeout=20) as r:
-        return json.loads(r.read().decode("utf-8"))
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers={**UA, **(headers or {})}), timeout=20) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    raise AssertionError("unreachable")
 
 
 def _dk_headers() -> dict[str, str]:
@@ -45,10 +52,12 @@ def _dk_headers() -> dict[str, str]:
 
 def _infer_assembly(mounting: str, package: str, desc: str) -> str:
     txt = f"{mounting} {package} {desc}".lower()
-    if any(k in txt for k in ("surface mount", "smd", "smt", "soic", "sot-", "tssop", "qfn", "0805", "0603", "0402", "sod-", "sma")):
+    if any(k in txt for k in ("surface mount", "edge mount", "smd", "smt", "soic", "sot-", "tssop", "qfn", "0805", "0603", "0402", "sod-", "sma")):
         return "smt"
-    if any(k in txt for k in ("through hole", "through-hole", "tht", "radial", "axial", "panel", "dip", "pcb")):
+    if any(k in txt for k in ("through hole", "through-hole", "tht", "radial", "axial", "dip", "pc pin")):
         return "tht"
+    if "panel" in txt:
+        return "panel_only"
     return "other"
 
 
@@ -80,8 +89,11 @@ def match_parametric_filters(avail: list[dict], want: dict[str, str]) -> list[di
             op, thresh = v[:2], _num_val(v[2:])
             ids = [{"Id": str(fv["ValueId"])} for fv in fvs if (n := _num_val(str(fv.get("ValueName") or ""))) is not None and thresh is not None and (n >= thresh if op == ">=" else n <= thresh)]
         else:
-            norm = v.replace(" ", "").lower()
-            ids = [{"Id": str(fv["ValueId"])} for fv in fvs if norm in str(fv.get("ValueName") or "").replace(" ", "").lower()]
+            norm = v.replace(" ", "").lstrip("±").lower()
+            if norm[:1].isdigit():
+                ids = [{"Id": str(fv["ValueId"])} for fv in fvs if str(fv.get("ValueName") or "").replace(" ", "").lstrip("±").lower() == norm]
+            else:
+                ids = [{"Id": str(fv["ValueId"])} for fv in fvs if norm in str(fv.get("ValueName") or "").replace(" ", "").lower()]
         if not ids:
             raise ValueError(f"param {pf['ParameterName']}={v!r} matched none of {[fv.get('ValueName') for fv in fvs[:10]]}")
         out.append({"ParameterId": int(pf["ParameterId"]), "FilterValues": ids[:12]})
@@ -122,7 +134,8 @@ def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
     return None
 
 
-def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[dict], list[str]]:
+def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[dict], list[str], float]:
+    t0 = time.monotonic()
     def one(spec: dict) -> dict:
         if spec.get("module"):
             n = str(spec["module"])
@@ -141,26 +154,33 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[di
         return pick
 
     added, errors = [], []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         futs = [(spec, pool.submit(one, spec)) for spec in specs]
         for spec, fut in futs:
             try:
                 added.append(fut.result())
             except Exception as exc:
                 errors.append(f"{spec}: {exc}")
+    dt = round(time.monotonic() - t0, 2)
     pj = project_dir / "parts.json"
     data = json.loads(pj.read_text(encoding="utf-8")) if pj.is_file() else {"parts": {}}
     for item in added:
         data["parts"][item["mpn"]] = item
+    data["unresolved"] = errors
+    data["det_sec"] = round(float(data.get("det_sec") or 0.0) + dt, 2)
     pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return added, errors
+    return added, errors, dt
 
 
 def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
     pj = project_dir / "parts.json"
     if not pj.is_file():
         return False, "missing parts.json"
-    parts = json.loads(pj.read_text(encoding="utf-8")).get("parts", {})
+    data = json.loads(pj.read_text(encoding="utf-8"))
+    unres = data.get("unresolved") or []
+    if unres:
+        return False, f"{len(unres)} unresolved spec(s): {unres[0]}"
+    parts = data.get("parts", {})
     if not parts:
         return False, "parts.json has no parts"
     errors = []
@@ -168,6 +188,8 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
         for k in ("manufacturer", "supplier", "sku", "assembly"):
             if p.get(k) in (None, ""):
                 errors.append(f"{mpn}: missing {k}")
+        if p.get("assembly") not in ("smt", "tht", "module"):
+            errors.append(f"{mpn}: invalid assembly {p.get('assembly')!r} (need smt, tht, or module)")
         if p.get("supplier") != "module":
             if int(p.get("stock") or 0) <= 0:
                 errors.append(f"{mpn}: stock <= 0")
@@ -196,11 +218,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "resolve":
         specs = json.loads(sys.stdin.read())
-        added, errors = resolve_specs(args.project, specs)
+        added, errors, dt = resolve_specs(args.project, specs)
         for item in added:
             print(f"OK  {item['mpn']} ({item['supplier']} {item['sku']}, {item['assembly']}, stk={item['stock']}, ${item['unit_price_usd']:.2f})")
         for err in errors:
             print(f"ERR {err}", file=sys.stderr)
+        print(f"DET_SEC={dt:.2f}")
         return 1 if errors else 0
     ok, msg = check_project(args.project)
     print(msg)
