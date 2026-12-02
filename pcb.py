@@ -128,10 +128,20 @@ def _set_model_path(mod_text: str, abs_step: str | None) -> str:
 
 def _fp_bbox(mod_text: str) -> tuple[float, float, float, float]:
     xs, ys = [], []
-    for m in re.finditer(r"\((?:fp_rect|fp_line)\b", mod_text):
+    for m in re.finditer(r"\((?:fp_rect|fp_line|fp_poly|fp_circle)\b", mod_text):
         blk = mod_text[m.start() : _find_block(mod_text, m.start())]
-        if '"F.CrtYd"' in blk:
-            for xm in re.finditer(r"\((?:start|end)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk):
+        if '"F.CrtYd"' not in blk:
+            continue
+        if blk.startswith("(fp_circle"):
+            cm = re.search(r"\(center\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk)
+            em = re.search(r"\(end\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk)
+            if cm and em:
+                cx, cy = float(cm.group(1)), float(cm.group(2))
+                r = math.hypot(float(em.group(1)) - cx, float(em.group(2)) - cy)
+                xs += [cx - r, cx + r]
+                ys += [cy - r, cy + r]
+        else:
+            for xm in re.finditer(r"\((?:start|end|xy)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk):
                 xs.append(float(xm.group(1)))
                 ys.append(float(xm.group(2)))
     if not xs:
@@ -225,39 +235,43 @@ def auto_place(items: list[dict], board_cfg: dict, overrides: dict | None = None
             interior.append(it)
 
     placed: dict[str, dict] = {}
-    # Place edge parts along top/bottom/left/right with courtyard clearance
-    for side, group in edge_groups.items():
-        if not group:
-            continue
-        if side in ("top", "bottom"):
-            cur_x = 12.0
-            for it in group:
-                xmin, ymin, xmax, ymax = it["bbox"]
-                cx = cur_x - xmin
-                cy = (5.0 - ymin) if side == "top" else (H - 5.0 - ymax)
-                placed[it["ref"]] = {"x": round(cx, 2), "y": round(cy, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
-                cur_x += it["w"] + 3.0
-            W = max(W, math.ceil((cur_x + 10.0) / 5.0) * 5.0) if "width_mm" not in board_cfg else W
-        else:
-            cur_y = 14.0
-            for it in group:
-                xmin, ymin, xmax, ymax = it["bbox"]
-                cx = (5.0 - xmin) if side == "left" else (W - 5.0 - xmax)
-                cy = cur_y - ymin
-                placed[it["ref"]] = {"x": round(cx, 2), "y": round(cy, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
-                cur_y += it["h"] + 3.0
-            if not fixed_h:
-                H = max(H, math.ceil((cur_y + 12.0) / 5.0) * 5.0)
+    # Reserve non-overlapping bands for top/bottom/left/right edges
+    top_h = max((it["h"] for it in edge_groups["top"]), default=0.0)
+    bot_h = max((it["h"] for it in edge_groups["bottom"]), default=0.0)
+    left_w = max((it["w"] for it in edge_groups["left"]), default=0.0)
+    right_w = max((it["w"] for it in edge_groups["right"]), default=0.0)
+    top_pad = 9.0 + (top_h + 3.0 if edge_groups["top"] else 0.0)
+    bot_pad = 9.0 + (bot_h + 3.0 if edge_groups["bottom"] else 0.0)
+    left_pad = 9.0 + (left_w + 3.0 if edge_groups["left"] else 0.0)
+    right_pad = 9.0 + (right_w + 3.0 if edge_groups["right"] else 0.0)
+
+    if "width_mm" not in board_cfg:
+        W = max(W, math.ceil((left_pad + right_pad + 30.0) / 5.0) * 5.0)
+    if not fixed_h:
+        lr_h = max(sum(it["h"] + 3.0 for it in edge_groups["left"]), sum(it["h"] + 3.0 for it in edge_groups["right"]), 25.0)
+        H = max(H, math.ceil((top_pad + lr_h + bot_pad) / 5.0) * 5.0)
+
+    # Place top/bottom edge parts cleanly inside [10, W-10], left/right below top_pad
+    for side in ("top", "bottom"):
+        cur_x = 12.0
+        for it in edge_groups[side]:
+            xmin, ymin, xmax, ymax = it["bbox"]
+            cy = (5.0 - ymin) if side == "top" else (H - 5.0 - ymax)
+            placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(cy, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
+            cur_x += it["w"] + 3.0
+    for side in ("left", "right"):
+        cur_y = top_pad
+        for it in edge_groups[side]:
+            xmin, ymin, xmax, ymax = it["bbox"]
+            cx = (5.0 - xmin) if side == "left" else (W - 5.0 - xmax)
+            placed[it["ref"]] = {"x": round(cx, 2), "y": round(cur_y - ymin, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
+            cur_y += it["h"] + 3.0
 
     # Pack interior parts in clean non-overlapping rows (ICs/headers first, then passives)
-    top_pad = 10.0 + (max((it["h"] for it in edge_groups["top"]), default=0.0) + 2.0 if edge_groups["top"] else 0.0)
-    bot_pad = 10.0 + (max((it["h"] for it in edge_groups["bottom"]), default=0.0) + 2.0 if edge_groups["bottom"] else 0.0)
-    left_pad = 10.0 + (max((it["w"] for it in edge_groups["left"]), default=0.0) + 2.0 if edge_groups["left"] else 0.0)
-    right_pad = 10.0 + (max((it["w"] for it in edge_groups["right"]), default=0.0) + 2.0 if edge_groups["right"] else 0.0)
     interior.sort(key=lambda it: (0 if it["type"] in ("opamp", "dac", "opto", "ldo", "header") else 1, -it["w"] * it["h"], it["ref"]))
 
     cur_x, cur_y, row_h = left_pad, top_pad, 0.0
-    max_x = max(left_pad + 20.0, W - right_pad)
+    max_x = W - right_pad
     for it in interior:
         xmin, ymin, xmax, ymax = it["bbox"]
         if cur_x + it["w"] > max_x and cur_x > left_pad:
