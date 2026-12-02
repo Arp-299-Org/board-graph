@@ -111,7 +111,7 @@ def package_project(project_dir: pathlib.Path, *, skip_drc: bool = False) -> dic
         ("gerbers", [cli, "pcb", "export", "gerbers", "--layers", "F.Cu,B.Cu,F.Paste,B.Paste,F.SilkS,B.SilkS,F.Mask,B.Mask,Edge.Cuts", "--subtract-soldermask", "--use-drill-file-origin", "--check-zones", "-o", str(gerb_dir), str(pcb_path)]),
         ("drill", [cli, "pcb", "export", "drill", "--format", "excellon", "--drill-origin", "plot", "--excellon-units", "mm", "--excellon-separate-th", "-o", str(gerb_dir), str(pcb_path)]),
         ("ipcd356", [cli, "pcb", "export", "ipcd356", "-o", str(ipc_path), str(pcb_path)]),
-        ("pos", [cli, "pcb", "export", "pos", "--side", "both", "--format", "csv", "--units", "mm", "--use-drill-file-origin", "--smd-only", "--exclude-fp-th", "--exclude-dnp", "-o", str(raw_pos), str(pcb_path)]),
+        ("pos", [cli, "pcb", "export", "pos", "--side", "both", "--format", "csv", "--units", "mm", "--use-drill-file-origin", "--smd-only", "--exclude-dnp", "-o", str(raw_pos), str(pcb_path)]),
     ]
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:

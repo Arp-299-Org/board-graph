@@ -690,6 +690,7 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertIn("270.0", cpl_txt)  # -90 wrapped to 270.0
         self.assertTrue(any("--drill-origin" in c and "plot" in c for c in seen_cmds))
         self.assertTrue(any("--smd-only" in c and "--use-drill-file-origin" in c for c in seen_cmds))
+        self.assertFalse(any("--exclude-fp-th" in c for c in seen_cmds))
 
         # 3. pipeline.py: non-blocking speculate even if downstream ignores cancel, bold VERDICT: ADJUST in gaze_placement
         t0 = time.monotonic()
