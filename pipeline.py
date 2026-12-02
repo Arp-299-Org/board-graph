@@ -338,10 +338,13 @@ def do_stage(
         prompt = (
             f"Stage 1 (parts) in {draft}.\n"
             "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
-            f"1. Use `{py} {REPO_ROOT / 'parts.py'} search <query> --source digikey|mouser` (prefer DigiKey first; use Mouser when needed) to pick the real in-stock parts for PCBWay.\n"
-            f"2. Batch-add chosen SKUs with `{py} {REPO_ROOT / 'parts.py'} add {draft} SKU1 SKU2 ... --source digikey|mouser`.\n"
-            f"3. For carrier modules or card-edge connectors not bought on DigiKey/Mouser (e.g. Daisy Seed, Teensy 4.1, API 500 card edge), run `{py} {REPO_ROOT / 'parts.py'} add-module {draft} <Name> --role <desc>`.\n"
-            "Do NOT substitute wrong part types (e.g. never swap 9mm panel pots for trimpots or 1/4-inch jacks for pin headers). Footprints and 3D STEP models happen later at layout. Do not run git commands."
+            f"In ONE shell call, pipe a JSON array of all needed parts into `{py} {REPO_ROOT / 'parts.py'} resolve {draft} --stdin`.\n"
+            "Each item in the JSON array is one of:\n"
+            '  - Exact MPN: `{"mpn": "TL072IDR"}`\n'
+            '  - Parametric DigiKey search: `{"cat": "<cat>", "q": "<keywords>", "params": {"Voltage - Rated": ">=25V"}}`\n'
+            '  - Module/board feature: `{"module": "Daisy_Seed", "role": "DSP module"}`\n'
+            "Valid `cat` names: resistor, mlcc, electrolytic, film, pot, opamp, ldo, dac, diode, led, ferrite, opto, audio_jack, dc_jack, xlr, header, encoder, tactile, pushbutton, toggle.\n"
+            "DigiKey tips: use `0.1uF` (not `100nF`), `6.35mm` (not `1/4 inch`), `cat: pot` for 9mm panel pots (never trimpots). If any item fails, fix ONLY the failed items with a follow-up `resolve` call. Do not run git commands."
         )
         session.say(prompt)
 

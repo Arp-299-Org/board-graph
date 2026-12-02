@@ -105,12 +105,11 @@ class SimplePipelineTests(unittest.TestCase):
         })
         self.assertEqual(dk["sku"], "296-1775-1-ND")
         self.assertEqual(dk["unit_price_usd"], 0.55)
-        ms = parts.parse_mouser_part({
-            "MouserPartNumber": "568-NC3FD-L-1", "ManufacturerPartNumber": "NC3FD-L-1",
-            "Manufacturer": "Neutrik", "Availability": "1,234 In Stock",
-            "PriceBreaks": [{"Price": "$4.12"}], "DataSheetUrl": "https://example.com/xlr.pdf",
-        })
-        self.assertEqual((ms["stock"], ms["unit_price_usd"]), (1234, 4.12))
+        pfs = parts.match_parametric_filters(
+            [{"ParameterId": 14, "ParameterName": "Voltage - Rated", "FilterValues": [{"ValueId": "1", "ValueName": "16V"}, {"ValueId": "2", "ValueName": "25V"}, {"ValueId": "3", "ValueName": "50V"}]}],
+            {"Voltage - Rated": ">=25V"},
+        )
+        self.assertEqual(pfs, [{"ParameterId": 14, "FilterValues": [{"Id": "2"}, {"Id": "3"}]}])
 
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": dk}}), encoding="utf-8")
         ok, msg = parts.check_project(self.proj)

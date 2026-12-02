@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Minimal Stage 1 parts tool: live DigiKey v4 + Mouser v1 sourcing only. Zero fallbacks."""
+"""Minimal Stage 1 parts tool: DigiKey v4 parametric + parallel batch sourcing. Zero fallbacks."""
 from __future__ import annotations
 
-import argparse, json, os, pathlib, re, urllib.parse, urllib.request
+import argparse, concurrent.futures, json, os, pathlib, re, sys, threading, urllib.parse, urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent
 UA = {"User-Agent": "Mozilla/5.0 (compatible; simple-parts/1.0)"}
+DK_URL = "https://api.digikey.com/products/v4/search/keyword"
+CATS = {
+    "resistor": "52", "mlcc": "60", "electrolytic": "58", "film": "62", "pot": "84",
+    "opamp": "687", "ldo": "699", "dac": "701", "diode": "280", "led": "105",
+    "ferrite": "841", "opto": "2058", "audio_jack": "434", "dc_jack": "435", "xlr": "436",
+    "header": "315", "encoder": "507", "tactile": "197", "pushbutton": "199", "toggle": "201",
+}
+_TOKEN_LOCK, _TOKEN = threading.Lock(), None
 
 
 def _load_dotenv() -> None:
@@ -24,11 +32,15 @@ def _http_json(url: str, *, data: bytes | None = None, headers: dict[str, str] |
 
 
 def _dk_headers() -> dict[str, str]:
+    global _TOKEN
     cid, sec = os.environ.get("DIGIKEY_CLIENT_ID", ""), os.environ.get("DIGIKEY_CLIENT_SECRET", "")
     if not cid or not sec:
         raise RuntimeError("Missing DIGIKEY_CLIENT_ID or DIGIKEY_CLIENT_SECRET")
-    tok = _http_json("https://api.digikey.com/v1/oauth2/token", data=urllib.parse.urlencode({"client_id": cid, "client_secret": sec, "grant_type": "client_credentials"}).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"})["access_token"]
-    return {"Authorization": f"Bearer {tok}", "X-DIGIKEY-Client-Id": cid, "X-DIGIKEY-Locale-Site": os.environ.get("DIGIKEY_LOCALE_SITE", "US"), "X-DIGIKEY-Locale-Language": os.environ.get("DIGIKEY_LOCALE_LANGUAGE", "en"), "X-DIGIKEY-Locale-Currency": os.environ.get("DIGIKEY_LOCALE_CURRENCY", "USD"), "Content-Type": "application/json", "Accept": "application/json"}
+    with _TOKEN_LOCK:
+        if _TOKEN is None:
+            body = urllib.parse.urlencode({"client_id": cid, "client_secret": sec, "grant_type": "client_credentials"}).encode()
+            _TOKEN = _http_json("https://api.digikey.com/v1/oauth2/token", data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})["access_token"]
+    return {"Authorization": f"Bearer {_TOKEN}", "X-DIGIKEY-Client-Id": cid, "X-DIGIKEY-Locale-Site": os.environ.get("DIGIKEY_LOCALE_SITE", "US"), "X-DIGIKEY-Locale-Language": os.environ.get("DIGIKEY_LOCALE_LANGUAGE", "en"), "X-DIGIKEY-Locale-Currency": os.environ.get("DIGIKEY_LOCALE_CURRENCY", "USD"), "Content-Type": "application/json", "Accept": "application/json"}
 
 
 def _infer_assembly(mounting: str, package: str, desc: str) -> str:
@@ -46,34 +58,51 @@ def parse_digikey_product(p: dict) -> dict:
     pricing = best.get("StandardPricing") or []
     params = {str(x.get("ParameterText") or ""): str(x.get("ValueText") or "") for x in (p.get("Parameters") or [])}
     mounting, pkg, desc = params.get("Mounting Type", ""), params.get("Package / Case", "") or params.get("Supplier Device Package", ""), str((p.get("Description") or {}).get("ProductDescription") or "")
-    return {"supplier": "DigiKey", "sku": str(best.get("DigiKeyProductNumber") or p.get("ManufacturerProductNumber") or ""), "mpn": str(p.get("ManufacturerProductNumber") or ""), "manufacturer": str((p.get("Manufacturer") or {}).get("Name") or ""), "stock": int(p.get("QuantityAvailable") or 0), "unit_price_usd": float(pricing[0].get("UnitPrice", 0.0)) if pricing else float(p.get("UnitPrice") or 0.0), "assembly": _infer_assembly(mounting, pkg, desc), "mounting": mounting, "package": pkg, "description": desc, "datasheet_url": str(p.get("DatasheetUrl") or "")}
+    return {"supplier": "DigiKey", "sku": str(best.get("DigiKeyProductNumber") or p.get("ManufacturerProductNumber") or ""), "mpn": str(p.get("ManufacturerProductNumber") or ""), "manufacturer": str((p.get("Manufacturer") or {}).get("Name") or ""), "stock": int(p.get("QuantityAvailable") or 0), "unit_price_usd": float(pricing[0].get("UnitPrice", 0.0)) if pricing else float(p.get("UnitPrice") or 0.0), "assembly": _infer_assembly(mounting, pkg, desc), "mounting": mounting, "package": pkg, "description": desc, "datasheet_url": str(p.get("DatasheetUrl") or ""), "parameters": params}
 
 
-def search_digikey(query: str, limit: int = 8) -> list[dict]:
-    res = _http_json("https://api.digikey.com/products/v4/search/keyword", data=json.dumps({"Keywords": query, "Limit": limit, "FilterOptionsRequest": {"MinimumQuantityAvailable": 1}}).encode(), headers=_dk_headers())
-    return [r for p in (res.get("Products") or []) if (r := parse_digikey_product(p))["stock"] > 0][:limit]
+def _num_val(text: str) -> float | None:
+    m = re.match(r"^\s*([-+]?\d+(?:\.\d+)?)\s*([mkµu]?)\s*[a-zA-Z]*", text.replace(" ", ""))
+    if not m:
+        return None
+    scale = {"m": 1e-3, "u": 1e-6, "µ": 1e-6, "k": 1e3, "": 1.0}.get(m.group(2), 1.0)
+    return float(m.group(1)) * scale
 
 
-def lookup_digikey(sku: str) -> dict:
-    res = _http_json(f"https://api.digikey.com/products/v4/search/{urllib.parse.quote(sku, safe='')}/productdetails", headers=_dk_headers())
-    return parse_digikey_product(res.get("Product") or res)
+def match_parametric_filters(avail: list[dict], want: dict[str, str]) -> list[dict]:
+    out = []
+    for k, v in want.items():
+        pf = next((x for x in avail if k.lower() in str(x.get("ParameterName") or "").lower()), None)
+        if not pf:
+            raise ValueError(f"param {k!r} not in {[x.get('ParameterName') for x in avail[:10]]}")
+        fvs = pf.get("FilterValues") or []
+        if v.startswith((">=", "<=")):
+            op, thresh = v[:2], _num_val(v[2:])
+            ids = [{"Id": str(fv["ValueId"])} for fv in fvs if (n := _num_val(str(fv.get("ValueName") or ""))) is not None and thresh is not None and (n >= thresh if op == ">=" else n <= thresh)]
+        else:
+            norm = v.replace(" ", "").lower()
+            ids = [{"Id": str(fv["ValueId"])} for fv in fvs if norm in str(fv.get("ValueName") or "").replace(" ", "").lower()]
+        if not ids:
+            raise ValueError(f"param {pf['ParameterName']}={v!r} matched none of {[fv.get('ValueName') for fv in fvs[:10]]}")
+        out.append({"ParameterId": int(pf["ParameterId"]), "FilterValues": ids[:12]})
+    return out
 
 
-def parse_mouser_part(p: dict) -> dict:
-    avail = re.search(r"([\d,]+)", str(p.get("Availability") or ""))
-    breaks = p.get("PriceBreaks") or []
-    pm = re.search(r"([\d.]+)", str(breaks[0].get("Price") or "")) if breaks else None
-    pkg, desc = str(p.get("Category") or ""), str(p.get("Description") or "")
-    return {"supplier": "Mouser", "sku": str(p.get("MouserPartNumber") or ""), "mpn": str(p.get("ManufacturerPartNumber") or ""), "manufacturer": str(p.get("Manufacturer") or ""), "stock": int(avail.group(1).replace(",", "")) if avail else 0, "unit_price_usd": float(pm.group(1)) if pm else 0.0, "assembly": _infer_assembly("", pkg, desc), "mounting": "", "package": pkg, "description": desc, "datasheet_url": str(p.get("DataSheetUrl") or "")}
-
-
-def search_mouser(query: str, limit: int = 8, *, by_part: bool = False) -> list[dict]:
-    key = os.environ.get("MOUSER_API_KEY", "")
-    if not key:
-        raise RuntimeError("Missing MOUSER_API_KEY")
-    ep, body = ("partnumber", {"SearchByPartRequest": {"mouserPartNumber": query, "partSearchOptions": "Exact"}}) if by_part else ("keyword", {"SearchByKeywordRequest": {"keyword": query, "records": limit, "startingRecord": 0, "searchOptions": "InStock"}})
-    res = _http_json(f"https://api.mouser.com/api/v1/search/{ep}?apiKey={urllib.parse.quote(key)}", data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "Accept": "application/json"})
-    return [parse_mouser_part(p) for p in ((res.get("SearchResults") or {}).get("Parts") or [])[:limit]]
+def dk_search(keywords: str, *, cat: str | None = None, params: dict[str, str] | None = None, min_stock: int = 10, sort: str = "stock", limit: int = 5) -> list[dict]:
+    cat_id = CATS.get(cat, cat) if cat else None
+    if cat and not str(cat_id).isdigit():
+        raise ValueError(f"unknown category {cat!r}; valid: {sorted(CATS)}")
+    fo: dict = {"MarketPlaceFilter": "ExcludeMarketPlace", "MinimumQuantityAvailable": min_stock, "StatusFilter": [{"Id": "0"}]}
+    if cat_id:
+        fo["CategoryFilter"] = [{"Id": str(cat_id)}]
+    sort_opt = {"Field": "Price", "SortOrder": "Ascending"} if sort == "price" else {"Field": "QuantityAvailable", "SortOrder": "Descending"}
+    res = _http_json(DK_URL, data=json.dumps({"Keywords": keywords, "Limit": 1 if (params and cat_id) else limit, "FilterOptionsRequest": fo, "SortOptions": sort_opt}).encode(), headers=_dk_headers())
+    if params and cat_id:
+        pfs = match_parametric_filters((res.get("FilterOptions") or {}).get("ParametricFilters") or [], params)
+        fo.pop("CategoryFilter", None)
+        fo["ParameterFilterRequest"] = {"CategoryFilter": {"Id": str(cat_id)}, "ParameterFilters": pfs}
+        res = _http_json(DK_URL, data=json.dumps({"Keywords": keywords, "Limit": limit, "FilterOptionsRequest": fo, "SortOptions": sort_opt}).encode(), headers=_dk_headers())
+    return [r for p in (res.get("Products") or []) if (r := parse_digikey_product(p))["stock"] >= min_stock][:limit]
 
 
 def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
@@ -81,7 +110,7 @@ def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
         return None
     url = f"https:{url}" if url.startswith("//") else url
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=15) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=5) as r:
             data = r.read()
         if data.startswith(b"%PDF-"):
             dest_dir.mkdir(parents=True, exist_ok=True)
@@ -93,6 +122,40 @@ def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
     return None
 
 
+def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[dict], list[str]]:
+    def one(spec: dict) -> dict:
+        if spec.get("module"):
+            n = str(spec["module"])
+            return {"mpn": n, "manufacturer": n, "supplier": "module", "sku": n, "assembly": "module", "stock": 1, "unit_price_usd": 0.0, "description": str(spec.get("role") or "")}
+        if spec.get("mpn"):
+            rows = dk_search(str(spec["mpn"]), min_stock=int(spec.get("min_stock", 1)), limit=5)
+            pick = next((r for r in rows if r["mpn"].upper() == str(spec["mpn"]).upper()), rows[0] if rows else None)
+            if not pick:
+                raise ValueError(f"MPN not in stock on DigiKey: {spec['mpn']}")
+        else:
+            rows = dk_search(str(spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10)), sort=str(spec.get("sort") or "stock"), limit=5)
+            if not rows:
+                raise ValueError(f"0 in-stock DigiKey hits for {spec}")
+            pick = rows[0]
+        pick["datasheet"] = try_download_pdf(pick["datasheet_url"], project_dir / "datasheets", pick["mpn"])
+        return pick
+
+    added, errors = [], []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [(spec, pool.submit(one, spec)) for spec in specs]
+        for spec, fut in futs:
+            try:
+                added.append(fut.result())
+            except Exception as exc:
+                errors.append(f"{spec}: {exc}")
+    pj = project_dir / "parts.json"
+    data = json.loads(pj.read_text(encoding="utf-8")) if pj.is_file() else {"parts": {}}
+    for item in added:
+        data["parts"][item["mpn"]] = item
+    pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return added, errors
+
+
 def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
     pj = project_dir / "parts.json"
     if not pj.is_file():
@@ -100,7 +163,7 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
     parts = json.loads(pj.read_text(encoding="utf-8")).get("parts", {})
     if not parts:
         return False, "parts.json has no parts"
-    errors: list[str] = []
+    errors = []
     for mpn, p in parts.items():
         for k in ("manufacturer", "supplier", "sku", "assembly"):
             if p.get(k) in (None, ""):
@@ -117,36 +180,28 @@ def main(argv: list[str] | None = None) -> int:
     _load_dotenv()
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("search"); s.add_argument("query"); s.add_argument("--source", choices=("digikey", "mouser"), default="digikey"); s.add_argument("--limit", type=int, default=8); s.add_argument("--json", action="store_true")
-    a = sub.add_parser("add"); a.add_argument("project", type=pathlib.Path); a.add_argument("skus", nargs="+"); a.add_argument("--source", choices=("digikey", "mouser"), default="digikey"); a.add_argument("--assembly", choices=("smt", "tht", "module"))
-    m = sub.add_parser("add-module"); m.add_argument("project", type=pathlib.Path); m.add_argument("name"); m.add_argument("--role", default="")
+    sub.add_parser("cats")
+    s = sub.add_parser("search"); s.add_argument("query"); s.add_argument("--cat"); s.add_argument("--param", action="append", default=[]); s.add_argument("--sort", choices=("stock", "price"), default="stock"); s.add_argument("--limit", type=int, default=5); s.add_argument("--json", action="store_true")
+    r = sub.add_parser("resolve"); r.add_argument("project", type=pathlib.Path); r.add_argument("--stdin", action="store_true")
     sub.add_parser("check").add_argument("project", type=pathlib.Path)
     args = ap.parse_args(argv)
 
+    if args.cmd == "cats":
+        print("\n".join(f"{k:<14} {v}" for k, v in sorted(CATS.items())))
+        return 0
     if args.cmd == "search":
-        rows = search_digikey(args.query, args.limit) if args.source == "digikey" else search_mouser(args.query, args.limit)
-        print(json.dumps(rows, indent=2) if args.json else "\n".join(f"{r['sku']} | {r['mpn']} | {r['manufacturer']} | {r['assembly']} | stock={r['stock']} | ${r['unit_price_usd']:.4f} | {r['package']} | {r['description'][:60]}" for r in rows))
+        pm = dict(p.split("=", 1) for p in args.param)
+        rows = dk_search(args.query, cat=args.cat, params=pm or None, sort=args.sort, limit=args.limit)
+        print(json.dumps(rows, indent=2) if args.json else "\n".join(f"{x['sku']} | {x['mpn']} | {x['manufacturer']} | {x['assembly']} | stock={x['stock']} | ${x['unit_price_usd']:.4f} | {x['package']} | {x['description'][:60]}" for x in rows))
         return 0
-    pj = args.project / "parts.json"
-    if args.cmd == "add":
-        data = json.loads(pj.read_text(encoding="utf-8")) if pj.is_file() else {"parts": {}}
-        for sku in args.skus:
-            item = lookup_digikey(sku) if args.source == "digikey" else (search_mouser(sku, 1, by_part=True) or [None])[0]
-            if not item or not item["mpn"] or item["stock"] <= 0:
-                raise SystemExit(f"part not found or out of stock: {sku}")
-            if args.assembly:
-                item["assembly"] = args.assembly
-            item["datasheet"] = try_download_pdf(item["datasheet_url"], args.project / "datasheets", item["mpn"])
-            data["parts"][item["mpn"]] = item
-            print(f"added {item['mpn']} ({item['supplier']} {item['sku']}, {item['assembly']}, stock={item['stock']})")
-        pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        return 0
-    if args.cmd == "add-module":
-        data = json.loads(pj.read_text(encoding="utf-8")) if pj.is_file() else {"parts": {}}
-        data["parts"][args.name] = {"mpn": args.name, "manufacturer": args.name, "supplier": "module", "sku": args.name, "assembly": "module", "stock": 1, "unit_price_usd": 0.0, "description": args.role}
-        pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        print(f"added module {args.name}")
-        return 0
+    if args.cmd == "resolve":
+        specs = json.loads(sys.stdin.read())
+        added, errors = resolve_specs(args.project, specs)
+        for item in added:
+            print(f"OK  {item['mpn']} ({item['supplier']} {item['sku']}, {item['assembly']}, stk={item['stock']}, ${item['unit_price_usd']:.2f})")
+        for err in errors:
+            print(f"ERR {err}", file=sys.stderr)
+        return 1 if errors else 0
     ok, msg = check_project(args.project)
     print(msg)
     return 0 if ok else 1
