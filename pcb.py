@@ -282,8 +282,7 @@ def auto_place(items: list[dict], board_cfg: dict, overrides: dict | None = None
         cur_x += it["w"] + 2.5
         row_h = max(row_h, it["h"])
     max_content_y = max(max_content_y, cur_y + row_h + 2.5)
-    if not fixed_h:
-        H = max(H, math.ceil((max_content_y + bot_pad) / 5.0) * 5.0)
+    H = max(H, math.ceil((max_content_y + bot_pad) / 5.0) * 5.0)
 
     # Place bottom edge parts LAST using final H
     cur_x = 12.0
