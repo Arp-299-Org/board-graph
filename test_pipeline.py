@@ -112,29 +112,13 @@ class SimplePipelineTests(unittest.TestCase):
         })
         self.assertEqual((ms["stock"], ms["unit_price_usd"]), (1234, 4.12))
 
-        (self.proj / "board" / "local.kicad_sym").write_text('(kicad_symbol_lib (symbol "TL072"))', encoding="utf-8")
-        (self.proj / "board" / "local.pretty").mkdir(parents=True)
-        fp_smd = self.proj / "board" / "local.pretty" / "SOIC-8.kicad_mod"
-        fp_smd.write_text('(footprint "SOIC-8" (pad "1" smd rect) (pad "" np_thru_hole circle) (model "${KIPRJMOD}/models/SOIC-8.step"))', encoding="utf-8")
-        fp_tht = self.proj / "board" / "local.pretty" / "DIP-8.kicad_mod"
-        fp_tht.write_text('(footprint "DIP-8" (pad "1" thru_hole circle))', encoding="utf-8")
-        self.assertEqual(parts.assembly_of(fp_smd), "smt")
-        self.assertEqual(parts.assembly_of(fp_tht), "tht")
-        (self.proj / "board" / "models").mkdir(parents=True)
-        (self.proj / "board" / "models" / "SOIC-8.step").write_text("ISO-10303-21;\n#1=CARTESIAN_POINT('',(0.0,0.0,1.75));\n", encoding="utf-8")
-        (self.proj / "datasheets").mkdir()
-        (self.proj / "datasheets" / "TL072IDR.pdf").write_bytes(b"%PDF-1.4\n")
-        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": {
-            **dk, "assembly": "smt", "symbol": "local:TL072", "footprint": "local:SOIC-8", "datasheet": "TL072IDR.pdf", "height_mm": 1.75,
-        }}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": dk}}), encoding="utf-8")
         ok, msg = parts.check_project(self.proj)
         self.assertTrue(ok, msg)
-        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": {
-            **dk, "assembly": "smt", "symbol": "local:TL072", "footprint": "local:SOIC-8", "datasheet": "TL072IDR.pdf", "height_mm": 5.0,
-        }}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": {**dk, "stock": 0}}}), encoding="utf-8")
         ok2, msg2 = parts.check_project(self.proj)
         self.assertFalse(ok2)
-        self.assertIn("STEP height 1.75 mm", msg2)
+        self.assertIn("stock <= 0", msg2)
 
 
 if __name__ == "__main__":

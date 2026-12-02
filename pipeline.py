@@ -338,10 +338,10 @@ def do_stage(
         prompt = (
             f"Stage 1 (parts) in {draft}.\n"
             "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
-            f"1. Use `{py} {REPO_ROOT / 'parts.py'} search <query> --source digikey|mouser` to pick in-stock parts for PCBWay.\n"
-            f"2. Use `{py} {REPO_ROOT / 'parts.py'} libs <query>` to find exact KiCad Lib:Symbol and Lib:Footprint names.\n"
-            f"3. Run `{py} {REPO_ROOT / 'parts.py'} add {draft} <SKU> --source digikey|mouser --sym <Lib:Sym> --fp <Lib:Fp> --height <mm>` for each part.\n"
-            "Note: `parts.py add` enforces live stock, real PDF datasheet, and a real .step 3D model matching --height. Do not run git commands."
+            f"1. Use `{py} {REPO_ROOT / 'parts.py'} search <query> --source digikey|mouser` (prefer DigiKey first; use Mouser when needed) to pick the real in-stock parts for PCBWay.\n"
+            f"2. Batch-add chosen SKUs with `{py} {REPO_ROOT / 'parts.py'} add {draft} SKU1 SKU2 ... --source digikey|mouser`.\n"
+            f"3. For carrier modules or card-edge connectors not bought on DigiKey/Mouser (e.g. Daisy Seed, Teensy 4.1, API 500 card edge), run `{py} {REPO_ROOT / 'parts.py'} add-module {draft} <Name> --role <desc>`.\n"
+            "Do NOT substitute wrong part types (e.g. never swap 9mm panel pots for trimpots or 1/4-inch jacks for pin headers). Footprints and 3D STEP models happen later at layout. Do not run git commands."
         )
         session.say(prompt)
 
