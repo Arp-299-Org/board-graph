@@ -2,27 +2,76 @@
 """Netlist sanity + optional ngspice DC/AC sim + parallel part sourcing from circuit.json."""
 from __future__ import annotations
 
-import argparse, concurrent.futures, json, pathlib, re, subprocess, sys, time
+import argparse
+import concurrent.futures
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import time
 
 REPO = pathlib.Path(__file__).resolve().parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+import kicad_lib
 import parts as parts_mod
 
-PORT_TYPES = {"module", "header", "jack_1_4", "jack_3_5", "dc_jack", "xlr", "midi_din", "encoder", "rj45"}
-
-
-def _node(net: str) -> str:
-    if net.upper() in ("GND", "0", "AGND", "DGND"):
-        return "0"
-    return "n_" + re.sub(r"[^a-zA-Z0-9_]", "_", net.replace("+", "p").replace("-", "m")).lower()
+PORT_TYPES = frozenset({"module", "header", "jack_1_4", "jack_3_5", "dc_jack", "xlr", "midi_din", "encoder", "rj45"})
+_VALUE_TYPES = frozenset({"resistor", "cap_cer", "cap_elec", "cap_film", "pot"})
+_TWO_PIN_TYPES = frozenset({"resistor", "cap_cer", "cap_elec", "cap_film", "ferrite", "diode", "led"})
 
 
 def _spice_val(val: str) -> str:
-    s = str(val).strip().replace("Ω", "").replace("Ohms", "").replace("Ohm", "").replace(" ", "")
-    s = re.sub(r"[fF]$", "", s).replace("µ", "u")
+    s = str(val).strip().replace("\u00b5", "u").replace("\u03bc", "u").replace("\u03a9", "")
+    s = re.sub(r"(?i)ohms?$", "", s).replace(" ", "")
+    if m := re.match(r"^(\d+)([rRkKmMuUnNpP])(\d+)$", s):
+        u = m.group(2)
+        unit = "" if u.lower() == "r" else ("meg" if u == "M" else u.lower())
+        return f"{m.group(1)}.{m.group(3)}{unit}"
+    s = re.sub(r"(?i)f$", "", s)
     s = re.sub(r"([0-9.])M$", r"\1meg", s)
     return re.sub(r"([0-9.])[rR]$", r"\1", s)
+
+
+def _node_mapper() -> tuple[dict[str, str], set[str]]:
+    return {}, {"0"}
+
+
+def _node_of(net: str, mapping: dict[str, str], used: set[str]) -> str:
+    if kicad_lib.is_gnd(net):
+        return "0"
+    if net in mapping:
+        return mapping[net]
+    base = "n_" + re.sub(r"[^a-zA-Z0-9_]", "_", net.replace("+", "p").replace("-", "m")).lower()
+    cand = base
+    n = 2
+    while cand in used:
+        cand = f"{base}_{n}"
+        n += 1
+    mapping[net] = cand
+    used.add(cand)
+    return cand
+
+
+def _pin(pins_ci: dict[str, str], *names: str) -> str | None:
+    for nm in names:
+        if (v := pins_ci.get(nm.lower())) is not None:
+            return v
+    return None
+
+
+def _ldo_vout(part: str) -> float:
+    s = str(part or "")
+    if re.search(r"3[._-]?3|3v3|33\b", s, re.I):
+        return 3.3
+    if re.search(r"(?:\b|[^0-9])15(?:v|\b)", s, re.I):
+        return 15.0
+    if re.search(r"(?:\b|[^0-9])12(?:v|\b)", s, re.I):
+        return 12.0
+    if re.search(r"(?:\b|[^0-9])9(?:v|\b)", s, re.I):
+        return 9.0
+    return 5.0
 
 
 def check_netlist(circuit: dict) -> list[str]:
@@ -31,88 +80,131 @@ def check_netlist(circuit: dict) -> list[str]:
         return ["circuit.json has no parts"]
     errs, net_pins = [], {}
     for ref, spec in pts.items():
-        if not spec.get("type") or not isinstance(spec.get("pins"), dict) or not spec["pins"]:
+        t = str(spec.get("type") or "").lower()
+        pins = spec.get("pins")
+        if not t or not isinstance(pins, dict) or not pins:
             errs.append(f"{ref}: missing type or pins")
             continue
-        for pin, net in spec["pins"].items():
-            net_pins.setdefault(str(net), []).append((ref, str(spec["type"])))
-    if circuit.get("sim") and not any(n.upper() in ("GND", "AGND", "0") for n in net_pins):
-        errs.append("no GND net in circuit.json")
+        if t in _VALUE_TYPES and not spec.get("value"):
+            errs.append(f"{ref}: missing value for {t}")
+        if t in _TWO_PIN_TYPES and len(pins) < 2:
+            errs.append(f"{ref}: {t} requires at least 2 pins")
+        for pin, net in pins.items():
+            ns = str(net).strip()
+            if not ns:
+                errs.append(f"{ref}.{pin}: empty net name")
+                continue
+            net_pins.setdefault(ns, []).append((ref, t))
     sim = circuit.get("sim") or {}
-    sim_nets = {str(s["net"]) for s in (sim.get("supplies") or [])} | {str(l["net"]) for l in (sim.get("loads") or [])}
+    if sim and not any(kicad_lib.is_gnd(n) for n in net_pins):
+        errs.append("no GND net in circuit.json")
+    sim_nets = {str(s["net"]) for s in (sim.get("supplies") or []) if "net" in s} | {str(l["net"]) for l in (sim.get("loads") or []) if "net" in l}
     if (sim.get("input") or {}).get("net"):
         sim_nets.add(str(sim["input"]["net"]))
     for net, conns in net_pins.items():
         if len(conns) == 1 and not net.upper().startswith("NC") and net not in sim_nets and conns[0][1] not in PORT_TYPES:
             errs.append(f"floating single-pin net {net!r} on {conns[0][0]}")
+    for chk in sim.get("checks") or []:
+        cnet = str(chk.get("dc") or chk.get("ac_db") or "")
+        if cnet and cnet not in net_pins:
+            errs.append(f"sim check references unknown net {cnet!r}")
     return errs
 
 
 def compile_spice(circuit: dict) -> str:
     sim = circuit.get("sim") or {}
-    lines = ["* Auto-generated from circuit.json",
-             ".model D1N4148 D(IS=2.52n RS=0.568 N=1.752)",
-             ".model DSCH D(IS=1u RS=0.2 N=1.05)",
-             ".model DLED D(IS=1e-18 N=2.0 RS=5)",
-             ".subckt OPAMP inp inm vp vm out",
-             "Rin inp inm 10meg",
-             "E1 mid 0 inp inm 100k",
-             "R1 mid int 1k",
-             "C1 int 0 15.9n",
-             "E2 out0 0 int 0 1",
-             "Rout out0 out 50",
-             "Dhi out vp DSCH",
-             "Dlo vm out DSCH",
-             ".ends"]
+    nmap, used = _node_mapper()
+    nd = lambda net: _node_of(str(net), nmap, used)
+
+    lines = [
+        "* Auto-generated from circuit.json",
+        ".model D1N4148 D(IS=2.52n RS=0.568 N=1.752)",
+        ".model DSCH D(IS=1u RS=0.2 N=1.05)",
+        ".model DLED D(IS=1e-18 N=2.0 RS=5)",
+        ".subckt OPAMP inp inm vp vm out",
+        "Rin inp inm 10meg",
+        "E1 mid 0 inp inm 100k",
+        "R1 mid int 1k",
+        "C1 int 0 15.9n",
+        "Bclamp out0 0 V=min(v(vp)-0.2,max(v(vm)+0.2,v(int)))",
+        "Rout out0 out 50",
+        ".ends",
+    ]
     for ref, spec in (circuit.get("parts") or {}).items():
-        t, pins = str(spec["type"]).lower(), {str(k): _node(str(v)) for k, v in spec["pins"].items()}
-        vals = list(pins.values())
+        t = str(spec["type"]).lower()
+        pins_ci = {str(k).lower(): nd(str(v)) for k, v in spec["pins"].items()}
+        vals = list(pins_ci.values())
         if t == "resistor" and len(vals) >= 2:
             lines.append(f"R_{ref} {vals[0]} {vals[1]} {_spice_val(spec['value'])}")
         elif t in ("cap_cer", "cap_elec", "cap_film") and len(vals) >= 2:
             lines.append(f"C_{ref} {vals[0]} {vals[1]} {_spice_val(spec['value'])}")
         elif t == "ferrite" and len(vals) >= 2:
             lines.append(f"R_{ref} {vals[0]} {vals[1]} 1")
-        elif t == "pot":
-            cw, wip, ccw = pins.get("CW", pins.get("3", vals[0])), pins.get("Wiper", pins.get("2", vals[1])), pins.get("CCW", pins.get("1", vals[-1]))
+        elif t == "pot" and len(vals) >= 2:
+            cw = _pin(pins_ci, "cw", "3")
+            wip = _pin(pins_ci, "wiper", "2")
+            ccw = _pin(pins_ci, "ccw", "1")
             half = f"({_spice_val(spec['value'])}/2)"
-            lines += [f"R_{ref}_A {cw} {wip} {{{half}}}", f"R_{ref}_B {wip} {ccw} {{{half}}}"]
+            if cw and wip and ccw:
+                lines += [f"R_{ref}_A {cw} {wip} {{{half}}}", f"R_{ref}_B {wip} {ccw} {{{half}}}"]
+            elif wip and (cw or ccw):
+                lines.append(f"R_{ref} {wip} {cw or ccw} {{{half}}}")
         elif t == "diode" and len(vals) >= 2:
-            a, k = pins.get("A", pins.get("1", vals[0])), pins.get("K", pins.get("2", vals[1]))
-            mdl = "DSCH" if any(x in str(spec.get("part") or "").upper() for x in ("SS", "5819", "B140")) else "D1N4148"
-            lines.append(f"D_{ref} {a} {k} {mdl}")
+            a, k = _pin(pins_ci, "a", "1"), _pin(pins_ci, "k", "2")
+            if a and k:
+                mdl = "DSCH" if any(x in str(spec.get("part") or "").upper() for x in ("SS", "5819", "B140")) else "D1N4148"
+                lines.append(f"D_{ref} {a} {k} {mdl}")
         elif t == "led" and len(vals) >= 2:
-            a, k = pins.get("A", pins.get("1", vals[0])), pins.get("K", pins.get("2", vals[1]))
-            lines.append(f"D_{ref} {a} {k} DLED")
+            a, k = _pin(pins_ci, "a", "1"), _pin(pins_ci, "k", "2")
+            if a and k:
+                lines.append(f"D_{ref} {a} {k} DLED")
         elif t == "opamp":
-            vp, vm = pins.get("8", "0"), pins.get("4", "0")
-            if all(k in pins for k in ("1", "2", "3")):
-                lines.append(f"X_{ref}A {pins['3']} {pins['2']} {vp} {vm} {pins['1']} OPAMP")
-            if all(k in pins for k in ("5", "6", "7")):
-                lines.append(f"X_{ref}B {pins['5']} {pins['6']} {vp} {vm} {pins['7']} OPAMP")
-        elif t == "ldo" and "IN" in pins and "OUT" in pins:
-            vout = 3.3 if "3.3" in str(spec.get("part") or "") else 5.0
-            lines.append(f"V_{ref} {pins['OUT']} 0 DC {vout}")
+            if "11" in pins_ci and "14" in pins_ci:
+                vp, vm = pins_ci.get("4", "0"), pins_ci.get("11", "0")
+                chans = (("A", "3", "2", "1"), ("B", "5", "6", "7"), ("C", "10", "9", "8"), ("D", "12", "13", "14"))
+            elif "6" in pins_ci and "7" in pins_ci and "5" not in pins_ci:
+                vp, vm = pins_ci.get("7", "0"), pins_ci.get("4", "0")
+                chans = (("A", "3", "2", "6"),)
+            else:
+                vp, vm = pins_ci.get("8", "0"), pins_ci.get("4", "0")
+                chans = (("A", "3", "2", "1"), ("B", "5", "6", "7"))
+            for ch, ip, im, outp in chans:
+                if ip in pins_ci and im in pins_ci and outp in pins_ci:
+                    lines.append(f"X_{ref}{ch} {pins_ci[ip]} {pins_ci[im]} {vp} {vm} {pins_ci[outp]} OPAMP")
+        elif t == "ldo":
+            inp = _pin(pins_ci, "in", "vin", "1", "3")
+            outp = _pin(pins_ci, "out", "vout", "2")
+            if inp and outp and inp != outp:
+                vout = _ldo_vout(str(spec.get("part") or ""))
+                lines.append(f"B_{ref} {outp} 0 V=v({inp})>{vout + 0.5:.2f}?{vout:.2f}:max(0,v({inp})-0.5)")
+
     for i, sup in enumerate(sim.get("supplies") or []):
-        lines.append(f"V_SUP{i} {_node(sup['net'])} 0 DC {sup['v']}")
+        lines.append(f"V_SUP{i} {nd(sup['net'])} 0 DC {sup['v']}")
+    ac_mag = 1.0
     if inp := sim.get("input"):
-        n_in = _node(inp["net"])
-        lines.append(f"V_IN n_src_in 0 DC 0 AC {inp.get('ac', 1.0)}")
-        lines.append(f"R_IN n_src_in {n_in} {inp.get('src_r', 1000)}")
+        ac_mag = float(inp.get("ac", 1.0))
+        lines.append(f"V_IN n_src_in 0 DC 0 AC {ac_mag}")
+        lines.append(f"R_IN n_src_in {nd(inp['net'])} {inp.get('src_r', 1000)}")
     for i, ld in enumerate(sim.get("loads") or []):
-        lines.append(f"R_LD{i} {_node(ld['net'])} 0 {ld.get('r', 100000)}")
+        lines.append(f"R_LD{i} {nd(ld['net'])} 0 {ld.get('r', 100000)}")
+
     lines += [".control", "set noaskquit", "op"]
     for chk in sim.get("checks") or []:
         if "dc" in chk:
-            lines.append(f"echo DC_MEAS {chk['dc']} $&v({_node(chk['dc'])})")
+            lines.append(f"echo DC_MEAS {chk['dc']} $&v({nd(chk['dc'])})")
     ac_checks = [c for c in (sim.get("checks") or []) if "ac_db" in c]
     if ac_checks:
-        lines.append("ac dec 10 20 20000")
-        for chk in ac_checks:
-            nd = _node(chk["ac_db"])
-            lines += [f"let g = db(v({nd}))", f"meas ac vmin min g from={chk.get('f_low', 20)} to={chk.get('f_high', 20000)}",
-                      f"meas ac vmax max g from={chk.get('f_low', 20)} to={chk.get('f_high', 20000)}",
-                      f"echo AC_MEAS {chk['ac_db']} $&vmin $&vmax"]
+        f_min = min(float(c.get("f_low", 20)) for c in ac_checks)
+        f_max = max(float(c.get("f_high", 20000)) for c in ac_checks)
+        lines.append(f"ac dec 10 {f_min:g} {f_max:g}")
+        for i, chk in enumerate(ac_checks):
+            n_ac = nd(chk["ac_db"])
+            lines += [
+                f"let g_{i} = db(v({n_ac})/{ac_mag:g})",
+                f"meas ac vmin_{i} min g_{i} from={chk.get('f_low', 20)} to={chk.get('f_high', 20000)}",
+                f"meas ac vmax_{i} max g_{i} from={chk.get('f_low', 20)} to={chk.get('f_high', 20000)}",
+                f"echo AC_MEAS {chk['ac_db']} $&vmin_{i} $&vmax_{i}",
+            ]
     lines += ["quit", ".endc", ".end"]
     return "\n".join(lines) + "\n"
 
@@ -133,11 +225,17 @@ def run_sim(project_dir: pathlib.Path, *, enabled: bool = True) -> tuple[bool, s
         return True, "netlist ok (sim skipped)", dt
     cir = project_dir / "sim.cir"
     cir.write_text(compile_spice(circuit), encoding="utf-8")
-    proc = subprocess.run(["ngspice", "-b", str(cir)], capture_output=True, text=True, timeout=15, check=False)
+    try:
+        proc = subprocess.run(["ngspice", "-b", str(cir)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return False, f"ngspice error: {exc}", round(time.monotonic() - t0, 2)
     out = proc.stdout + "\n" + proc.stderr
     dc_vals = {m.group(1): float(m.group(2)) for m in re.finditer(r"DC_MEAS\s+(\S+)\s+([-+0-9.eE]+)", out)}
     ac_vals = {m.group(1): (float(m.group(2)), float(m.group(3))) for m in re.finditer(r"AC_MEAS\s+(\S+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)", out)}
     fails, notes = [], []
+    if proc.returncode != 0 or re.search(r"(?m)^Error:", out):
+        err_lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith(("Error:", "ERROR:"))]
+        fails.append(f"ngspice exited {proc.returncode}: {'; '.join(err_lines[:2]) or out[-150:].strip()}")
     for chk in sim["checks"]:
         if "dc" in chk:
             net = chk["dc"]
@@ -177,7 +275,17 @@ def main(argv: list[str] | None = None) -> int:
         ok, msg, dt = run_sim(args.project, enabled=not args.no_sim)
         print(f"{msg} (det_sim={dt:.2f}s)")
         return 0 if ok else 1
-    parts_mod._load_dotenv()
+
+    # Fail fast on netlist errors BEFORE burning supplier API quota
+    cj = args.project / "circuit.json"
+    if not cj.is_file():
+        print("SIM: FAIL - missing circuit.json", file=sys.stderr)
+        return 1
+    if net_errs := check_netlist(json.loads(cj.read_text(encoding="utf-8"))):
+        print(f"SIM: FAIL - {'; '.join(net_errs)}", file=sys.stderr)
+        return 1
+
+    kicad_lib.load_dotenv()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f_sim = pool.submit(run_sim, args.project, enabled=not args.no_sim)
         f_pts = pool.submit(parts_mod.resolve_circuit, args.project, supplier=args.supplier)

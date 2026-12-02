@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lean circuit runner: Save-As drafts, persistent agy session, parallel sourcing + sim."""
+"""Lean end-to-end circuit runner: Save-As drafts, persistent agy session, speculative execution."""
 from __future__ import annotations
 
 import argparse
@@ -8,8 +8,8 @@ import datetime
 import json
 import os
 import pathlib
-import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -18,11 +18,12 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+import kicad_lib
 
 LOG_FILE = "pipeline.log"
 DRAFT_DIR = "_draft"
 SAVED_FOLDERS = ("docs", "board", "datasheets")
-SAVED_FILES = ("circuit.json", "parts.json", "sim_report.json", "placement.json")
+SAVED_FILES = ("circuit.json", "parts.json", "sim_report.json", "sim.cir", "placement.json")
 
 
 def log_event(project_dir: pathlib.Path, message: str) -> None:
@@ -52,7 +53,7 @@ def save_as_draft(project_dir: pathlib.Path) -> pathlib.Path:
 
 def accept_draft(project_dir: pathlib.Path, draft: pathlib.Path) -> None:
     """Draft passed verification: overwrite saved files with the draft and delete the draft."""
-    for folder in ("board", "datasheets"):
+    for folder in SAVED_FOLDERS:
         src = draft / folder
         dst = project_dir / folder
         if src.is_dir():
@@ -61,8 +62,11 @@ def accept_draft(project_dir: pathlib.Path, draft: pathlib.Path) -> None:
             shutil.copytree(src, dst)
     for fname in SAVED_FILES:
         src = draft / fname
+        dst = project_dir / fname
         if src.is_file():
-            shutil.copy2(src, project_dir / fname)
+            shutil.copy2(src, dst)
+        elif dst.is_file():
+            dst.unlink(missing_ok=True)
     shutil.rmtree(draft, ignore_errors=True)
 
 
@@ -74,6 +78,44 @@ def discard_draft(draft: pathlib.Path) -> None:
 
 def run_cmd(cmd: list[str], cwd: pathlib.Path, env: dict[str, str] | None = None, timeout: int = 600) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+
+
+class CancelToken:
+    """Thread-safe cancellation event that also terminates tracked child subprocesses."""
+
+    def __init__(self) -> None:
+        self._ev = threading.Event()
+        self._lock = threading.Lock()
+        self._procs: list[subprocess.Popen] = []
+
+    def is_set(self) -> bool:
+        return self._ev.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return self._ev.wait(timeout)
+
+    def track(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.append(proc)
+        if self._ev.is_set():
+            self.kill_all()
+
+    def kill_all(self) -> None:
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    if hasattr(os, "killpg"):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    else:
+                        p.kill()
+                except Exception:
+                    pass
+
+    def set(self) -> None:
+        self._ev.set()
+        self.kill_all()
 
 
 class AgentSession:
@@ -135,10 +177,12 @@ def do_design(
     py = sys.executable
     session = doer or AgentSession("DOER", draft)
     if session.turns > 0 and last_error:
-        session.say(
+        rc, reply = session.say(
             f"Verification rejected your work:\n{last_error}\n\n"
             f"Fix those exact points in {draft} without redoing what already worked. Do not run git commands."
         )
+        if rc != 0:
+            raise RuntimeError(f"DOER exited {rc}: {reply[-200:].strip()}")
         return
 
     sim_flag = "" if use_sim else " --no-sim"
@@ -160,7 +204,9 @@ def do_design(
         f"2. Run `{py} {REPO_ROOT / 'sim.py'} build {draft}{sim_flag}{sup_flag}` (runs electrical sim + part sourcing in parallel). "
         "If anything fails, fix ONLY the failing part/net in `circuit.json` and re-run until exit 0. Do not run git commands."
     )
-    session.say(prompt)
+    rc, reply = session.say(prompt)
+    if rc != 0:
+        raise RuntimeError(f"DOER exited {rc}: {reply[-200:].strip()}")
 
 
 def check_design(draft: pathlib.Path, *, use_sim: bool = True) -> tuple[bool, str]:
@@ -175,20 +221,30 @@ def check_design(draft: pathlib.Path, *, use_sim: bool = True) -> tuple[bool, st
 
 
 def speculate(gate_fn, downstream_fn):
-    """Charge ahead with downstream_fn while gate_fn runs; cancel & discard if gate fails."""
-    cancel = threading.Event()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        g_fut = pool.submit(gate_fn)
-        d_fut = pool.submit(downstream_fn, cancel)
+    """Charge ahead with downstream_fn while gate_fn runs; cancel & return immediately if gate fails."""
+    cancel = CancelToken()
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    g_fut = pool.submit(gate_fn)
+    d_fut = pool.submit(downstream_fn, cancel)
+    try:
         gate_ok, gate_msg = g_fut.result()
-        if not gate_ok:
-            cancel.set()
-            try:
-                d_fut.result(timeout=10)
-            except Exception:
-                pass
-            return False, gate_msg, None
-        return True, gate_msg, d_fut.result()
+    except Exception:
+        cancel.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    if not gate_ok:
+        cancel.set()
+        try:
+            d_fut.result(timeout=1.5)
+        except Exception:
+            pass
+        pool.shutdown(wait=False, cancel_futures=True)
+        return False, gate_msg, None
+    try:
+        res = d_fut.result()
+    finally:
+        pool.shutdown(wait=True)
+    return True, gate_msg, res
 
 
 def gaze_placement(draft: pathlib.Path, renders_dir: pathlib.Path, session: AgentSession | None = None) -> tuple[bool, str, dict | None]:
@@ -207,18 +263,68 @@ def gaze_placement(draft: pathlib.Path, renders_dir: pathlib.Path, session: Agen
         "Otherwise end with:\nVERDICT: ADJUST - <short reason>\n"
         'followed by a JSON block with only the coordinate overrides to apply, e.g.:\n```json\n{"parts": {"J1": {"x": 25.0, "y": 4.0, "rot": 180}}}\n```'
     )
-    rc, output = gazer.say(prompt)
-    if rc != 0:
-        return False, f"gaze exited {rc}: {output[-200:].strip()}", None
-    for line in reversed(output.splitlines()):
-        clean = line.strip()
-        if clean.startswith("VERDICT: PASS"):
-            return True, "gaze passed", None
-        if clean.startswith("VERDICT: ADJUST"):
-            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", output, re.DOTALL)
-            patch = json.loads(m.group(1)) if m else None
-            return False, clean, patch
+    for turn in range(2):
+        rc, output = gazer.say(prompt if turn == 0 else "Please end with an explicit `VERDICT: PASS` or `VERDICT: ADJUST - <reason>` followed by valid JSON.")
+        if rc != 0:
+            return False, f"gaze exited {rc}: {output[-200:].strip()}", None
+        for line in reversed(output.splitlines()):
+            clean = line.strip().strip("*` ")
+            if clean.startswith("VERDICT: PASS"):
+                return True, "gaze passed", None
+            if clean.startswith("VERDICT: ADJUST"):
+                patch = kicad_lib.extract_json_block(output)
+                return False, clean, patch
     return False, f"gaze did not emit VERDICT: PASS/ADJUST ({output[-180:].strip()})", None
+
+
+def _run_downstream(project_dir: pathlib.Path, draft: pathlib.Path, *, speculative: bool) -> None:
+    import custom_fp
+    import package
+    import pcb
+    import route
+
+    hyd = custom_fp.hydrate_custom_parts(draft)
+    log_event(project_dir, f"HYDRATE custom={hyd['custom_built']} steps={hyd['steps_filled']} llm={hyd['llm_s']}s det={hyd['det_s']}s")
+
+    gazer = AgentSession("GAZE", draft, transcript=project_dir / "chat_gaze.txt")
+    renders_dir = draft / "board" / "renders"
+    for g_attempt in range(1, 3):
+        pcb_path, meta, dt_emit = pcb.emit_pcb(draft)
+        rep_pcb = pcb.check_and_render(pcb_path, renders_dir)
+        log_event(project_dir, f"PCB ({meta['width_mm']}x{meta['height_mm']}mm) ok={rep_pcb['ok']} det_emit={dt_emit}s det_drc={rep_pcb['det_drc_sec']}s det_render={rep_pcb['det_render_sec']}s")
+        if not rep_pcb["ok"]:
+            raise RuntimeError(f"PCB DRC/render failed: {'; '.join(rep_pcb['errors'][:3])}")
+
+        patch_holder: list[dict | None] = [None]
+        def _gaze_gate() -> tuple[bool, str]:
+            ok, msg, patch = gaze_placement(draft, renders_dir, session=gazer)
+            patch_holder[0] = patch
+            return ok, msg
+
+        if speculative:
+            g_ok, g_msg, r_rep = speculate(_gaze_gate, lambda cancel: route.route_pcb(pcb_path, render=True, cancel=cancel))
+        else:
+            g_ok, g_msg = _gaze_gate()
+            r_rep = route.route_pcb(pcb_path, render=True) if g_ok else None
+
+        if g_ok:
+            if not r_rep or not r_rep["ok"]:
+                raise RuntimeError(f"Routing failed: {r_rep}")
+            log_event(project_dir, f"ROUTE ok=True tracks={r_rep['tracks']} vias={r_rep['vias']} det_route={r_rep['det_route_sec']}s det_drc={r_rep['det_drc_sec']}s")
+            break
+        log_event(project_dir, f"GAZE attempt {g_attempt}: {g_msg}")
+        if g_attempt == 2 or not patch_holder[0]:
+            raise RuntimeError(f"GAZE rejected placement: {g_msg}")
+        pl_path = draft / "placement.json"
+        pl = json.loads(pl_path.read_text(encoding="utf-8"))
+        ov = pl.setdefault("overrides", {})
+        for ref, coords in (patch_holder[0].get("parts") or patch_holder[0]).items():
+            if isinstance(coords, dict):
+                ov[ref] = coords
+        pl_path.write_text(json.dumps(pl, indent=2) + "\n", encoding="utf-8")
+
+    pkg = package.package_project(draft)
+    log_event(project_dir, f"PACKAGE zip={pkg['gerbers_zip']} bom={pkg['bom_rows']} cpl={pkg['cpl_rows']} det_pkg={pkg['det_pkg_sec']}s")
 
 
 def run_pipeline(
@@ -227,11 +333,14 @@ def run_pipeline(
     max_retries: int = 3,
     use_sim: bool = True,
     supplier: str | None = None,
+    speculative: bool = True,
+    full: bool | None = None,
     do_fn=do_design,
     check_fn=check_design,
 ) -> int:
     project_dir = project_dir.resolve()
     t_start = time.monotonic()
+    run_full = (do_fn is do_design and check_fn is check_design) if full is None else full
     log_event(project_dir, f"START project={project_dir.name} sim={'on' if use_sim else 'off'}")
 
     draft = save_as_draft(project_dir)
@@ -268,10 +377,10 @@ def run_pipeline(
         timing = f"do={do_sec:.1f}s llm={max(0.0, do_sec - det_wall):.1f}s det_parts={det_parts:.2f}s det_sim={det_sim:.2f}s"
 
         t1 = time.monotonic()
-        if check_fn is check_design:
-            passed, reason = check_design(draft, use_sim=use_sim)
-        else:
-            passed, reason = check_fn(draft)
+        try:
+            passed, reason = check_design(draft, use_sim=use_sim) if check_fn is check_design else check_fn(draft)
+        except Exception as exc:
+            passed, reason = False, f"CHECK crashed: {exc}"
         chk_sec = time.monotonic() - t1
         if passed:
             log_event(project_dir, f"PASS ({timing} check={chk_sec:.1f}s): {reason}")
@@ -284,20 +393,37 @@ def run_pipeline(
         log_event(project_dir, f"STOP failed after {max_retries} attempts; deleted _draft/ and kept saved files.")
         return 1
 
+    if run_full:
+        try:
+            _run_downstream(project_dir, draft, speculative=speculative)
+        except Exception as exc:
+            discard_draft(draft)
+            log_event(project_dir, f"STOP downstream failed: {exc}")
+            return 1
+
     accept_draft(project_dir, draft)
     log_event(project_dir, f"DONE saved in {time.monotonic() - t_start:.1f}s")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    kicad_lib.load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=pathlib.Path, help="Project directory")
     parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries")
     parser.add_argument("--no-sim", action="store_true", help="Skip ngspice electrical simulation")
     parser.add_argument("--supplier", choices=("digikey", "mouser"), default=None, help="Part supplier")
     parser.add_argument("--no-speculative", action="store_true", help="Wait for gates instead of charging ahead speculatively")
+    parser.add_argument("--design-only", action="store_true", help="Stop after design, parts sourcing, and simulation")
     args = parser.parse_args(argv)
-    return run_pipeline(args.project, max_retries=args.max_retries, use_sim=not args.no_sim, supplier=args.supplier)
+    return run_pipeline(
+        args.project,
+        max_retries=args.max_retries,
+        use_sim=not args.no_sim,
+        supplier=args.supplier,
+        speculative=not args.no_speculative,
+        full=not args.design_only,
+    )
 
 
 if __name__ == "__main__":

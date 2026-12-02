@@ -599,6 +599,81 @@ class SimplePipelineTests(unittest.TestCase):
                     clr = math.hypot(dx, dy_) - w / 2.0
                     self.assertGreaterEqual(clr, req, f"clearance violation {clr:.3f}mm on {net} vs {p.net or 'NPTH'}")
 
+    def test_pass6_sim_package_and_pipeline_invariants(self) -> None:
+        # 1. sim.py: _spice_val RKM/micro/case, non-loading Bclamp opamp, single/quad opamp, LDO 3.3V, node collision, AC unique vars
+        self.assertEqual(sim._spice_val("4k7"), "4.7k")
+        self.assertEqual(sim._spice_val("4R7"), "4.7")
+        self.assertEqual(sim._spice_val("2M2"), "2.2meg")
+        self.assertEqual(sim._spice_val("10\u03bcf"), "10u")
+        self.assertEqual(sim._spice_val("10Mohms"), "10meg")
+        deck = sim.compile_spice({
+            "parts": {
+                "U1": {"type": "opamp", "part": "TL071", "pins": {"2": "INM", "3": "INP", "4": "GND", "6": "OUT", "7": "V+"}},
+                "U2": {"type": "ldo", "part": "LD1117V33", "pins": {"in": "V+", "out": "Vp", "gnd": "GND"}},
+                "R1": {"type": "resistor", "value": "4k7", "pins": {"1": "OUT", "2": "INM"}},
+            },
+            "sim": {
+                "supplies": [{"net": "V+", "v": 9.0}],
+                "input": {"net": "INP", "ac": 2.0},
+                "checks": [{"dc": "Vp", "min": 3.2, "max": 3.4}, {"ac_db": "OUT", "f_low": 10, "f_high": 40000, "min_db": -1, "max_db": 1}],
+            },
+        })
+        self.assertIn("Bclamp out0 0 V=min(v(vp)-0.2,max(v(vm)+0.2,v(int)))", deck)
+        self.assertIn("X_U1A", deck)
+        self.assertIn("3.30", deck)
+        self.assertIn("ac dec 10 10 40000", deck)
+        self.assertIn("db(v(n_out)/2)", deck)
+        self.assertIn("vmin_0", deck)
+        # V+ and Vp must not collide to the same SPICE node
+        self.assertIn("n_vp_2", deck)
+        self.assertTrue(any("unknown net" in e for e in sim.check_netlist({"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "A", "2": "GND"}}}, "sim": {"checks": [{"dc": "NOPE", "min": 0, "max": 1}]}})))
+
+        # 2. package.py: aligned origin flags, SMT-only CPL (keeps SMT Hall sensor H1, drops THT/mounting hole), comma BOM
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"R1": {"type": "resistor", "value": "10k"}, "R2": {"type": "resistor", "value": "10k"}, "H1": {"type": "ic", "part": "HALL"}, "J1": {"type": "jack_1_4"}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {
+            "R10K": {"manufacturer": "Y", "supplier": "Mouser", "sku": "1", "assembly": "smt", "footprint": "R:0805", "description": "10k", "refs": ["R1", "R2"]},
+            "HALL1": {"manufacturer": "T", "supplier": "Mouser", "sku": "2", "assembly": "smt", "footprint": "SOT23", "description": "Hall", "refs": ["H1"]},
+            "JACK1": {"manufacturer": "N", "supplier": "Mouser", "sku": "3", "assembly": "tht", "footprint": "J:1", "description": "Jack", "refs": ["J1"]},
+        }}), encoding="utf-8")
+        (self.proj / "board" / "proj.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
+        seen_cmds = []
+        def fake_pkg_run(cmd, **kw):
+            seen_cmds.append(cmd)
+            out = pathlib.Path(cmd[cmd.index("-o") + 1])
+            if "gerbers" in cmd:
+                (out / "proj-F_Cu.gtl").write_text("G04*", encoding="utf-8")
+            elif "drill" in cmd:
+                (out / "proj-PTH.drl").write_text("M48", encoding="utf-8")
+            elif "ipcd356" in cmd:
+                out.write_text("P  JOB", encoding="utf-8")
+            elif "pos" in cmd:
+                out.write_text("Ref,Val,Package,PosX,PosY,Rot,Side\nR1,10k,0805,10.0,20.0,-90.0,top\nH1,HALL,SOT23,15.0,15.0,0.0,top\nJ1,JACK,THT,5.0,5.0,0.0,top\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        with mock.patch.object(package.subprocess, "run", side_effect=fake_pkg_run):
+            rep = package.package_project(self.proj, skip_drc=True)
+        self.assertEqual(rep["cpl_rows"], 2)  # R1 + SMT Hall sensor H1; THT J1 excluded
+        bom_txt = (self.proj / "board" / "fab" / rep["bom"]).read_text(encoding="utf-8")
+        self.assertIn('"R1, R2"', bom_txt)
+        cpl_txt = (self.proj / "board" / "fab" / rep["cpl"]).read_text(encoding="utf-8")
+        self.assertIn("270.0", cpl_txt)  # -90 wrapped to 270.0
+        self.assertTrue(any("--drill-origin" in c and "plot" in c for c in seen_cmds))
+        self.assertTrue(any("--smd-only" in c and "--use-drill-file-origin" in c for c in seen_cmds))
+
+        # 3. pipeline.py: non-blocking speculate even if downstream ignores cancel, bold VERDICT: ADJUST in gaze_placement
+        t0 = time.monotonic()
+        ok, msg, res = pipeline.speculate(lambda: (False, "gate failed"), lambda cancel: time.sleep(30))
+        self.assertFalse(ok)
+        self.assertIsNone(res)
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+        rdir = self.proj / "board" / "renders"
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "3d_top.png").write_bytes(b"PNG")
+        with mock.patch("pipeline.AgentSession.say", return_value=(0, '**VERDICT: ADJUST** - move J1\n{"parts": {"J1": {"x": 12.0, "y": 5.0, "rot": 180}}}')):
+            g_ok, g_msg, patch = pipeline.gaze_placement(self.proj, rdir)
+        self.assertFalse(g_ok)
+        self.assertEqual(patch, {"parts": {"J1": {"x": 12.0, "y": 5.0, "rot": 180}}})
+
 
 if __name__ == "__main__":
     unittest.main()
