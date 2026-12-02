@@ -353,7 +353,7 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
         ds_name = str(info.get("datasheet") or "")
         ds = project_dir / "datasheets" / ds_name if ds_name else None
         if (not ds or not ds.is_file()) and info.get("datasheet_url"):
-            dl = parts.try_download_pdf(project_dir, mpn, info["datasheet_url"])
+            dl = parts.try_download_pdf(info["datasheet_url"], project_dir / "datasheets", mpn)
             if dl:
                 info["datasheet"] = dl
                 ds = project_dir / "datasheets" / dl
