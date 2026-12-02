@@ -328,9 +328,9 @@ def do_stage(
         prompt = (
             f"Stage 1 (parts) in {draft}.\n"
             "Read docs/PRODUCT_TRUTH.md and board/DECISIONS.md.\n"
-            f"1. Use `{py} {SCRIPTS / 'board_part_search.py'} ...` to pick in-stock LCSC SMT parts.\n"
-            f"2. Run `{py} {SCRIPTS / 'board_part_fetch.py'} --lcsc <CODE> --render --eda` for each chosen part.\n"
-            "3. Inspect each rendered datasheet and record accurate `height_mm` in hardware/reference/parts.json.\n"
+            f"1. Use `{py} {TOOL_ROOT / 'parts.py'} search <query> --source digikey|mouser` to pick in-stock parts for PCBWay.\n"
+            f"2. Use `{py} {TOOL_ROOT / 'parts.py'} libs <query>` to find exact KiCad Lib:Symbol and Lib:Footprint names.\n"
+            f"3. Run `{py} {TOOL_ROOT / 'parts.py'} add {draft} <SKU> --source digikey|mouser --sym <Lib:Sym> --fp <Lib:Fp> --height <mm>` for each part.\n"
             "Do not run git commands."
         )
         session.say(prompt)
@@ -386,27 +386,8 @@ def check_stage(
     py = sys.executable
 
     if stage == "parts":
-        if not f["parts_json"].is_file():
-            return False, "missing hardware/reference/parts.json"
-        parts = json.loads(f["parts_json"].read_text(encoding="utf-8")).get("parts", {})
-        if len(parts) < 2:
-            return False, f"expected >= 2 parts in parts.json, found {len(parts)}"
-        for mpn, spec in parts.items():
-            sheet = spec.get("datasheet")
-            if not sheet or not (f["datasheets"] / sheet).is_file():
-                return False, f"{mpn}: missing datasheet PDF {sheet!r}"
-            if spec.get("height_mm") is None:
-                return False, f"{mpn}: missing height_mm in parts.json"
-        if not f["sym_lib"].is_file() or not f["fp_lib"].is_dir() or not list(f["fp_lib"].glob("*.kicad_mod")):
-            return False, "missing imported KiCad symbol or footprint library"
-        import board_space
-        steps = list(f["models_dir"].glob("*.step")) if f["models_dir"].is_dir() else []
-        if not steps:
-            return False, "no STEP 3D models in board/models/"
-        for step in steps:
-            if board_space.model_bounds(step) is None:
-                return False, f"unreadable STEP model: {step.name}"
-        return True, f"{len(parts)} parts, {len(steps)} STEP models verified"
+        import parts
+        return parts.check_project(draft)
 
     elif stage == "schematic":
         if not f["schematic"].is_file() or not f["pcb"].is_file() or not f["bom"].is_file():

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import parts
 import pipeline
 
 
@@ -88,6 +89,39 @@ class SimplePipelineTests(unittest.TestCase):
         txt = transcript.read_text(encoding="utf-8")
         self.assertIn("DOER turn 1", txt)
         self.assertIn("DOER turn 2", txt)
+
+    def test_parts_parsers_and_check_project(self) -> None:
+        dk = parts.parse_digikey_product({
+            "ManufacturerProductNumber": "TL072IDR",
+            "Manufacturer": {"Name": "Texas Instruments"},
+            "QuantityAvailable": 5000,
+            "DatasheetUrl": "https://example.com/tl072.pdf",
+            "Description": {"ProductDescription": "IC OPAMP JFET 2 CIRCUIT 8SOIC"},
+            "ProductVariations": [
+                {"DigiKeyProductNumber": "296-1775-2-ND", "MinimumOrderQuantity": 2500, "PackageType": {"Name": "Tape & Reel"}, "StandardPricing": [{"UnitPrice": 0.25}]},
+                {"DigiKeyProductNumber": "296-1775-1-ND", "MinimumOrderQuantity": 1, "PackageType": {"Name": "Cut Tape"}, "StandardPricing": [{"UnitPrice": 0.55}]},
+            ],
+            "Parameters": [{"ParameterText": "Mounting Type", "ValueText": "Surface Mount"}, {"ParameterText": "Package / Case", "ValueText": "8-SOIC"}],
+        })
+        self.assertEqual(dk["sku"], "296-1775-1-ND")
+        self.assertEqual(dk["unit_price_usd"], 0.55)
+        ms = parts.parse_mouser_part({
+            "MouserPartNumber": "568-NC3FD-L-1", "ManufacturerPartNumber": "NC3FD-L-1",
+            "Manufacturer": "Neutrik", "Availability": "1,234 In Stock",
+            "PriceBreaks": [{"Price": "$4.12"}], "DataSheetUrl": "https://example.com/xlr.pdf",
+        })
+        self.assertEqual((ms["stock"], ms["unit_price_usd"]), (1234, 4.12))
+
+        (self.proj / "board" / "local.kicad_sym").write_text('(kicad_symbol_lib (symbol "TL072"))', encoding="utf-8")
+        (self.proj / "board" / "local.pretty").mkdir(parents=True)
+        (self.proj / "board" / "local.pretty" / "SOIC-8.kicad_mod").write_text('(footprint "SOIC-8" (pad "1" smd rect))', encoding="utf-8")
+        (self.proj / "datasheets").mkdir()
+        (self.proj / "datasheets" / "TL072IDR.pdf").write_bytes(b"%PDF-1.4\n")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": {
+            **dk, "assembly": "smt", "symbol": "local:TL072", "footprint": "local:SOIC-8", "datasheet": "TL072IDR.pdf", "height_mm": 1.75,
+        }}}), encoding="utf-8")
+        ok, msg = parts.check_project(self.proj)
+        self.assertTrue(ok, msg)
 
 
 if __name__ == "__main__":
