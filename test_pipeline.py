@@ -152,6 +152,21 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertIn("R_R1 n_vcc n_vref 10k", deck)
         self.assertIn("X_U1A n_vref n_out n_vcc 0 n_out OPAMP", deck)
 
+    def test_led_and_header_constraints(self) -> None:
+        h1 = parts.spec_to_digikey({"type": "header", "positions": 24})
+        self.assertEqual(h1["params"]["Number of Positions"], "24")
+        self.assertEqual(h1["params"]["Number of Rows"], "1")
+        h2 = parts.spec_to_digikey({"type": "header", "positions": 20, "rows": 2})
+        self.assertEqual(h2["params"]["Number of Rows"], "2")
+
+        led_spec = parts.spec_to_digikey({"type": "led", "color": "red", "mount": "THT"})
+        self.assertTrue(led_spec.get("single_led"))
+        self.assertFalse(parts._ok_candidate({"package": "Radial - 3 Leads", "description": "LED GREEN/RED", "parameters": {"Color": "Green, Red", "Configuration": "Common Cathode"}}, led_spec))
+        self.assertTrue(parts._ok_candidate({"package": "Radial", "description": "LED RED DIFFUSED 3MM T/H", "parameters": {"Color": "Red", "Configuration": "Standard"}}, led_spec))
+
+        self.assertFalse(parts._ok_candidate({"parameters": {"Number of Positions": "24", "Number of Rows": "2"}}, h1))
+        self.assertTrue(parts._ok_candidate({"parameters": {"Number of Positions": "24", "Number of Rows": "1"}}, h1))
+
 
 if __name__ == "__main__":
     unittest.main()

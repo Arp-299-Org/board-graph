@@ -154,6 +154,22 @@ def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
     return None
 
 
+def _ok_candidate(row: dict, spec: dict) -> bool:
+    params = row.get("parameters") or {}
+    if spec.get("single_led"):
+        color = str(params.get("Color") or "")
+        txt = f"{params.get('Configuration', '')} {row.get('package', '')} {row.get('description', '')}".lower()
+        if "," in color or any(k in txt for k in ("3 lead", "4 lead", "tri-lead", "bi-color", "bicolor", "rgb", "common cathode", "common anode", "independent")):
+            return False
+    if spec.get("cat") == "header" and spec.get("params"):
+        for k in ("Number of Rows", "Number of Positions"):
+            want = spec["params"].get(k)
+            got = params.get(k)
+            if want and got and str(got).strip() != str(want).strip():
+                return False
+    return True
+
+
 def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[dict], list[str], float]:
     t0 = time.monotonic()
     def one(spec: dict) -> dict:
@@ -166,9 +182,10 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[di
             if not pick:
                 raise ValueError(f"MPN not in stock on DigiKey: {spec['mpn']}")
         else:
-            rows = dk_search(str(spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10)), sort=str(spec.get("sort") or "stock"), limit=5)
+            rows = dk_search(str(spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10)), sort=str(spec.get("sort") or "stock"), limit=10)
+            rows = [r for r in rows if _ok_candidate(r, spec)]
             if not rows:
-                raise ValueError(f"0 in-stock DigiKey hits for {spec}")
+                raise ValueError(f"0 matching in-stock DigiKey hits for {spec}")
             pick = rows[0]
         pick["datasheet"] = try_download_pdf(pick["datasheet_url"], project_dir / "datasheets", pick["mpn"])
         return pick
@@ -235,7 +252,7 @@ def spec_to_digikey(spec: dict) -> dict:
         part = str(spec.get("part") or "")
         return {"mpn": part} if len(part) >= 5 and any(c.isdigit() for c in part) else {"cat": t if t in CATS else "opamp", "q": f"{part} {spec.get('pkg', '')}".strip()}
     if t == "led":
-        return {"cat": "led", "q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')}", "params": {"Mounting Type": mnt_dk}}
+        return {"cat": "led", "q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')}", "params": {"Mounting Type": mnt_dk}, "single_led": True}
     if t == "ferrite":
         return {"cat": "ferrite", "q": f"{spec.get('value', '600')} {pkg}"}
     if t == "jack_1_4":
@@ -257,7 +274,8 @@ def spec_to_digikey(spec: dict) -> dict:
     if t == "encoder":
         return {"cat": "encoder", "q": str(spec.get("part") or "EC11"), "params": {"Mounting Type": "Through Hole"}}
     if t == "header":
-        return {"cat": "header", "q": f"{spec.get('positions', 10)} pos 2.54mm", "params": {"Mounting Type": "Through Hole"}}
+        pos, rows = int(spec.get("positions", 10)), int(spec.get("rows", 1))
+        return {"cat": "header", "q": f"{pos} pos 2.54mm", "params": {"Mounting Type": "Through Hole", "Number of Positions": str(pos), "Number of Rows": str(rows)}}
     raise ValueError(f"unknown part type {t!r}")
 
 
