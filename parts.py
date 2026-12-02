@@ -373,7 +373,9 @@ def spec_to_mouser(spec: dict) -> dict:
         return {"q": f"Bourns PTV09A {spec['value']} {'audio' if 'log' in str(spec.get('taper', '')).lower() else 'linear'}"}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "")
-        return {"q": f"{part} {spec.get('pkg', '')}".strip()}
+        raw_pkg = str(spec.get("pkg") or "")
+        p_tok = re.sub(r"-\d+$", "", raw_pkg) if raw_pkg.upper().startswith(("SOIC", "TSSOP", "DIP")) else raw_pkg
+        return {"q": f"{part} {p_tok}".strip()}
     if t == "led":
         return {"q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')} LED", "single_led": True}
     if t == "ferrite":

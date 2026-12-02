@@ -88,11 +88,14 @@ class AgentSession:
         self.turns = 0
 
     def say(self, prompt: str, *, extra_env: dict[str, str] | None = None) -> tuple[int, str]:
-        cmd = ["agy", "--effort", self.effort, "--output-format", "json", "--dangerously-skip-permissions"]
+        agy_bin = shutil.which("agy") or next((str(p) for p in (pathlib.Path.home() / ".local" / "bin" / "agy", pathlib.Path("/usr/local/bin/agy")) if p.is_file()), "agy")
+        cmd = [agy_bin, "--effort", self.effort, "--output-format", "json", "--dangerously-skip-permissions"]
         if self.conversation_id:
             cmd += ["--resume", self.conversation_id]
         cmd += ["--print", prompt]
         env = os.environ.copy()
+        local_bin = str(pathlib.Path.home() / ".local" / "bin")
+        env["PATH"] = local_bin + os.pathsep + env.get("PATH", "")
         if extra_env:
             env.update(extra_env)
         done = run_cmd(cmd, cwd=self.cwd, env=env, timeout=900)
