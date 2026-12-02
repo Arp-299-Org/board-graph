@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline unit tests for the elementary pipeline.py state machine and Save-As drafts."""
+"""Offline unit tests for pipeline.py, parts.py, and sim.py."""
 from __future__ import annotations
 
 import json
@@ -11,6 +11,7 @@ from unittest import mock
 
 import parts
 import pipeline
+import sim
 
 
 class SimplePipelineTests(unittest.TestCase):
@@ -18,7 +19,6 @@ class SimplePipelineTests(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.proj = pathlib.Path(self._td.name) / "proj"
         (self.proj / "board").mkdir(parents=True)
-        (self.proj / "hardware").mkdir(parents=True)
         (self.proj / "docs").mkdir(parents=True)
         (self.proj / "board" / "saved.txt").write_text("original", encoding="utf-8")
 
@@ -38,32 +38,31 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertFalse(draft2.exists())
         self.assertEqual((self.proj / "board" / "saved.txt").read_text(encoding="utf-8"), "good edit")
 
-    def test_state_increments_and_retries_pass_error_reason(self) -> None:
-        seen_errors: list[tuple[str, int, str]] = []
+    def test_retry_passes_error_and_accepts_on_success(self) -> None:
+        seen_errors: list[tuple[int, str]] = []
 
-        def fake_do(stage: str, draft: pathlib.Path, board_name: str, attempt: int, last_error: str) -> None:
-            seen_errors.append((stage, attempt, last_error))
-            (draft / "board" / f"{stage}.ok").write_text(f"attempt={attempt}", encoding="utf-8")
+        def fake_do(draft: pathlib.Path, attempt: int, last_error: str) -> None:
+            seen_errors.append((attempt, last_error))
+            (draft / "circuit.json").write_text(json.dumps({"attempt": attempt}), encoding="utf-8")
 
-        def fake_check(stage: str, draft: pathlib.Path, board_name: str) -> tuple[bool, str]:
-            if stage == "placement" and (draft / "board" / "placement.ok").read_text(encoding="utf-8") == "attempt=1":
-                return False, "silk clipped"
+        def fake_check(draft: pathlib.Path) -> tuple[bool, str]:
+            data = json.loads((draft / "circuit.json").read_text(encoding="utf-8"))
+            if data["attempt"] == 1:
+                return False, "floating net VREF"
             return True, "ok"
 
         rc = pipeline.run_pipeline(self.proj, max_retries=2, do_fn=fake_do, check_fn=fake_check)
         self.assertEqual(rc, 0)
-        self.assertEqual(pipeline.read_state(self.proj), len(pipeline.STAGES) - 1)
-        self.assertIn(("placement", 2, "silk clipped"), seen_errors)
-        self.assertTrue((self.proj / "board" / "package.ok").is_file())
+        self.assertIn((2, "floating net VREF"), seen_errors)
+        self.assertEqual(json.loads((self.proj / "circuit.json").read_text(encoding="utf-8"))["attempt"], 2)
         self.assertFalse((self.proj / pipeline.DRAFT_DIR).exists())
 
-    def test_exhausted_retries_discards_draft_and_preserves_saved_state(self) -> None:
-        def bad_do(stage: str, draft: pathlib.Path, board_name: str, attempt: int, last_error: str) -> None:
+    def test_exhausted_retries_discards_draft_and_preserves_saved_files(self) -> None:
+        def bad_do(draft: pathlib.Path, attempt: int, last_error: str) -> None:
             (draft / "board" / "saved.txt").write_text("corrupted", encoding="utf-8")
 
         rc = pipeline.run_pipeline(self.proj, max_retries=2, do_fn=bad_do, check_fn=lambda *_: (False, "broken"))
         self.assertEqual(rc, 1)
-        self.assertEqual(pipeline.read_state(self.proj), 0)
         self.assertEqual((self.proj / "board" / "saved.txt").read_text(encoding="utf-8"), "original")
         self.assertFalse((self.proj / pipeline.DRAFT_DIR).exists())
 
@@ -75,11 +74,11 @@ class SimplePipelineTests(unittest.TestCase):
             payload = {"conversation_id": "conv-123", "response": f"reply-{len(calls)}", "duration_seconds": 1.2}
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
 
-        transcript = self.proj / "chat_placement.txt"
+        transcript = self.proj / "chat_design.txt"
         session = pipeline.AgentSession("DOER", self.proj, transcript=transcript)
         with mock.patch.object(pipeline, "run_cmd", side_effect=fake_run):
             rc1, r1 = session.say("first prompt")
-            rc2, r2 = session.say("fix the silkscreen")
+            rc2, r2 = session.say("fix the floating net")
 
         self.assertEqual((rc1, r1), (0, "reply-1"))
         self.assertEqual((rc2, r2), (0, "reply-2"))
@@ -120,7 +119,6 @@ class SimplePipelineTests(unittest.TestCase):
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"SW1": {**dk, "assembly": "panel_only"}}}), encoding="utf-8")
         self.assertFalse(parts.check_project(self.proj)[0])
 
-        # Verify category filter cache avoids repeated filter-menu calls
         calls = []
         def fake_http(url, data=None, headers=None):
             body = json.loads(data.decode()) if data else {}
@@ -133,7 +131,26 @@ class SimplePipelineTests(unittest.TestCase):
              mock.patch.object(parts, "_dk_headers", return_value={}), mock.patch.object(parts, "_http_json", side_effect=fake_http):
             parts.dk_search("0805", cat="resistor", params={"Resistance": "220 Ohms"})
             parts.dk_search("0603", cat="resistor", params={"Resistance": "220 Ohms"})
-        self.assertEqual(len(calls), 3)  # 1 filter-menu fetch + 2 searches (cached on 2nd!)
+        self.assertEqual(len(calls), 3)
+
+    def test_sim_netlist_and_spice_compile(self) -> None:
+        bad_circuit = {"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "VCC", "2": "FLOATING"}}}}
+        errs = sim.check_netlist(bad_circuit)
+        self.assertTrue(any("GND" in e for e in errs))
+        self.assertTrue(any("FLOATING" in e for e in errs))
+
+        good_circuit = {
+            "parts": {
+                "R1": {"type": "resistor", "value": "10k", "pins": {"1": "VCC", "2": "VREF"}},
+                "R2": {"type": "resistor", "value": "10k", "pins": {"1": "VREF", "2": "GND"}},
+                "U1": {"type": "opamp", "part": "TL072", "pins": {"1": "OUT", "2": "OUT", "3": "VREF", "4": "GND", "8": "VCC"}},
+            },
+            "sim": {"supplies": [{"net": "VCC", "v": 9.0}], "checks": [{"dc": "VREF", "min": 4.2, "max": 4.8}]},
+        }
+        self.assertEqual(sim.check_netlist(good_circuit), [])
+        deck = sim.compile_spice(good_circuit)
+        self.assertIn("R_R1 n_vcc n_vref 10k", deck)
+        self.assertIn("X_U1A n_vref n_out n_vcc 0 n_out OPAMP", deck)
 
 
 if __name__ == "__main__":

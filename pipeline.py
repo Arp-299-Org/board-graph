@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Elementary PCB pipeline: one state variable, named files, Save-As drafts, DO -> CHECK loop.
-
-No SQLite database, no attempt UUIDs, no SHA-256 provenance stamps, no per-card git commits,
-and no git worktrees. Read this single file top-to-bottom to see everything it does.
-"""
+"""Lean circuit runner: Save-As drafts, persistent agy session, parallel sourcing + sim."""
 from __future__ import annotations
 
 import argparse
@@ -12,77 +8,18 @@ import json
 import os
 import pathlib
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent
-SCRIPTS = REPO_ROOT / "scripts"
-KICAD_TOOLS = REPO_ROOT / "tools" / "kicad"
-for _p in (REPO_ROOT, SCRIPTS):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-# ---------------------------------------------------------------------------
-# 1. The stages (the state variable simply increments 0 -> 1 -> 2 -> 3 -> 4 -> 5)
-# ---------------------------------------------------------------------------
-STAGES = [
-    "design",     # 0: circuit.json (engineering netlist + specs) -> DigiKey parts.json + optional ngspice sim
-    "placement",  # 1: board outline, place parts + mounting holes, silkscreen, 3D/2D renders
-    "routing",    # 2: route copper over headless KiCad 11 IPC
-    "package",    # 3: generate PCBWay Gerbers, drill ZIP, IPC netlist, BOM/CPL
-    "done",       # 4: finished
-]
-
-STATE_FILE = "state.txt"
 LOG_FILE = "pipeline.log"
 DRAFT_DIR = "_draft"
-SAVED_FOLDERS = ("board", "hardware", "docs", "datasheets")
+SAVED_FOLDERS = ("docs", "board", "datasheets")
 SAVED_FILES = ("circuit.json", "parts.json", "sim_report.json")
-
-# Named files inside a project folder (all paths relative to the project or draft root).
-def project_files(root: pathlib.Path, board_name: str = "rj45_breakout") -> dict[str, pathlib.Path]:
-    return {
-        "product_truth": root / "docs" / "PRODUCT_TRUTH.md",
-        "decisions":     root / "board" / "DECISIONS.md",
-        "board_json":    root / "board" / "board.json",
-        "parts_json":    root / "hardware" / "reference" / "parts.json",
-        "datasheets":    root / "hardware" / "reference",
-        "schematic":     root / "board" / f"{board_name}.kicad_sch",
-        "pcb":           root / "board" / f"{board_name}.kicad_pcb",
-        "project":       root / "board" / f"{board_name}.kicad_pro",
-        "rules":         root / "board" / f"{board_name}.kicad_dru",
-        "sym_lib":       root / "board" / f"{board_name}.kicad_sym",
-        "fp_lib":        root / "board" / f"{board_name}.pretty",
-        "models_dir":    root / "board" / "models",
-        "bom":           root / "board" / "exports" / f"{board_name}-bom.csv",
-        "renders":       root / "board" / "reports" / "renders",
-        "quote_dir":     root / "board" / "reports" / "quote_files" / "provisional",
-    }
-
-
-def board_name_of(project_dir: pathlib.Path) -> str:
-    bj = project_dir / "board" / "board.json"
-    if bj.is_file():
-        return str(json.loads(bj.read_text(encoding="utf-8")).get("name") or "rj45_breakout")
-    return "rj45_breakout"
-
-
-# ---------------------------------------------------------------------------
-# 2. Plain state variable (state.txt) and plain log (pipeline.log)
-# ---------------------------------------------------------------------------
-def read_state(project_dir: pathlib.Path) -> int:
-    path = project_dir / STATE_FILE
-    if not path.is_file():
-        return 0
-    first = path.read_text(encoding="utf-8").strip().split()
-    return int(first[0]) if first else 0
-
-
-def write_state(project_dir: pathlib.Path, index: int) -> None:
-    (project_dir / STATE_FILE).write_text(f"{index} {STAGES[index]}\n", encoding="utf-8")
 
 
 def log_event(project_dir: pathlib.Path, message: str) -> None:
@@ -93,9 +30,6 @@ def log_event(project_dir: pathlib.Path, message: str) -> None:
         handle.write(line + "\n")
 
 
-# ---------------------------------------------------------------------------
-# 3. "Save As" helpers: copy saved files -> test on copy -> accept or delete
-# ---------------------------------------------------------------------------
 def save_as_draft(project_dir: pathlib.Path) -> pathlib.Path:
     """Make a fresh Save-As copy in _draft/ so saved files stay untouched while testing."""
     draft = project_dir / DRAFT_DIR
@@ -115,7 +49,7 @@ def save_as_draft(project_dir: pathlib.Path) -> pathlib.Path:
 
 def accept_draft(project_dir: pathlib.Path, draft: pathlib.Path) -> None:
     """Draft passed verification: overwrite saved files with the draft and delete the draft."""
-    for folder in ("board", "hardware", "datasheets"):
+    for folder in ("board", "datasheets"):
         src = draft / folder
         dst = project_dir / folder
         if src.is_dir():
@@ -135,28 +69,12 @@ def discard_draft(draft: pathlib.Path) -> None:
         shutil.rmtree(draft, ignore_errors=True)
 
 
-# ---------------------------------------------------------------------------
-# 4. Helpers to run KiCad CLI, Python tools, headless KiCad IPC, and the agent
-# ---------------------------------------------------------------------------
-def tool_env(draft_dir: pathlib.Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    env["BOARD_GRAPH_PROJECT"] = str(draft_dir)
-    env["PYTHONPATH"] = str(SCRIPTS) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    if extra:
-        env.update(extra)
-    return env
-
-
 def run_cmd(cmd: list[str], cwd: pathlib.Path, env: dict[str, str] | None = None, timeout: int = 600) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
 
 
-def run_kicad_cli(draft_dir: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return run_cmd([sys.executable, "-B", str(KICAD_TOOLS / "invoke_kicad_cli.py"), *args], cwd=draft_dir, env=tool_env(draft_dir))
-
-
 class AgentSession:
-    """One persistent agy conversation for a stage (remembers earlier turns via --resume)."""
+    """One persistent agy conversation (remembers earlier turns via --resume)."""
 
     def __init__(self, role: str, cwd: pathlib.Path, *, effort: str = "low", transcript: pathlib.Path | None = None):
         self.role = role
@@ -171,7 +89,10 @@ class AgentSession:
         if self.conversation_id:
             cmd += ["--resume", self.conversation_id]
         cmd += ["--print", prompt]
-        done = run_cmd(cmd, cwd=self.cwd, env=tool_env(self.cwd, extra_env), timeout=900)
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        done = run_cmd(cmd, cwd=self.cwd, env=env, timeout=900)
         self.turns += 1
         raw_out = (done.stdout or "").strip()
         reply = raw_out or (done.stderr or "").strip()
@@ -196,351 +117,128 @@ class AgentSession:
         return done.returncode, reply
 
 
-def run_visual_reviewer(
-    draft_dir: pathlib.Path,
-    render_dir: pathlib.Path,
-    stage: str,
-    reviewer: AgentSession | None = None,
-) -> tuple[bool, str]:
-    """Persistent reviewer looks at exported PNGs and replies VERDICT: PASS or VERDICT: FAIL - <why>."""
-    pngs = sorted(p for p in render_dir.glob("*.png") if p.name in ("3d_top.png", "3d_bottom.png", "front_copper.png", "front_silk_and_mask.png"))
-    if not pngs:
-        return False, f"no rendered PNGs found in {render_dir}"
-    listing = "\n".join(f"- {p}" for p in pngs)
-    session = reviewer or AgentSession("REVIEWER", draft_dir)
-    if session.turns == 0:
-        prompt = (
-            f"You are the visual reviewer for stage '{stage}'.\n"
-            f"Read docs/PRODUCT_TRUTH.md and inspect EVERY rendered PNG below using read_file:\n{listing}\n\n"
-            "Check for obvious hardware defects: overhanging or upside-down 3D models, overlapping parts, "
-            "unreadable or clipped silkscreen, missing mounting holes, or messy/broken copper.\n"
-            "End your reply with a single line starting with either:\n"
-            "VERDICT: PASS\n"
-            "or\n"
-            "VERDICT: FAIL - <one-sentence concrete reason>"
-        )
-    else:
-        prompt = (
-            f"The builder updated the files for stage '{stage}' and re-rendered these PNGs:\n{listing}\n\n"
-            "Re-inspect the updated PNGs with read_file and verify whether every issue you raised is now fixed "
-            "with no new regressions.\n"
-            "End your reply with a single line starting with either:\n"
-            "VERDICT: PASS\n"
-            "or\n"
-            "VERDICT: FAIL - <one-sentence concrete reason>"
-        )
-    rc, output = session.say(prompt)
-    if rc != 0:
-        return False, f"visual reviewer exited {rc}: {output[-300:].strip()}"
-    for line in reversed(output.splitlines()):
-        clean = line.strip()
-        if clean.startswith("VERDICT: PASS"):
-            return True, "visual reviewer passed"
-        if clean.startswith("VERDICT: FAIL"):
-            return False, clean
-    return False, f"visual reviewer did not emit VERDICT: PASS/FAIL ({output[-200:].strip()})"
-
-
-def open_headless_kicad(pcb_path: pathlib.Path) -> tuple[subprocess.Popen, str]:
-    """Start headless KiCad 11 api-server on pcb_path and wait until IPC responds."""
-    cli = os.environ.get("KICAD_CLI") or "kicad-cli-nightly"
-    sock_dir = pathlib.Path(tempfile.gettempdir()) / "kicad"
-    sock_dir.mkdir(parents=True, exist_ok=True)
-    sock_file = sock_dir / f"simple-{os.getpid()}-{int(time.time() * 1000)}.sock"
-    proc = subprocess.Popen(
-        [cli, "api-server", "--socket", str(sock_file), str(pcb_path)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-    )
-    setattr(proc, "_sock_file", sock_file)
-    uri = f"ipc://{sock_file}"
-    from kipy import KiCad
-    for _ in range(60):
-        time.sleep(1)
-        if proc.poll() is not None:
-            break
-        try:
-            KiCad(socket_path=uri, timeout_ms=5000).get_board()
-            return proc, uri
-        except Exception:
-            continue
-    save_and_close_kicad(proc, uri, save=False)
-    raise RuntimeError(f"headless kicad-cli api-server did not answer for {pcb_path}")
-
-
-def save_and_close_kicad(proc: subprocess.Popen, socket_uri: str, *, save: bool = True) -> None:
-    if save:
-        try:
-            from kipy import KiCad
-            board = KiCad(socket_path=socket_uri, timeout_ms=60000).get_board()
-            board.refill_zones()
-            board.save()
-        except Exception as exc:
-            print(f"warning: could not save board over IPC: {exc}", file=sys.stderr)
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-        proc.wait(timeout=10)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    sock_file = getattr(proc, "_sock_file", None)
-    if isinstance(sock_file, pathlib.Path):
-        sock_file.unlink(missing_ok=True)
-
-
-# ---------------------------------------------------------------------------
-# 5. DO and CHECK for each stage (one giant readable if/elif switch!)
-# ---------------------------------------------------------------------------
-def do_stage(
-    stage: str,
+def do_design(
     draft: pathlib.Path,
-    board_name: str,
     attempt: int,
     last_error: str,
     *,
     doer: AgentSession | None = None,
     use_sim: bool = True,
 ) -> None:
-    f = project_files(draft, board_name)
     py = sys.executable
     session = doer or AgentSession("DOER", draft)
-
-    if stage == "package":
-        # Pure deterministic stage: no LLM needed at all!
-        done = run_cmd([py, "-B", str(SCRIPTS / "board_quote_package.py")], cwd=draft, env=tool_env(draft))
-        if done.returncode != 0:
-            raise RuntimeError(f"board_quote_package failed: {(done.stdout + done.stderr)[-400:]}")
-        return
-
     if session.turns > 0 and last_error:
-        followup = (
-            f"CHECK / Reviewer rejected your work on stage '{stage}':\n{last_error}\n\n"
+        session.say(
+            f"Verification rejected your work:\n{last_error}\n\n"
             f"Fix those exact points in {draft} without redoing what already worked. Do not run git commands."
         )
-        if stage == "routing":
-            proc, socket_uri = open_headless_kicad(f["pcb"])
-            try:
-                session.say(
-                    f"{followup}\nHeadless KiCad 11 IPC is open on {f['pcb']} at KICAD_API_SOCKET={socket_uri}.",
-                    extra_env={"KICAD_API_SOCKET": socket_uri},
-                )
-            finally:
-                save_and_close_kicad(proc, socket_uri, save=True)
-        else:
-            session.say(followup)
         return
 
-    if stage == "design":
-        sim_flag = "" if use_sim else " --no-sim"
-        sim_hint = (
-            'For analog audio circuits, include a `"sim"` block with `"supplies"`, `"input"`, `"loads"`, and `"checks"` (e.g. DC bias `{"dc": "VREF", "min": 4.2, "max": 4.8}` and AC passband `{"ac_db": "OUT", "f_low": 20, "f_high": 20000, "min_db": -2.0, "max_db": 2.0}`).\n'
-            if use_sim else ""
-        )
-        prompt = (
-            f"Stage 0 (design) in {draft}.\n"
-            "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
-            f"1. Write `{draft / 'circuit.json'}` in pure electrical-engineering terms (no supplier SKUs, no KiCad syntax):\n"
-            '   - `"parts"`: map of ref (`U1`, `R1`, `C1`, `RV1`, `J1`, ...) -> `{"type": ..., "pins": {...}, ...}`.\n'
-            "   - Valid types: resistor (value, tol, pkg), cap_cer (value, v, dielectric, pkg), cap_elec (value, v, mount), cap_film (value, v), pot (value, taper: linear|log, size), opamp/ldo/dac/opto/diode (part, pkg), led (color, mount), ferrite (value, pkg), jack_1_4/jack_3_5 (poles: mono|stereo), dc_jack (size), xlr (gender: female|male), midi_din, toggle (poles), tactile (mount), footswitch, encoder (part), header (positions), module (part, role).\n"
-            "   - Use standard pin numbers for ICs (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+) and semantic pin names for electromechanicals (CW/Wiper/CCW, Tip/Sleeve, A/K, IN/OUT/GND).\n"
-            f"   {sim_hint}"
-            f"2. Run `{py} {REPO_ROOT / 'sim.py'} build {draft}{sim_flag}` (runs electrical sim + part sourcing in parallel). If anything fails, fix ONLY the failing part/net in `circuit.json` and re-run until exit 0. Do not run git commands."
-        )
-        session.say(prompt)
-
-    elif stage == "placement":
-        prompt = (
-            f"Stage 3 (placement) in {draft}.\n"
-            "Read docs/PRODUCT_TRUTH.md and board/DECISIONS.md.\n"
-            f"1. Place all parts, 4x M3 corner mounting holes, board outline, and clear pin 1..8 + T568B silkscreen labels using `{py} {SCRIPTS / 'board_place_apply.py'} --spec ... --snapshot`.\n"
-            "2. Visually inspect the rendered PNGs and fix any overlap, edge-clipped silkscreen, or bad orientation.\n"
-            "Do not run git commands."
-        )
-        session.say(prompt)
-
-    elif stage == "routing":
-        proc, socket_uri = open_headless_kicad(f["pcb"])
-        try:
-            prompt = (
-                f"Stage 4 (routing) in {draft}.\n"
-                f"Headless KiCad 11 IPC is open on {f['pcb']} at KICAD_API_SOCKET={socket_uri}.\n"
-                f"1. Inspect pads with `{py} {SCRIPTS / 'kicad_lay.py'} pads ...`.\n"
-                f"2. Route every open connection cleanly using `{py} {SCRIPTS / 'kicad_lay.py'} batch --stdin` (or `route`).\n"
-                "3. Do NOT edit .kicad_pcb directly or move footprints. Leave KiCad open when finished.\n"
-                "Do not run git commands."
-            )
-            session.say(prompt, extra_env={"KICAD_API_SOCKET": socket_uri})
-        finally:
-            save_and_close_kicad(proc, socket_uri, save=True)
-
-    else:
-        raise ValueError(f"unknown stage: {stage}")
+    sim_flag = "" if use_sim else " --no-sim"
+    sim_hint = (
+        'For analog audio circuits, include a `"sim"` block with `"supplies"`, `"input"`, `"loads"`, and `"checks"` '
+        '(e.g. DC bias `{"dc": "VREF", "min": 4.2, "max": 4.8}` and AC passband `{"ac_db": "OUT", "f_low": 20, "f_high": 20000, "min_db": -2.0, "max_db": 2.0}`).\n'
+        if use_sim else ""
+    )
+    prompt = (
+        f"Design the circuit in {draft}.\n"
+        "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
+        f"1. Write `{draft / 'circuit.json'}` in pure electrical-engineering terms (no supplier SKUs, no KiCad syntax):\n"
+        '   - `"parts"`: map of ref (`U1`, `R1`, `C1`, `RV1`, `J1`, ...) -> `{"type": ..., "pins": {...}, ...}`.\n'
+        "   - Valid types: resistor (value, tol, pkg), cap_cer (value, v, dielectric, pkg), cap_elec (value, v, mount), cap_film (value, v), pot (value, taper: linear|log, size), opamp/ldo/dac/opto/diode (part, pkg), led (color, mount), ferrite (value, pkg), jack_1_4/jack_3_5 (poles: mono|stereo), dc_jack (size), xlr (gender: female|male), midi_din, toggle (poles), tactile (mount), footswitch, encoder (part), header (positions), module (part, role).\n"
+        "   - Use standard pin numbers for ICs (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+) and semantic pin names for electromechanicals (CW/Wiper/CCW, Tip/Sleeve, A/K, IN/OUT/GND).\n"
+        f"   {sim_hint}"
+        f"2. Run `{py} {REPO_ROOT / 'sim.py'} build {draft}{sim_flag}` (runs electrical sim + part sourcing in parallel). "
+        "If anything fails, fix ONLY the failing part/net in `circuit.json` and re-run until exit 0. Do not run git commands."
+    )
+    session.say(prompt)
 
 
-def check_stage(
-    stage: str,
-    draft: pathlib.Path,
-    board_name: str,
-    *,
-    reviewer: AgentSession | None = None,
-    use_sim: bool = True,
-) -> tuple[bool, str]:
-    f = project_files(draft, board_name)
-    py = sys.executable
+def check_design(draft: pathlib.Path, *, use_sim: bool = True) -> tuple[bool, str]:
+    import parts
+    import sim
 
-    if stage == "design":
-        import parts, sim
-        p_ok, p_msg = parts.check_project(draft)
-        s_ok, s_msg, _ = sim.run_sim(draft, enabled=use_sim)
-        if not p_ok or not s_ok:
-            return False, "; ".join(m for ok, m in ((p_ok, p_msg), (s_ok, s_msg)) if not ok)
-        return True, f"{p_msg}; {s_msg}"
-
-    elif stage == "placement":
-        drc_out = draft / "_placement_drc.json"
-        done = run_kicad_cli(draft, "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity", "--output", str(drc_out), str(f["pcb"]))
-        if done.returncode != 0 or not drc_out.is_file():
-            return False, f"placement DRC failed to run: {done.stderr[-200:]}"
-        drc = json.loads(drc_out.read_text(encoding="utf-8"))
-        bad = [v for v in drc.get("violations", []) if v.get("type") not in ("unconnected_items", "unconnected")]
-        if bad:
-            return False, f"placement DRC has {len(bad)} violation(s): {bad[0].get('type')} - {bad[0].get('description')}"
-        if drc.get("schematic_parity"):
-            return False, f"schematic parity mismatch after placement: {drc['schematic_parity'][0].get('description')}"
-        rdir = f["renders"] / "placement"
-        rdir.mkdir(parents=True, exist_ok=True)
-        rdone = run_cmd([py, "-B", str(KICAD_TOOLS / "render_board_views.py"), "--board", str(f["pcb"]), "--out", str(rdir), "--quality", "basic"], cwd=draft, env=tool_env(draft))
-        if rdone.returncode != 0:
-            return False, f"render failed: {rdone.stderr[-200:]}"
-        return run_visual_reviewer(draft, rdir, "placement", reviewer=reviewer)
-
-    elif stage == "routing":
-        drc_out = draft / "_routing_drc.json"
-        done = run_kicad_cli(draft, "pcb", "drc", "--format", "json", "--severity-all", "--refill-zones", "--schematic-parity", "--output", str(drc_out), str(f["pcb"]))
-        if done.returncode != 0 or not drc_out.is_file():
-            return False, f"routing DRC failed to run: {done.stderr[-200:]}"
-        drc = json.loads(drc_out.read_text(encoding="utf-8"))
-        unconnected = drc.get("unconnected_items", [])
-        violations = drc.get("violations", [])
-        if unconnected:
-            return False, f"{len(unconnected)} unconnected item(s) remain"
-        if violations:
-            return False, f"routing DRC has {len(violations)} violation(s): {violations[0].get('type')} - {violations[0].get('description')}"
-        craft = run_cmd([py, "-B", str(SCRIPTS / "board_track_craft.py")], cwd=draft, env=tool_env(draft))
-        if craft.returncode != 0:
-            return False, f"track craft check failed: {(craft.stdout + craft.stderr)[-250:].strip()}"
-        rdir = f["renders"] / "routing"
-        rdir.mkdir(parents=True, exist_ok=True)
-        rdone = run_cmd([py, "-B", str(KICAD_TOOLS / "render_board_views.py"), "--board", str(f["pcb"]), "--out", str(rdir), "--quality", "basic"], cwd=draft, env=tool_env(draft))
-        if rdone.returncode != 0:
-            return False, f"post-route render failed: {rdone.stderr[-200:]}"
-        return run_visual_reviewer(draft, rdir, "routing", reviewer=reviewer)
-
-    elif stage == "package":
-        qdir = f["quote_dir"]
-        if not qdir.is_dir():
-            return False, f"missing quote folder {qdir}"
-        required = [list(qdir.glob("*.zip")), list(qdir.glob("*_SMT_bom.csv")), list(qdir.glob("*_SMT_positions.csv")), [qdir / "netlist.ipc"], [qdir / "SHA256SUMS.txt"]]
-        if any(not group or not group[0].is_file() or group[0].stat().st_size == 0 for group in required):
-            return False, "quote package is missing one or more required deliverables (ZIP, SMT BOM, CPL, netlist.ipc, SHA256SUMS.txt)"
-        return True, f"quote package verified in {qdir.name}"
-
-    return False, f"unknown stage: {stage}"
+    p_ok, p_msg = parts.check_project(draft)
+    s_ok, s_msg, _ = sim.run_sim(draft, enabled=use_sim)
+    if not p_ok or not s_ok:
+        return False, "; ".join(m for ok, m in ((p_ok, p_msg), (s_ok, s_msg)) if not ok)
+    return True, f"{p_msg}; {s_msg}"
 
 
-# ---------------------------------------------------------------------------
-# 6. The main loop: increment state as each DO -> CHECK pair passes
-# ---------------------------------------------------------------------------
 def run_pipeline(
     project_dir: pathlib.Path,
     *,
     max_retries: int = 3,
-    stop_after: str | None = None,
     use_sim: bool = True,
-    do_fn=do_stage,
-    check_fn=check_stage,
+    do_fn=do_design,
+    check_fn=check_design,
 ) -> int:
     project_dir = project_dir.resolve()
-    board_name = board_name_of(project_dir)
     t_start = time.monotonic()
-    state = read_state(project_dir)
-    log_event(project_dir, f"START pipeline at state={state} ({STAGES[state]}) board={board_name}")
+    log_event(project_dir, f"START project={project_dir.name} sim={'on' if use_sim else 'off'}")
 
-    while state < len(STAGES) - 1:
-        stage = STAGES[state]
-        stage_start = time.monotonic()
-        draft = save_as_draft(project_dir)
-        transcript = project_dir / f"chat_{stage}.txt"
-        doer = AgentSession("DOER", draft, transcript=transcript)
-        reviewer = AgentSession("REVIEWER", draft, transcript=transcript)
-        last_error = ""
-        passed = False
+    draft = save_as_draft(project_dir)
+    transcript = project_dir / "chat_design.txt"
+    doer = AgentSession("DOER", draft, transcript=transcript)
+    last_error = ""
+    passed = False
 
-        for attempt in range(1, max_retries + 1):
-            log_event(project_dir, f"STAGE {state}:{stage} DO (attempt {attempt}/{max_retries})")
-            t0 = time.monotonic()
-            try:
-                if do_fn is do_stage:
-                    do_stage(stage, draft, board_name, attempt, last_error, doer=doer, use_sim=use_sim)
-                else:
-                    do_fn(stage, draft, board_name, attempt, last_error)
-            except Exception as exc:
-                last_error = f"DO crashed: {exc}"
-                log_event(project_dir, f"STAGE {state}:{stage} DO ERROR ({time.monotonic() - t0:.1f}s): {last_error}")
-                continue
-            do_sec = time.monotonic() - t0
-            det_parts = det_sim = 0.0
-            if stage == "design":
-                if (draft / "parts.json").is_file():
-                    try: det_parts = float(json.loads((draft / "parts.json").read_text(encoding="utf-8")).get("det_sec") or 0.0)
-                    except Exception: pass
-                if (draft / "sim_report.json").is_file():
-                    try: det_sim = float(json.loads((draft / "sim_report.json").read_text(encoding="utf-8")).get("det_sim_sec") or 0.0)
-                    except Exception: pass
-            det_wall = max(det_parts, det_sim)
-            timing = f"do={do_sec:.1f}s llm={max(0.0, do_sec - det_wall):.1f}s det_parts={det_parts:.2f}s det_sim={det_sim:.2f}s" if stage == "design" else f"do={do_sec:.1f}s"
-
-            t1 = time.monotonic()
-            if check_fn is check_stage:
-                passed, reason = check_stage(stage, draft, board_name, reviewer=reviewer, use_sim=use_sim)
+    for attempt in range(1, max_retries + 1):
+        log_event(project_dir, f"DO (attempt {attempt}/{max_retries})")
+        t0 = time.monotonic()
+        try:
+            if do_fn is do_design:
+                do_design(draft, attempt, last_error, doer=doer, use_sim=use_sim)
             else:
-                passed, reason = check_fn(stage, draft, board_name)
-            chk_sec = time.monotonic() - t1
-            if passed:
-                log_event(project_dir, f"STAGE {state}:{stage} PASS ({timing} check={chk_sec:.1f}s): {reason}")
-                break
-            last_error = reason
-            log_event(project_dir, f"STAGE {state}:{stage} FAIL ({timing} check={chk_sec:.1f}s): {reason}")
+                do_fn(draft, attempt, last_error)
+        except Exception as exc:
+            last_error = f"DO crashed: {exc}"
+            log_event(project_dir, f"DO ERROR ({time.monotonic() - t0:.1f}s): {last_error}")
+            continue
+        do_sec = time.monotonic() - t0
+        det_parts = det_sim = 0.0
+        if (draft / "parts.json").is_file():
+            try:
+                det_parts = float(json.loads((draft / "parts.json").read_text(encoding="utf-8")).get("det_sec") or 0.0)
+            except Exception:
+                pass
+        if (draft / "sim_report.json").is_file():
+            try:
+                det_sim = float(json.loads((draft / "sim_report.json").read_text(encoding="utf-8")).get("det_sim_sec") or 0.0)
+            except Exception:
+                pass
+        det_wall = max(det_parts, det_sim)
+        timing = f"do={do_sec:.1f}s llm={max(0.0, do_sec - det_wall):.1f}s det_parts={det_parts:.2f}s det_sim={det_sim:.2f}s"
 
-        if not passed:
-            discard_draft(draft)
-            log_event(project_dir, f"STOP stage {state}:{stage} failed after {max_retries} attempts; deleted _draft/ and kept saved files.")
-            return 1
+        t1 = time.monotonic()
+        if check_fn is check_design:
+            passed, reason = check_design(draft, use_sim=use_sim)
+        else:
+            passed, reason = check_fn(draft)
+        chk_sec = time.monotonic() - t1
+        if passed:
+            log_event(project_dir, f"PASS ({timing} check={chk_sec:.1f}s): {reason}")
+            break
+        last_error = reason
+        log_event(project_dir, f"FAIL ({timing} check={chk_sec:.1f}s): {reason}")
 
-        accept_draft(project_dir, draft)
-        state += 1
-        write_state(project_dir, state)
-        log_event(project_dir, f"SAVED stage {stage} ({time.monotonic() - stage_start:.1f}s) -> next state={state} ({STAGES[state]})")
-        if stop_after and stage == stop_after:
-            log_event(project_dir, f"STOPPED after stage {stage} as requested ({time.monotonic() - t_start:.1f}s)")
-            return 0
+    if not passed:
+        discard_draft(draft)
+        log_event(project_dir, f"STOP failed after {max_retries} attempts; deleted _draft/ and kept saved files.")
+        return 1
 
-    log_event(project_dir, f"DONE all stages passed in {time.monotonic() - t_start:.1f}s")
+    accept_draft(project_dir, draft)
+    log_event(project_dir, f"DONE saved in {time.monotonic() - t_start:.1f}s")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=pathlib.Path, help="Project directory")
-    parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries per stage")
-    parser.add_argument("--stop-after", choices=STAGES[:-1], default=None, help="Stop after saving this stage")
-    parser.add_argument("--no-sim", action="store_true", help="Skip ngspice electrical simulation in design stage")
+    parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries")
+    parser.add_argument("--no-sim", action="store_true", help="Skip ngspice electrical simulation")
     args = parser.parse_args(argv)
-    return run_pipeline(args.project, max_retries=args.max_retries, stop_after=args.stop_after, use_sim=not args.no_sim)
+    return run_pipeline(args.project, max_retries=args.max_retries, use_sim=not args.no_sim)
 
 
 if __name__ == "__main__":

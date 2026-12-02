@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal Stage 0 verifier: netlist sanity + optional ngspice DC/AC sim + parallel DigiKey build."""
+"""Netlist sanity + optional ngspice DC/AC sim + parallel part sourcing from circuit.json."""
 from __future__ import annotations
 
 import argparse, concurrent.futures, json, pathlib, re, subprocess, sys, time

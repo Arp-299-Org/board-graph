@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal Stage 1 parts tool: DigiKey v4 parametric + parallel batch sourcing. Zero fallbacks."""
+"""DigiKey v4 parametric + parallel batch part sourcing from circuit.json. Zero fallbacks."""
 from __future__ import annotations
 
 import argparse, concurrent.futures, json, os, pathlib, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
