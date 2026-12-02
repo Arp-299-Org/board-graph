@@ -1074,6 +1074,11 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "PTD902-1020K-B203", "package": "", "assembly": "tht", "description": "Potentiometers 20K LINEAR"}, {}, {"type": "pot", "value": "20k", "taper": "linear"}))
         self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "P091N-FC25AR500K", "package": "", "assembly": "tht", "description": "Potentiometers 500K Ohms 9mm"}, {}, {"type": "pot", "value": "500k", "taper": "log"}))
         self.assertNotIn("pn_prefix", parts.spec_to_mouser({"type": "pot", "value": "100k", "taper": "log"}))
+        self.assertIn("SMT", parts.spec_to_mouser({"type": "rj45", "mount": "smd"})["q"])
+        self.assertEqual(parts.spec_to_digikey({"type": "header", "positions": 8, "rows": 1, "mount": "smd"})["params"]["Mounting Type"], "Surface Mount")
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "CES-108-01-T-S", "assembly": "tht", "description": "2.54MM"}, {}, {"type": "header", "mount": "smd"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "NE8FBV-C5-LED", "assembly": "smt", "description": "RECP CAT5e"}, {}, {"type": "rj45", "mount": "smd"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "95278-401A08LF", "assembly": "smt", "description": "8P DR VRT UNSHD HDR"}, {"cat": "header", "params": {"Number of Rows": "1"}}, {"type": "header", "rows": 1, "mount": "smd"}))
 
         # 1590B envelope test: 2x 33.9x20.2mm jacks + 1x 11.5x16mm DC jack + 3x 14.4x13.7mm vertical pots + LED inside max 52x95mm
         dummy_ast = pcb.parse_sexp('(footprint "X" (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6)))')

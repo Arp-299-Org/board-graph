@@ -464,6 +464,17 @@ def _extract_pot_taper(mpn: str, desc: str) -> str | None:
     return None
 
 
+def _norm_mount(val: object, default: str = "tht") -> str:
+    s = str(val or "").strip().lower()
+    if not s:
+        return default
+    if s in ("smd", "smt", "surface mount", "surface-mount"):
+        return "smt"
+    if s in ("tht", "th", "through hole", "through-hole", "through_hole"):
+        return "tht"
+    return s
+
+
 def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
     params = row.get("parameters") or {}
     desc = str(row.get("description") or "")
@@ -505,11 +516,11 @@ def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
             return False
 
     if cspec and cspec.get("mount") and row.get("assembly") in ("smt", "tht"):
-        want_m = str(cspec["mount"]).lower()
+        want_m = _norm_mount(cspec["mount"], "")
         if want_m in ("smt", "tht") and row["assembly"] != want_m:
             return False
 
-    if t == "rj45" and any(k in desc.lower() for k in ("magnetic", "transformer", "poe", "10/100", "1000base", "led")):
+    if t == "rj45" and any(k in f"{mpn} {desc}".lower() for k in ("magnetic", "transformer", "poe", "10/100", "1000base", "led")):
         return False
 
     if spec.get("cat") == "header" and spec.get("params"):
@@ -517,12 +528,12 @@ def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
             want, got = spec["params"].get(k), params.get(k)
             if want and got and str(got).strip() != str(want).strip():
                 return False
-        if spec["params"].get("Number of Rows") == "1" and any(w in desc.lower() for w in ("dual row", "double row", "2x")):
+        if spec["params"].get("Number of Rows") == "1" and (any(w in desc.lower() for w in ("dual row", "double row", "2x")) or re.search(r"\bdr\b", desc, re.I)):
             return False
 
     if row.get("supplier") == "Mouser" and cspec:
         if t == "cap_elec":
-            mnt = str(cspec.get("mount") or "tht").lower()
+            mnt = _norm_mount(cspec.get("mount"), "tht")
             if mnt != "axial" and "axial" in desc_l:
                 return False
             if mnt != "smt" and any(w in desc_l for w in ("mlcc", "ceramic", "tantalum", "film", "smd", "surface mount")):
@@ -655,7 +666,7 @@ def spec_to_digikey(spec: dict) -> dict:
         return {"module": str(spec.get("part") or spec.get("name") or "Module"), "role": str(spec.get("role") or "")}
     if t == "card_edge_500":
         return {"pcb_feature": "API500_Edge_15pin"}
-    pkg, mnt = str(spec.get("pkg") or "0805"), str(spec.get("mount") or "tht").lower()
+    pkg, mnt = str(spec.get("pkg") or "0805"), _norm_mount(spec.get("mount"), "tht")
     mnt_dk = "Surface Mount" if mnt == "smt" else "Through Hole"
     if t == "resistor":
         return {"cat": "resistor", "q": pkg, "params": {"Resistance": _norm_r(spec["value"]), "Tolerance": str(spec.get("tol") or "1%")}}
@@ -711,7 +722,7 @@ def spec_to_mouser(spec: dict) -> dict:
         return {"module": str(spec.get("part") or spec.get("name") or "Module"), "role": str(spec.get("role") or "")}
     if t == "card_edge_500":
         return {"pcb_feature": "API500_Edge_15pin"}
-    pkg, mnt = str(spec.get("pkg") or "0805"), str(spec.get("mount") or "tht").lower()
+    pkg, mnt = str(spec.get("pkg") or "0805"), _norm_mount(spec.get("mount"), "tht")
     if t == "resistor":
         return {"q": f"{_norm_r(spec['value'])} {spec.get('tol', '1%')} {pkg} thick film resistor"}
     if t == "cap_cer":
