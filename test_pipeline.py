@@ -226,7 +226,7 @@ class SimplePipelineTests(unittest.TestCase):
         for rel, body in (
             ("Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod", '(footprint "R_0805_2012Metric"\n\t(version 20260206)\n\t(generator "test")\n\t(layer "F.Cu")\n\t(property "Reference" "REF**")\n\t(property "Value" "R")\n\t(fp_rect (start -1.6 -0.9) (end 1.6 0.9) (layer "F.CrtYd"))\n\t(pad "1" smd roundrect (at -0.9 0) (size 1.0 1.4) (uuid "00000000-0000-0000-0000-000000000001"))\n\t(pad "2" smd roundrect (at 0.9 0) (size 1.0 1.4) (uuid "00000000-0000-0000-0000-000000000002"))\n)'),
             ("Diode_SMD.pretty/D_SMA.kicad_mod", '(footprint "D_SMA"\n\t(version 20260206)\n\t(layer "F.Cu")\n\t(property "Reference" "REF**")\n\t(property "Value" "D")\n\t(fp_rect (start -3.0 -1.5) (end 3.0 1.5) (layer "F.CrtYd"))\n\t(pad "1" smd roundrect (at -2 0) (size 1.5 1.7))\n\t(pad "2" smd roundrect (at 2 0) (size 1.5 1.7))\n)'),
-            ("MountingHole.pretty/MountingHole_3.2mm_M3.kicad_mod", '(footprint "MountingHole_3.2mm_M3"\n\t(layer "F.Cu")\n\t(property "Reference" "H**")\n\t(property "Value" "M3")\n)'),
+            ("MountingHole.pretty/MountingHole_3.2mm_M3.kicad_mod", '(footprint "MountingHole_3.2mm_M3"\n\t(layer "F.Cu")\n\t(property "Reference" "H**")\n\t(property "Value" "M3")\n\t(fp_circle (center 0 0) (end 3.45 0) (layer "F.CrtYd"))\n\t(pad "" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2))\n)'),
         ):
             p = fp_dir / rel
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -505,6 +505,64 @@ class SimplePipelineTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             custom_fp.hydrate_custom_parts(self.proj)
         self.assertIn("no local datasheet PDF", str(ctx.exception))
+
+    def test_pass4_pcb_ast_bbox_placer_and_custom_fp_json(self) -> None:
+        # 1. S-expr AST: backslash/quote escaping, (version ...) inside descr, stale net replacement, single uuid, rotated pad angle
+        mod = pcb.parse_sexp(
+            '(footprint "X"\n\t(version 20260206)\n\t(uuid "old-top")\n\t(descr "part (version 2)")\n'
+            '\t(property "Reference" "REF**")\n\t(property "Value" "a\\"b")\n\t(layer "F.Cu")\n'
+            '\t(pad "1" smd rect (at 1 0) (size 2 1) (net 1 "OLD"))\n)'
+        )
+        embedded = pcb._embed_fp(mod, "Lib:X", "R1", r"10k\1", 20.0, 15.0, 90.0, {"1": "VCC"}, None)
+        self.assertIn('(descr "part (version 2)")', embedded)
+        self.assertIn(r'(property "Value" "10k\\1")', embedded)
+        self.assertNotIn('"OLD"', embedded)
+        self.assertIn('(net "VCC")', embedded)
+        self.assertIn("(at 1 0 90)", embedded)
+        self.assertEqual(embedded.count("(uuid "), 1)
+
+        # 2. _fp_bbox: fp_arc 3-point sweep, B.CrtYd, fp_circle radius, sci-notation, rotated pad fallback, empty fail-loud
+        arc_mod = '(footprint "A" (fp_arc (start 9 2.2) (mid -2.568382 0) (end 9 -2.2) (layer "F.CrtYd")))'
+        ax0, ay0, ax1, ay1 = pcb._fp_bbox(arc_mod)
+        self.assertLess(ax0, -2.5)
+        self.assertAlmostEqual(ax1, 9.0, places=3)
+        self.assertGreater(ay1 - ay0, 10.0)
+        self.assertEqual(pcb._fp_bbox('(footprint "B" (fp_circle (center 0 0) (radius 1e1) (layer "B.CrtYd")))'), (-10.0, -10.0, 10.0, 10.0))
+        rx0, ry0, rx1, ry1 = pcb._fp_bbox('(footprint "P" (pad "1" smd rect (at 0 0 90) (size 4 1)))')
+        self.assertAlmostEqual(rx1 - rx0, 1.0, places=3)
+        self.assertAlmostEqual(ry1 - ry0, 4.0, places=3)
+        with self.assertRaises(ValueError):
+            pcb._fp_bbox('(footprint "Empty" (layer "F.Cu"))')
+
+        # 3. Occupied-Box Placer: H1..H4 collision caught even with override, 32x35mm RJ45+header fits, outward connectors, net affinity
+        rj_mod = pcb.parse_sexp('(footprint "RJ" (fp_rect (start -4.7 -8.0) (end 11.8 7.8) (layer "F.Fab")) (fp_rect (start -6.22 -8.5) (end 13.34 8.25) (layer "F.CrtYd")) (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6)) (pad "8" thru_hole circle (at 7.112 1.78) (size 1.6 1.6)))')
+        hdr_mod = pcb.parse_sexp('(footprint "HDR" (fp_rect (start -1.77 -1.77) (end 1.77 19.55) (layer "F.CrtYd")) (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6)))')
+        rj_items = [
+            {"ref": "J1", "type": "rj45", "value": "RJ45", "fp_ref": "Connector_RJ:RJ45_Amphenol_RJHSE5380", "model_3d": None, "mod_ast": rj_mod, "bbox": (-6.22, -8.5, 13.34, 8.25), "w": 19.56, "h": 16.75, "outward_axis": pcb._local_outward_axis(rj_mod), "pad_to_net": {}, "nets": {"S1"}},
+            {"ref": "J2", "type": "header", "value": "1x8", "fp_ref": "Connector_PinHeader_2.54mm:PinHeader_1x08_P2.54mm_Vertical", "model_3d": None, "mod_ast": hdr_mod, "bbox": (-1.77, -1.77, 1.77, 19.55), "w": 3.54, "h": 21.32, "outward_axis": None, "pad_to_net": {}, "nets": {"S1"}},
+        ]
+        meta, pl = pcb.auto_place(rj_items, {"width_mm": 32.0, "height_mm": 35.0, "holes": "4xM2"})
+        self.assertEqual((meta["width_mm"], meta["height_mm"]), (32.0, 35.0))
+        self.assertEqual(pl["J1"]["rot"], 0.0)  # -Y axis on top edge -> rot=0
+        self.assertEqual(pl["J2"]["rot"], 90.0)  # 1x8 header auto-rotates 90 deg to fit narrow board
+        # Override colliding with H1 (3,3 r=2.45) must fail loudly!
+        with self.assertRaises(ValueError):
+            pcb.auto_place(rj_items, {"width_mm": 32.0, "height_mm": 35.0, "holes": "4xM2"}, overrides={"overrides": {"J2": {"x": 3.0, "y": 3.0, "rot": 0.0}}})
+
+        # Outward connector rotations: PJ-102AH (+Y on top -> 180), NMJ4 (+X on left -> 180), SJ1 (+Y on right -> 90)
+        self.assertEqual(pcb._edge_rot({"type": "dc_jack", "fp_ref": "BarrelJack_CUI_PJ-102AH_Horizontal", "outward_axis": "+Y", "w": 9, "h": 14}, "top"), 180.0)
+        self.assertEqual(pcb._edge_rot({"type": "jack_1_4", "fp_ref": "Jack_6.35mm_Neutrik_NMJ4HHD2_Horizontal", "outward_axis": "+X", "w": 33, "h": 18}, "left"), 180.0)
+        self.assertEqual(pcb._edge_rot({"type": "jack_3_5", "fp_ref": "Jack_3.5mm_CUI_SJ1-3523N_Horizontal", "outward_axis": "+Y", "w": 12, "h": 14}, "right"), 90.0)
+
+        # 4. custom_fp.hydrate_custom_parts handles dict returned by kicad_lib.extract_json_block
+        (self.proj / "datasheets").mkdir(exist_ok=True)
+        (self.proj / "datasheets" / "TEST.pdf").write_bytes(b"%PDF-1.4\n")
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"J1": {"type": "rj45", "pins": {"1": "A"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TEST-M": {"mpn": "TEST-M", "refs": ["J1"], "footprint": None, "pin_map": None, "datasheet": "TEST.pdf"}}}), encoding="utf-8")
+        fake_reply = '```json\n{"body": {"xmin": -4, "ymin": -4, "xmax": 4, "ymax": 4, "height_mm": 5}, "pads": [{"num": "1", "x": 0, "y": 0, "drill": 1.0, "size": 1.8}], "pin_map": {"1": "1"}}\n```'
+        with mock.patch("pipeline.AgentSession.say", return_value=(0, fake_reply)):
+            rep = custom_fp.hydrate_custom_parts(self.proj)
+        self.assertEqual(rep["custom_built"], ["TEST-M"])
 
 
 if __name__ == "__main__":

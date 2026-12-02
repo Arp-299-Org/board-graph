@@ -279,29 +279,6 @@ def write_custom_footprint(
     return {"footprint": f"local:{safe}", "model_3d": step_rel, "pin_map": pin_map}
 
 
-def _fab_bbox(mod_text: str) -> tuple[float, float, float, float] | None:
-    xs, ys = [], []
-    for m in re.finditer(r"\((?:fp_rect|fp_line|fp_poly|fp_circle)\b", mod_text):
-        blk = mod_text[m.start() : pcb._find_block(mod_text, m.start())]
-        if '"F.Fab"' not in blk:
-            continue
-        if blk.startswith("(fp_circle"):
-            cm = re.search(r"\(center\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk)
-            em = re.search(r"\(end\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk)
-            if cm and em:
-                cx, cy = float(cm.group(1)), float(cm.group(2))
-                r = math.hypot(float(em.group(1)) - cx, float(em.group(2)) - cy)
-                xs += [cx - r, cx + r]
-                ys += [cy - r, cy + r]
-        else:
-            for xm in re.finditer(r"\((?:start|end|xy)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk):
-                xs.append(float(xm.group(1)))
-                ys.append(float(xm.group(2)))
-    if not xs or min(xs) >= max(xs) or min(ys) >= max(ys):
-        return None
-    return (min(xs), min(ys), max(xs), max(ys))
-
-
 def fill_missing_steps(project_dir: pathlib.Path) -> int:
     pj = project_dir / "parts.json"
     data = json.loads(pj.read_text(encoding="utf-8"))
@@ -315,7 +292,7 @@ def fill_missing_steps(project_dir: pathlib.Path) -> int:
         if not mod_path:
             continue
         mod_text = mod_path.read_text(encoding="utf-8", errors="ignore")
-        x0, y0, x1, y1 = _fab_bbox(mod_text) or pcb._fp_bbox(mod_text)
+        x0, y0, x1, y1 = pcb._fp_bbox(mod_text, layers=("F.Fab",)) or pcb._fp_bbox(mod_text)
         if (x1 - x0) > 1.0:
             x0, x1 = x0 + 0.3, x1 - 0.3
         if (y1 - y0) > 1.0:
@@ -387,12 +364,11 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
             ts = time.monotonic()
             rc, out = sess.say(msg)
             t_llm += time.monotonic() - ts
-            raw = kicad_lib.extract_json_block(out) if rc == 0 else None
-            if not raw:
+            spec = kicad_lib.extract_json_block(out) if rc == 0 else None
+            if not spec:
                 last_err = f"no JSON block returned ({out[-150:].strip()})"
                 continue
             try:
-                spec = json.loads(raw)
                 res = write_custom_footprint(project_dir, mpn, spec, expected_pins=pins)
                 return mpn, res, t_llm
             except Exception as exc:

@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministic KiCad 11 .kicad_pcb emitter, courtyard-aware auto-placer, DRC, and 3D/2D renderer."""
+"""Deterministic KiCad 11 .kicad_pcb emitter, S-expr AST, occupied-box auto-placer, DRC, and 3D/2D renderer."""
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
+import copy
 import json
 import math
-import os
 import pathlib
 import re
-import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -56,109 +53,207 @@ _PCB_HEADER = """(kicad_pcb
 \t\t)
 \t)
 """
-_EDGE_TYPES = {"dc_jack": "top", "jack_1_4": "left", "jack_3_5": "right", "xlr": "top", "midi_din": "top", "pot": "bottom", "encoder": "bottom", "toggle": "bottom", "led": "bottom"}
-_HARD_DRC = {"courtyard_overlap", "clearance", "copper_edge_clearance", "hole_clearance", "shorting_items"}
+_EDGE_TYPES = {
+    "dc_jack": "top", "jack_1_4": "left", "jack_3_5": "right", "xlr": "top",
+    "midi_din": "top", "rj45": "top", "pot": "bottom", "encoder": "bottom",
+    "toggle": "bottom", "led": "bottom",
+}
+_CONNECTOR_TYPES = frozenset({"dc_jack", "jack_1_4", "jack_3_5", "xlr", "midi_din", "rj45"})
+_ACTIVE_TYPES = frozenset({"opamp", "dac", "opto", "ldo", "ic", "mcu", "rj45", "footswitch", "header"})
+_AXIS_ANGLE = {"+X": 0.0, "-Y": 90.0, "-X": 180.0, "+Y": 270.0}
+_EDGE_ANGLE = {"right": 0.0, "top": 90.0, "left": 180.0, "bottom": 270.0}
+_HOLE_SPECS = {
+    "4xM3": ("MountingHole:MountingHole_3.2mm_M3", 4.0, (-3.45, -3.45, 3.45, 3.45)),
+    "4xM2.5": ("MountingHole:MountingHole_2.7mm_M2.5", 3.5, (-2.95, -2.95, 2.95, 2.95)),
+    "4xM2": ("MountingHole:MountingHole_2.2mm_M2", 3.0, (-2.45, -2.45, 2.45, 2.45)),
+}
+_SEXP_RE = re.compile(r'\(|\)|"(?:\\.|[^"\\])*"|[^\s()"]+')
 
 
-def _find_block(text: str, start: int) -> int:
-    depth, in_str, esc = 0, False, False
-    for i in range(start, len(text)):
-        c = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-        elif c == '"':
-            in_str = True
-        elif c == "(":
-            depth += 1
-        elif c == ")":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    raise ValueError("unbalanced S-expression")
+# ---------------------------------------------------------------------------
+# S-expression AST
+# ---------------------------------------------------------------------------
+def _quote(s: str) -> str:
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _strip_top_tokens(mod_text: str, names: tuple[str, ...]) -> str:
-    for name in names:
-        while True:
-            m = re.search(rf"\n?\s*\({re.escape(name)}\b", mod_text)
-            if not m:
-                break
-            end = _find_block(mod_text, mod_text.index("(", m.start()))
-            mod_text = mod_text[: m.start()] + mod_text[end:]
-    return mod_text
+def _unquote(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+        return tok[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return tok
 
 
-def _replace_property(mod_text: str, prop: str, val: str) -> str:
-    safe = val.replace('"', "")
-    return re.sub(rf'(\(property\s+"{re.escape(prop)}"\s+)"[^"]*"', rf'\1"{safe}"', mod_text, count=1)
-
-
-def _inject_pad_nets(mod_text: str, pad_to_net: dict[str, str]) -> str:
-    if not pad_to_net:
-        return mod_text
-    out, pos = [], 0
-    for m in re.finditer(r'\(pad\s+"([^"]+)"', mod_text):
-        pnum = m.group(1)
-        if pnum not in pad_to_net:
-            continue
-        end = _find_block(mod_text, m.start())
-        block = mod_text[m.start() : end]
-        if "(net " not in block:
-            block = block[:-1] + f'\n\t\t(net "{pad_to_net[pnum]}")\n\t)'
-        out.append(mod_text[pos : m.start()])
-        out.append(block)
-        pos = end
-    out.append(mod_text[pos:])
-    return "".join(out)
-
-
-def _set_model_path(mod_text: str, abs_step: str | None) -> str:
-    if not abs_step:
-        return mod_text
-    safe = abs_step.replace("\\", "/")
-    mod_text = _strip_top_tokens(mod_text, ("model",))
-    return mod_text[:-1] + f'\n\t(model "{safe}"\n\t\t(offset (xyz 0 0 0))\n\t\t(scale (xyz 1 1 1))\n\t\t(rotate (xyz 0 0 0))\n\t)\n)'
-
-
-def _fp_bbox(mod_text: str) -> tuple[float, float, float, float]:
-    xs, ys = [], []
-    for m in re.finditer(r"\((?:fp_rect|fp_line|fp_poly|fp_circle)\b", mod_text):
-        blk = mod_text[m.start() : _find_block(mod_text, m.start())]
-        if '"F.CrtYd"' not in blk:
-            continue
-        if blk.startswith("(fp_circle"):
-            cm = re.search(r"\(center\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk)
-            em = re.search(r"\(end\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk)
-            if cm and em:
-                cx, cy = float(cm.group(1)), float(cm.group(2))
-                r = math.hypot(float(em.group(1)) - cx, float(em.group(2)) - cy)
-                xs += [cx - r, cx + r]
-                ys += [cy - r, cy + r]
+def parse_sexp(text: str) -> list:
+    stack: list[list] = [[]]
+    for tok in _SEXP_RE.findall(text):
+        if tok == "(":
+            node: list = []
+            stack[-1].append(node)
+            stack.append(node)
+        elif tok == ")":
+            if len(stack) == 1:
+                raise ValueError("unbalanced S-expression: unexpected ')'")
+            stack.pop()
         else:
-            for xm in re.finditer(r"\((?:start|end|xy)\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\)", blk):
-                xs.append(float(xm.group(1)))
-                ys.append(float(xm.group(2)))
-    if not xs:
-        for m in re.finditer(r'\(pad\s+"[^"]*"', mod_text):
-            blk = mod_text[m.start() : _find_block(mod_text, m.start())]
-            am = re.search(r"\(at\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)", blk)
-            sm = re.search(r"\(size\s+([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)", blk)
-            if am:
-                cx, cy = float(am.group(1)), float(am.group(2))
-                hw = float(sm.group(1)) / 2 if sm else 0.8
-                hh = float(sm.group(2)) / 2 if sm else 0.8
-                xs += [cx - hw, cx + hw]
-                ys += [cy - hh, cy + hh]
-    if not xs:
-        return (-1.5, -1.5, 1.5, 1.5)
+            stack[-1].append(tok)
+    if len(stack) != 1 or not stack[0]:
+        raise ValueError("unbalanced S-expression")
+    return stack[0][0]
+
+
+def dump_sexp(node, indent: int = 0) -> str:
+    if not isinstance(node, list):
+        return str(node)
+    if not any(isinstance(c, list) for c in node):
+        return "(" + " ".join(str(c) for c in node) + ")"
+    pad = "\t" * indent
+    cpad = "\t" * (indent + 1)
+    head = []
+    idx = 0
+    while idx < len(node) and not isinstance(node[idx], list):
+        head.append(str(node[idx]))
+        idx += 1
+    out = ["(" + " ".join(head)]
+    for child in node[idx:]:
+        out.append(cpad + dump_sexp(child, indent + 1))
+    return "\n".join(out) + f"\n{pad})"
+
+
+def _child(node: list, tag: str) -> list | None:
+    for c in node[1:]:
+        if isinstance(c, list) and c and c[0] == tag:
+            return c
+    return None
+
+
+def _children(node: list, tag: str) -> list[list]:
+    return [c for c in node[1:] if isinstance(c, list) and c and c[0] == tag]
+
+
+def _layer(node: list) -> str:
+    lay = _child(node, "layer")
+    return _unquote(lay[1]) if lay and len(lay) >= 2 else ""
+
+
+# ---------------------------------------------------------------------------
+# Geometry: exact bbox (incl. fp_arc), rotated bbox, connector mating axis
+# ---------------------------------------------------------------------------
+def _arc_bbox(sx: float, sy: float, mx: float, my: float, ex: float, ey: float) -> tuple[list[float], list[float]]:
+    xs, ys = [sx, mx, ex], [sy, my, ey]
+    d = 2.0 * (sx * (my - ey) + mx * (ey - sy) + ex * (sy - my))
+    if abs(d) < 1e-9:
+        return xs, ys
+    s2, m2, e2 = sx * sx + sy * sy, mx * mx + my * my, ex * ex + ey * ey
+    cx = (s2 * (my - ey) + m2 * (ey - sy) + e2 * (sy - my)) / d
+    cy = (s2 * (ex - mx) + m2 * (sx - ex) + e2 * (mx - sx)) / d
+    r = math.hypot(sx - cx, sy - cy)
+    a0 = math.atan2(sy - cy, sx - cx) % (2.0 * math.pi)
+    am = math.atan2(my - cy, mx - cx) % (2.0 * math.pi)
+    a1 = math.atan2(ey - cy, ex - cx) % (2.0 * math.pi)
+    ccw_m = (am - a0) % (2.0 * math.pi)
+    ccw_1 = (a1 - a0) % (2.0 * math.pi)
+    is_ccw = ccw_m < ccw_1
+    for ang, px, py in ((0.0, cx + r, cy), (math.pi / 2.0, cx, cy + r), (math.pi, cx - r, cy), (1.5 * math.pi, cx, cy - r)):
+        da = (ang - a0) % (2.0 * math.pi)
+        if (da <= ccw_1) if is_ccw else (da >= ccw_1):
+            xs.append(px)
+            ys.append(py)
+    return xs, ys
+
+
+def _fp_bbox(mod_or_text: str | list, layers: tuple[str, ...] = ("F.CrtYd", "B.CrtYd")) -> tuple[float, float, float, float] | None:
+    ast = parse_sexp(mod_or_text) if isinstance(mod_or_text, str) else mod_or_text
+    xs: list[float] = []
+    ys: list[float] = []
+    for n in ast[1:]:
+        if not isinstance(n, list) or not n or _layer(n) not in layers:
+            continue
+        tag = n[0]
+        if tag == "fp_circle":
+            cm = _child(n, "center")
+            if not cm or len(cm) < 3:
+                continue
+            cx, cy = float(cm[1]), float(cm[2])
+            if (rm := _child(n, "radius")) and len(rm) >= 2:
+                r = float(rm[1])
+            elif (em := _child(n, "end")) and len(em) >= 3:
+                r = math.hypot(float(em[1]) - cx, float(em[2]) - cy)
+            else:
+                continue
+            xs += [cx - r, cx + r]
+            ys += [cy - r, cy + r]
+        elif tag == "fp_arc":
+            st, md, en = _child(n, "start"), _child(n, "mid"), _child(n, "end")
+            if st and md and en and len(st) >= 3 and len(md) >= 3 and len(en) >= 3:
+                ax, ay = _arc_bbox(float(st[1]), float(st[2]), float(md[1]), float(md[2]), float(en[1]), float(en[2]))
+                xs += ax
+                ys += ay
+        elif tag in ("fp_rect", "fp_line", "fp_poly"):
+            for pt_tag in ("start", "end"):
+                if (pt := _child(n, pt_tag)) and len(pt) >= 3:
+                    xs.append(float(pt[1]))
+                    ys.append(float(pt[2]))
+            if pts := _child(n, "pts"):
+                for xy in _children(pts, "xy"):
+                    if len(xy) >= 3:
+                        xs.append(float(xy[1]))
+                        ys.append(float(xy[2]))
+    if xs and ys:
+        return (min(xs), min(ys), max(xs), max(ys))
+    if layers != ("F.CrtYd", "B.CrtYd"):
+        return None
+    for pad in _children(ast, "pad"):
+        at, sz = _child(pad, "at"), _child(pad, "size")
+        if not at or len(at) < 3:
+            continue
+        cx, cy = float(at[1]), float(at[2])
+        prot = math.radians(float(at[3])) if len(at) >= 4 else 0.0
+        w = float(sz[1]) if sz and len(sz) >= 3 else 1.6
+        h = float(sz[2]) if sz and len(sz) >= 3 else 1.6
+        ca, sa = abs(math.cos(prot)), abs(math.sin(prot))
+        hw, hh = (w * ca + h * sa) / 2.0, (w * sa + h * ca) / 2.0
+        xs += [cx - hw, cx + hw]
+        ys += [cy - hh, cy + hh]
+    if not xs or not ys:
+        raise ValueError("footprint has no courtyard or pad geometry")
     return (min(xs), min(ys), max(xs), max(ys))
 
 
+def _local_outward_axis(ast: list) -> str | None:
+    fab = _fp_bbox(ast, layers=("F.Fab",))
+    if not fab:
+        return None
+    pxs, pys = [], []
+    for pad in _children(ast, "pad"):
+        if len(pad) < 2 or not _unquote(pad[1]):
+            continue
+        if (at := _child(pad, "at")) and len(at) >= 3:
+            pxs.append(float(at[1]))
+            pys.append(float(at[2]))
+    if not pxs:
+        return None
+    overhangs = {
+        "+X": fab[2] - max(pxs),
+        "-X": min(pxs) - fab[0],
+        "+Y": fab[3] - max(pys),
+        "-Y": min(pys) - fab[1],
+    }
+    axis, best = max(overhangs.items(), key=lambda kv: kv[1])
+    return axis if best > 1.0 else None
+
+
+def rot_bbox(bbox: tuple[float, float, float, float], rot_deg: float) -> tuple[float, float, float, float]:
+    """Axis-aligned bbox of local bbox rotated CCW by rot_deg in KiCad 11 Y-down coords."""
+    x0, y0, x1, y1 = bbox
+    a = math.radians(float(rot_deg))
+    ca, sa = math.cos(a), math.sin(a)
+    pts = [(x * ca + y * sa, -x * sa + y * ca) for x in (x0, x1) for y in (y0, y1)]
+    return (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+
+
+# ---------------------------------------------------------------------------
+# Design loader
+# ---------------------------------------------------------------------------
 def _resolve_mod_path(project_dir: pathlib.Path, fp_ref: str, idx: kicad_lib.KiCadIndex) -> pathlib.Path | None:
     if fp_ref in idx.fps:
         return idx.fps[fp_ref]
@@ -169,12 +264,7 @@ def _resolve_mod_path(project_dir: pathlib.Path, fp_ref: str, idx: kicad_lib.KiC
 
 def load_design(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None) -> tuple[dict, list[dict]]:
     idx = idx or kicad_lib.index()
-    circuit = json.loads((project_dir / "circuit.json").read_text(encoding="utf-8"))
-    parts_data = json.loads((project_dir / "parts.json").read_text(encoding="utf-8"))
-    ref_to_part: dict[str, dict] = {}
-    for mpn, info in (parts_data.get("parts") or {}).items():
-        for ref in info.get("refs") or []:
-            ref_to_part[ref] = info
+    circuit, _, ref_to_part = kicad_lib.load_project_refs(project_dir)
     items, errs = [], []
     for ref, cspec in (circuit.get("parts") or {}).items():
         pinfo = ref_to_part.get(ref)
@@ -192,141 +282,369 @@ def load_design(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = No
         if not mod_path:
             errs.append(f"{ref}: footprint file not found for {fp_ref}")
             continue
+        cpins = cspec.get("pins") or {}
+        unmapped = [pin for pin in cpins if pin not in pmap]
+        if unmapped:
+            errs.append(f"{ref} ({pinfo.get('mpn', '?')}): pins missing from pin_map: {unmapped}")
+            continue
         mod_text = mod_path.read_text(encoding="utf-8", errors="ignore")
-        bbox = _fp_bbox(mod_text)
-        pad_to_net = {str(pmap[pin]): str(net) for pin, net in (cspec.get("pins") or {}).items() if pin in pmap}
+        mod_ast = parse_sexp(mod_text)
+        bbox = _fp_bbox(mod_ast)
+        assert bbox is not None
+        pad_to_net = {str(pmap[pin]): str(net) for pin, net in cpins.items()}
         val = str(cspec.get("value") or cspec.get("part") or pinfo.get("mpn") or ref)
         m3d = pinfo.get("model_3d")
         if m3d and not pathlib.Path(m3d).is_absolute():
             m3d = str((project_dir / m3d).resolve())
         items.append({
             "ref": ref, "type": str(cspec.get("type") or ""), "value": val,
-            "fp_ref": fp_ref, "model_3d": m3d, "mod_text": mod_text,
+            "fp_ref": fp_ref, "model_3d": m3d, "mod_ast": mod_ast,
             "bbox": bbox, "w": round(bbox[2] - bbox[0], 2), "h": round(bbox[3] - bbox[1], 2),
-            "pad_to_net": pad_to_net, "nets": set(pad_to_net.values()) - {"GND", "AGND"},
+            "outward_axis": _local_outward_axis(mod_ast),
+            "pad_to_net": pad_to_net,
+            "nets": {n for n in pad_to_net.values() if not kicad_lib.is_gnd(n)},
         })
     if errs:
         raise ValueError("Cannot emit PCB; unhydrated parts:\n  - " + "\n  - ".join(errs))
     return circuit, items
 
 
-def auto_place(items: list[dict], board_cfg: dict, overrides: dict | None = None) -> tuple[dict, dict[str, dict]]:
-    total_area = sum(max(4.0, it["w"] + 2.5) * max(4.0, it["h"] + 2.5) for it in items)
-    auto_w = max(60.0, math.ceil(math.sqrt(total_area * 3.0) / 5.0) * 5.0)
-    auto_h = max(45.0, math.ceil((total_area * 3.0 / auto_w) / 5.0) * 5.0)
+# ---------------------------------------------------------------------------
+# Occupied-Box Placer
+# ---------------------------------------------------------------------------
+def _overlaps(box: tuple[float, float, float, float], boxes: list[tuple[str, float, float, float, float]], gap: float = 0.0) -> bool:
+    ax0, ay0, ax1, ay1 = box[0] - gap, box[1] - gap, box[2] + gap, box[3] + gap
+    return any(ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0 for _, bx0, by0, bx1, by1 in boxes)
+
+
+def _in_board(box: tuple[float, float, float, float], W: float, H: float, margin: float = 0.5) -> bool:
+    return box[0] >= margin - 1e-6 and box[1] >= margin - 1e-6 and box[2] <= W - margin + 1e-6 and box[3] <= H - margin + 1e-6
+
+
+def _extract_locked_overrides(overrides: dict | None) -> dict[str, dict]:
+    if not overrides:
+        return {}
+    locked: dict[str, dict] = {}
+    for ref, ov in (overrides.get("overrides") or {}).items():
+        if isinstance(ov, dict):
+            locked[ref] = ov
+    for ref, ov in (overrides.get("parts") or {}).items():
+        if ref in locked or not isinstance(ov, dict):
+            continue
+        auto = ov.get("_auto")
+        if auto is None:
+            locked[ref] = ov
+        elif isinstance(auto, list) and len(auto) == 3:
+            cur = [round(float(ov.get("x", 0.0)), 3), round(float(ov.get("y", 0.0)), 3), round(float(ov.get("rot", 0.0)), 3)]
+            if cur != [round(float(v), 3) for v in auto]:
+                locked[ref] = ov
+    return locked
+
+
+def _edge_rot(it: dict, side: str) -> float:
+    axis = it.get("outward_axis")
+    if axis and ("Horizontal" in it["fp_ref"] or it["type"] in _CONNECTOR_TYPES):
+        return (_EDGE_ANGLE[side] - _AXIS_ANGLE[axis]) % 360.0
+    if it["type"] == "header" and side in ("top", "bottom") and it["h"] > it["w"]:
+        return 90.0
+    return 0.0
+
+
+def _hole_boxes(W: float, H: float, holes: str, hole_bbox: tuple[float, float, float, float] | None) -> list[tuple[str, float, float, float, float]]:
+    if holes == "none":
+        return []
+    _, inset, nom = _HOLE_SPECS.get(holes, _HOLE_SPECS["4xM3"])
+    hx0, hy0, hx1, hy1 = hole_bbox or nom
+    coords = ((inset, inset), (W - inset, inset), (inset, H - inset), (W - inset, H - inset))
+    return [(f"H{i}", cx + hx0, cy + hy0, cx + hx1, cy + hy1) for i, (cx, cy) in enumerate(coords, 1)]
+
+
+def _place_on_edge(
+    it: dict, side: str, W: float, H: float, boxes: list[tuple[str, float, float, float, float]], gap: float, edge_m: float = 0.8
+) -> tuple[float, float, float, tuple[float, float, float, float]] | None:
+    prim = _edge_rot(it, side)
+    rots = [prim] + ([90.0 if prim == 0.0 else 0.0] if it["type"] == "header" else [])
+    for rot in rots:
+        rb = rot_bbox(it["bbox"], rot)
+        rw, rh = rb[2] - rb[0], rb[3] - rb[1]
+        if side in ("top", "bottom"):
+            if rw > W - 2 * edge_m + 1e-6 or rh > H - 2 * edge_m + 1e-6:
+                continue
+            max_depth = H - edge_m - rh
+            y_vals = [edge_m + d for d in range(0, int(math.ceil(max_depth)) + 1)]
+            if side == "bottom":
+                y_vals = [H - edge_m - rh - d for d in range(0, int(math.ceil(max_depth)) + 1)]
+            xs = [edge_m + i for i in range(0, int(math.floor(W - 2 * edge_m - rw)) + 1)]
+            if not xs or abs(xs[-1] - (W - edge_m - rw)) > 0.05:
+                xs.append(W - edge_m - rw)
+            # Prefer centered along edge at minimum depth from edge
+            mid_x = (W - rw) / 2.0
+            xs.sort(key=lambda x: abs(x - mid_x))
+            for by0 in y_vals:
+                for bx0 in xs:
+                    cand = (bx0, by0, bx0 + rw, by0 + rh)
+                    if _in_board(cand, W, H, edge_m) and not _overlaps(cand, boxes, gap):
+                        return round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand
+        else:
+            if rw > W - 2 * edge_m + 1e-6 or rh > H - 2 * edge_m + 1e-6:
+                continue
+            max_depth = W - edge_m - rw
+            x_vals = [edge_m + d for d in range(0, int(math.ceil(max_depth)) + 1)]
+            if side == "right":
+                x_vals = [W - edge_m - rw - d for d in range(0, int(math.ceil(max_depth)) + 1)]
+            ys = [edge_m + i for i in range(0, int(math.floor(H - 2 * edge_m - rh)) + 1)]
+            if not ys or abs(ys[-1] - (H - edge_m - rh)) > 0.05:
+                ys.append(H - edge_m - rh)
+            mid_y = (H - rh) / 2.0
+            ys.sort(key=lambda y: abs(y - mid_y))
+            for bx0 in x_vals:
+                for by0 in ys:
+                    cand = (bx0, by0, bx0 + rw, by0 + rh)
+                    if _in_board(cand, W, H, edge_m) and not _overlaps(cand, boxes, gap):
+                        return round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand
+    return None
+
+
+def _place_interior(
+    it: dict, tx: float, ty: float, W: float, H: float, boxes: list[tuple[str, float, float, float, float]], gap: float, margin: float = 0.8
+) -> tuple[float, float, float, tuple[float, float, float, float]] | None:
+    aspect = max(it["w"], it["h"]) / max(0.1, min(it["w"], it["h"]))
+    rots = (0.0, 90.0) if (aspect >= 1.4 or it["type"] == "header") else (0.0,)
+    best = None
+    for rot in rots:
+        rb = rot_bbox(it["bbox"], rot)
+        rw, rh = rb[2] - rb[0], rb[3] - rb[1]
+        if rw > W - 2 * margin + 1e-6 or rh > H - 2 * margin + 1e-6:
+            continue
+        x_lo, x_hi = margin, W - margin - rw
+        y_lo, y_hi = margin, H - margin - rh
+        xs = {round(max(x_lo, min(x_hi, v)), 3) for v in (x_lo, x_hi, tx - rw / 2.0)}
+        ys = {round(max(y_lo, min(y_hi, v)), 3) for v in (y_lo, y_hi, ty - rh / 2.0)}
+        for _, ox0, oy0, ox1, oy1 in boxes:
+            for v in (ox1 + gap, ox0 - rw - gap):
+                if x_lo - 1e-6 <= v <= x_hi + 1e-6:
+                    xs.add(round(max(x_lo, min(x_hi, v)), 3))
+            for v in (oy1 + gap, oy0 - rh - gap):
+                if y_lo - 1e-6 <= v <= y_hi + 1e-6:
+                    ys.add(round(max(y_lo, min(y_hi, v)), 3))
+        for bx0 in xs:
+            for by0 in ys:
+                cand = (bx0, by0, bx0 + rw, by0 + rh)
+                if not _overlaps(cand, boxes, gap):
+                    score = math.hypot((bx0 + rw / 2.0) - tx, (by0 + rh / 2.0) - ty) + 0.02 * (bx0 + by0) + (0.05 if rot != 0.0 else 0.0)
+                    if best is None or score < best[0]:
+                        best = (score, round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand)
+    if best is None:
+        # Coarse 2mm grid fallback for crowded boards
+        for rot in rots:
+            rb = rot_bbox(it["bbox"], rot)
+            rw, rh = rb[2] - rb[0], rb[3] - rb[1]
+            if rw > W - 2 * margin + 1e-6 or rh > H - 2 * margin + 1e-6:
+                continue
+            bx0 = margin
+            while bx0 <= W - margin - rw + 1e-6:
+                by0 = margin
+                while by0 <= H - margin - rh + 1e-6:
+                    cand = (bx0, by0, bx0 + rw, by0 + rh)
+                    if not _overlaps(cand, boxes, gap):
+                        score = math.hypot((bx0 + rw / 2.0) - tx, (by0 + rh / 2.0) - ty) + (0.05 if rot != 0.0 else 0.0)
+                        if best is None or score < best[0]:
+                            best = (score, round(bx0 - rb[0], 2), round(by0 - rb[1], 2), rot, cand)
+                    by0 += 2.0
+                bx0 += 2.0
+    return (best[1], best[2], best[3], best[4]) if best else None
+
+
+def auto_place(
+    items: list[dict],
+    board_cfg: dict,
+    overrides: dict | None = None,
+    hole_bbox: tuple[float, float, float, float] | None = None,
+) -> tuple[dict, dict[str, dict]]:
+    total_area = sum(max(4.0, it["w"] + 2.0) * max(4.0, it["h"] + 2.0) for it in items)
+    auto_w = max(50.0, math.ceil(math.sqrt(total_area * 2.6) / 5.0) * 5.0)
+    auto_h = max(40.0, math.ceil((total_area * 2.6 / auto_w) / 5.0) * 5.0)
+    fixed_w = "width_mm" in board_cfg
+    fixed_h = "height_mm" in board_cfg
     W = float(board_cfg.get("width_mm") or auto_w)
     H = float(board_cfg.get("height_mm") or auto_h)
-    fixed_h = "height_mm" in board_cfg
     holes = str(board_cfg.get("holes") or "4xM3")
 
     explicit_edges: dict[str, str] = {}
     for side, refs in (board_cfg.get("edges") or {}).items():
         for r in refs:
             explicit_edges[r] = side
-    edge_groups: dict[str, list[dict]] = {"top": [], "bottom": [], "left": [], "right": []}
-    interior: list[dict] = []
+    locked = _extract_locked_overrides(overrides)
+
+    edge_items: list[tuple[dict, str]] = []
+    interior_items: list[dict] = []
     lr_toggle = 0
     for it in items:
+        if it["ref"] in locked:
+            continue
         side = explicit_edges.get(it["ref"]) or _EDGE_TYPES.get(it["type"])
         if side == "left" and it["ref"] not in explicit_edges:
             side = "left" if lr_toggle % 2 == 0 else "right"
             lr_toggle += 1
-        if side in edge_groups:
-            edge_groups[side].append(it)
+        if side in _EDGE_ANGLE:
+            edge_items.append((it, side))
         else:
-            interior.append(it)
+            interior_items.append(it)
 
     placed: dict[str, dict] = {}
-    # Reserve non-overlapping bands for top/bottom/left/right edges
-    top_h = max((it["h"] for it in edge_groups["top"]), default=0.0)
-    bot_h = max((it["h"] for it in edge_groups["bottom"]), default=0.0)
-    left_w = max((it["w"] for it in edge_groups["left"]), default=0.0)
-    right_w = max((it["w"] for it in edge_groups["right"]), default=0.0)
-    top_pad = 9.0 + (top_h + 3.0 if edge_groups["top"] else 0.0)
-    bot_pad = 9.0 + (bot_h + 3.0 if edge_groups["bottom"] else 0.0)
-    left_pad = 9.0 + (left_w + 3.0 if edge_groups["left"] else 0.0)
-    right_pad = 9.0 + (right_w + 3.0 if edge_groups["right"] else 0.0)
+    boxes: list[tuple[str, float, float, float, float]] = []
+    for _step in range(40):
+        placed = {}
+        boxes = _hole_boxes(W, H, holes, hole_bbox)
+        by_ref = {it["ref"]: it for it in items}
+        # Seed locked overrides
+        for ref, ov in locked.items():
+            if ref not in by_ref:
+                continue
+            it = by_ref[ref]
+            x, y, rot = float(ov["x"]), float(ov["y"]), float(ov.get("rot", 0.0))
+            rb = rot_bbox(it["bbox"], rot)
+            placed[ref] = {"x": round(x, 2), "y": round(y, 2), "rot": rot, "w": round(rb[2] - rb[0], 2), "h": round(rb[3] - rb[1], 2), "fp": it["fp_ref"]}
+            boxes.append((ref, x + rb[0], y + rb[1], x + rb[2], y + rb[3]))
 
-    if "width_mm" not in board_cfg:
-        top_w = sum(it["w"] + 3.0 for it in edge_groups["top"]) + 24.0
-        bot_w = sum(it["w"] + 3.0 for it in edge_groups["bottom"]) + 24.0
-        W = max(W, math.ceil(max(left_pad + right_pad + 30.0, top_w, bot_w) / 5.0) * 5.0)
+        failed: list[str] = []
+        # 1. Edge pass (largest edge parts first)
+        for it, side in sorted(edge_items, key=lambda pair: (-pair[0]["w"] * pair[0]["h"], pair[0]["ref"])):
+            res = _place_on_edge(it, side, W, H, boxes, gap=0.5)
+            if not res:
+                failed.append(it["ref"])
+                continue
+            x, y, rot, box = res
+            placed[it["ref"]] = {"x": x, "y": y, "rot": rot, "w": round(box[2] - box[0], 2), "h": round(box[3] - box[1], 2), "fp": it["fp_ref"], "_auto": [x, y, rot]}
+            boxes.append((it["ref"], *box))
 
-    # Place top, left, right, and interior parts FIRST so final H is known before placing bottom edge!
-    cur_x = 12.0
-    for it in edge_groups["top"]:
-        xmin, ymin, xmax, ymax = it["bbox"]
-        placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(5.0 - ymin, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
-        cur_x += it["w"] + 3.0
+        # 2. Interior net-affinity pass
+        remaining = list(interior_items)
+        placed_centers: dict[str, tuple[float, float, set[str]]] = {
+            r: ((b[1] + b[3]) / 2.0, (b[2] + b[4]) / 2.0, by_ref[r]["nets"])
+            for b in boxes if (r := b[0]) in by_ref
+        }
+        while remaining and not failed:
+            def _prio(it: dict) -> tuple:
+                is_active = 0 if it["type"] in _ACTIVE_TYPES else 1
+                shared = sum(len(it["nets"] & cn) for _, _, cn in placed_centers.values()) if it["nets"] else 0
+                return (is_active, -shared if is_active else 0, -it["w"] * it["h"], it["ref"])
+            remaining.sort(key=_prio)
+            it = remaining.pop(0)
+            nbrs = [(cx, cy) for cx, cy, cn in placed_centers.values() if it["nets"] & cn]
+            tx = sum(p[0] for p in nbrs) / len(nbrs) if nbrs else W * 0.5
+            ty = sum(p[1] for p in nbrs) / len(nbrs) if nbrs else H * 0.5
+            res = _place_interior(it, tx, ty, W, H, boxes, gap=0.5)
+            if not res:
+                failed.append(it["ref"])
+                break
+            x, y, rot, box = res
+            placed[it["ref"]] = {"x": x, "y": y, "rot": rot, "w": round(box[2] - box[0], 2), "h": round(box[3] - box[1], 2), "fp": it["fp_ref"], "_auto": [x, y, rot]}
+            boxes.append((it["ref"], *box))
+            placed_centers[it["ref"]] = ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0, it["nets"])
 
-    max_content_y = top_pad
-    for side in ("left", "right"):
-        cur_y = top_pad
-        for it in edge_groups[side]:
-            xmin, ymin, xmax, ymax = it["bbox"]
-            cx = (5.0 - xmin) if side == "left" else (W - 5.0 - xmax)
-            placed[it["ref"]] = {"x": round(cx, 2), "y": round(cur_y - ymin, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
-            cur_y += it["h"] + 3.0
-        max_content_y = max(max_content_y, cur_y)
+        if not failed:
+            break
+        if fixed_w and fixed_h:
+            raise ValueError(f"auto_place: cannot fit {failed} inside fixed {W}x{H}mm board without courtyard overlap")
+        if not fixed_w and (fixed_h or W <= H):
+            W += 5.0
+        else:
+            H += 5.0
+    else:
+        raise ValueError(f"auto_place: failed to pack board after expansion ({W}x{H}mm)")
 
-    # Pack interior parts in clean non-overlapping rows (ICs/headers first, then passives)
-    interior.sort(key=lambda it: (0 if it["type"] in ("opamp", "dac", "opto", "ldo", "header") else 1, -it["w"] * it["h"], it["ref"]))
+    # Unconditional courtyard overlap & bounds invariant (NEVER skipped, even with overrides!)
+    final_boxes = _hole_boxes(W, H, holes, hole_bbox)
+    for it in items:
+        p = placed[it["ref"]]
+        rb = rot_bbox(it["bbox"], p["rot"])
+        b = (p["x"] + rb[0], p["y"] + rb[1], p["x"] + rb[2], p["y"] + rb[3])
+        if not _in_board(b, W, H, margin=0.0):
+            raise ValueError(f"auto_place: {it['ref']} out of board bounds {b} vs {W}x{H}mm")
+        final_boxes.append((it["ref"], *b))
+    for i, (r1, ax0, ay0, ax1, ay1) in enumerate(final_boxes):
+        for r2, bx0, by0, bx1, by1 in final_boxes[i + 1 :]:
+            if ax0 < bx1 - 1e-4 and ax1 > bx0 + 1e-4 and ay0 < by1 - 1e-4 and ay1 > by0 + 1e-4:
+                raise ValueError(f"auto_place courtyard overlap between {r1} and {r2}")
 
-    cur_x, cur_y, row_h = left_pad, top_pad, 0.0
-    max_x = W - right_pad
-    for it in interior:
-        xmin, ymin, xmax, ymax = it["bbox"]
-        if cur_x + it["w"] > max_x and cur_x > left_pad:
-            cur_x = left_pad
-            cur_y += row_h + 2.5
-            row_h = 0.0
-        placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(cur_y - ymin, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
-        cur_x += it["w"] + 2.5
-        row_h = max(row_h, it["h"])
-    max_content_y = max(max_content_y, cur_y + row_h + 2.5)
-    H = max(H, math.ceil((max_content_y + bot_pad) / 5.0) * 5.0)
-
-    # Place bottom edge parts LAST using final H
-    cur_x = 12.0
-    for it in edge_groups["bottom"]:
-        xmin, ymin, xmax, ymax = it["bbox"]
-        placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(H - 5.0 - ymax, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
-        cur_x += it["w"] + 3.0
-
-    # Apply explicit overrides from placement.json
-    has_ov = bool((overrides or {}).get("parts"))
-    for ref, ov in ((overrides or {}).get("parts") or {}).items():
-        if ref in placed and isinstance(ov, dict):
-            for k in ("x", "y", "rot"):
-                if k in ov:
-                    placed[ref][k] = float(ov[k])
-
-    # Mathematical courtyard overlap invariant for auto-placement
-    if not has_ov:
-        boxes = []
-        for it in items:
-            p = placed[it["ref"]]
-            x0, y0, x1, y1 = it["bbox"]
-            boxes.append((it["ref"], p["x"] + x0, p["y"] + y0, p["x"] + x1, p["y"] + y1))
-        for i, (r1, ax0, ay0, ax1, ay1) in enumerate(boxes):
-            for r2, bx0, by0, bx1, by1 in boxes[i + 1 :]:
-                if ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0:
-                    raise ValueError(f"auto_place courtyard overlap between {r1} and {r2}")
     return {"width_mm": W, "height_mm": H, "holes": holes}, placed
 
 
-def _embed_fp(mod_text: str, fp_ref: str, ref: str, val: str, x: float, y: float, rot: float, pad_to_net: dict[str, str], abs_step: str | None) -> str:
-    txt = mod_text.strip()
-    txt = re.sub(r'^\(footprint\s+"[^"]*"', f'(footprint "{fp_ref}"', txt, count=1)
-    txt = _strip_top_tokens(txt, ("version", "generator", "generator_version"))
-    txt = re.sub(r'\(uuid\s+"[^"]*"\)', lambda _: f'(uuid "{uuid.uuid4()}")', txt)
-    ins = f'\n\t(uuid "{uuid.uuid4()}")\n\t(transform\n\t\t(translate {x:.3f} {y:.3f})\n\t\t(rotate {rot:.1f})\n\t\t(scale 1 1)\n\t)'
-    txt = re.sub(r'(\(layer\s+"[^"]+"\))', r"\1" + ins, txt, count=1)
-    txt = _replace_property(txt, "Reference", ref)
-    txt = _replace_property(txt, "Value", val)
-    txt = _inject_pad_nets(txt, pad_to_net)
-    txt = _set_model_path(txt, abs_step)
-    return "\t" + txt.replace("\n", "\n\t") + "\n"
+# ---------------------------------------------------------------------------
+# AST Footprint Embedder & PCB Emitter
+# ---------------------------------------------------------------------------
+def _regen_uuids(node: list) -> None:
+    for i, c in enumerate(node):
+        if isinstance(c, list):
+            if c and c[0] == "uuid" and len(c) >= 2:
+                c[1] = _quote(str(uuid.uuid4()))
+            else:
+                _regen_uuids(c)
+
+
+def _embed_fp(
+    mod_ast: list,
+    fp_ref: str,
+    ref: str,
+    val: str,
+    x: float,
+    y: float,
+    rot: float,
+    pad_to_net: dict[str, str],
+    abs_step: str | None,
+) -> str:
+    node = copy.deepcopy(mod_ast)
+    node[1] = _quote(fp_ref)
+    drop = {"version", "generator", "generator_version", "uuid", "at", "transform", "model"}
+    node[2:] = [c for c in node[2:] if not (isinstance(c, list) and c and c[0] in drop)]
+    _regen_uuids(node)
+
+    # Ensure (layer ...) exists and insert one (uuid ...) + (transform ...) right after it
+    lay_idx = next((i for i, c in enumerate(node) if isinstance(c, list) and c and c[0] == "layer"), None)
+    if lay_idx is None:
+        node.insert(2, ["layer", '"F.Cu"'])
+        lay_idx = 2
+    node.insert(lay_idx + 1, ["uuid", _quote(str(uuid.uuid4()))])
+    node.insert(lay_idx + 2, ["transform", ["translate", f"{x:.3f}", f"{y:.3f}"], ["rotate", f"{rot:.1f}"], ["scale", "1", "1"]])
+
+    # Update Reference / Value properties (and legacy fp_text if present)
+    for prop in _children(node, "property"):
+        if len(prop) >= 3:
+            pname = _unquote(prop[1])
+            if pname == "Reference":
+                prop[2] = _quote(ref)
+            elif pname == "Value":
+                prop[2] = _quote(val)
+    for ft in _children(node, "fp_text"):
+        if len(ft) >= 3:
+            if ft[1] == "reference":
+                ft[2] = _quote(ref)
+            elif ft[1] == "value":
+                ft[2] = _quote(val)
+
+    # Update pad nets (strip stale nets first) and KiCad 11 absolute pad rotation
+    for pad in _children(node, "pad"):
+        pad[1:] = [c for c in pad[1:] if not (isinstance(c, list) and c and c[0] == "net")]
+        pnum = _unquote(pad[1]) if len(pad) >= 2 else ""
+        if pnum in pad_to_net:
+            pad.append(["net", _quote(pad_to_net[pnum])])
+        if rot % 360.0 != 0.0 and (at := _child(pad, "at")) and len(at) >= 3:
+            old_r = float(at[3]) if len(at) >= 4 else 0.0
+            new_r = (old_r + rot) % 360.0
+            if len(at) >= 4:
+                at[3] = f"{new_r:g}"
+            else:
+                at.append(f"{new_r:g}")
+
+    if abs_step:
+        node.append([
+            "model", _quote(abs_step.replace("\\", "/")),
+            ["offset", ["xyz", "0", "0", "0"]],
+            ["scale", ["xyz", "1", "1", "1"]],
+            ["rotate", ["xyz", "0", "0", "0"]],
+        ])
+    return "\t" + dump_sexp(node, indent=1) + "\n"
 
 
 def emit_pcb(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None) -> tuple[pathlib.Path, dict, float]:
@@ -335,79 +653,52 @@ def emit_pcb(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None)
     circuit, items = load_design(project_dir, idx)
     pl_path = project_dir / "placement.json"
     overrides = json.loads(pl_path.read_text(encoding="utf-8")) if pl_path.is_file() else {}
-    board_cfg = {**(circuit.get("board") or {}), **(overrides.get("board") or {})}
-    board_meta, placed = auto_place(items, board_cfg, overrides)
+    board_cfg = {**(circuit.get("board") or {}), **((overrides.get("overrides") or {}).get("board") or {})}
+
+    holes = str(board_cfg.get("holes") or "4xM3")
+    mh_ref, mh_inset, _ = _HOLE_SPECS.get(holes, _HOLE_SPECS["4xM3"])
+    mh_ast = parse_sexp(idx.fps[mh_ref].read_text(encoding="utf-8", errors="ignore")) if (holes != "none" and mh_ref in idx.fps) else None
+    hole_bbox = _fp_bbox(mh_ast) if mh_ast else None
+
+    board_meta, placed = auto_place(items, board_cfg, overrides, hole_bbox=hole_bbox)
     pl_path.write_text(json.dumps({"board": board_meta, "parts": placed}, indent=2) + "\n", encoding="utf-8")
 
     W, H = board_meta["width_mm"], board_meta["height_mm"]
     chunks = [_PCB_HEADER]
-    # Edge.Cuts rectangle
     for (x1, y1), (x2, y2) in (((0, 0), (W, 0)), ((W, 0), (W, H)), ((W, H), (0, H)), ((0, H), (0, 0))):
         chunks.append(f'\t(gr_line (start {x1:.3f} {y1:.3f}) (end {x2:.3f} {y2:.3f}) (stroke (width 0.15) (type solid)) (layer "Edge.Cuts") (uuid "{uuid.uuid4()}"))\n')
-    title = str(circuit.get("name") or project_dir.name).replace('"', "")
-    chunks.append(f'\t(gr_text "{title}" (at {W / 2:.2f} 2.0 0) (layer "F.SilkS") (uuid "{uuid.uuid4()}") (effects (font (size 1.2 1.2) (thickness 0.18))))\n')
+    if W >= 30.0:
+        title = _quote(str(circuit.get("name") or kicad_lib.board_slug(project_dir)))
+        chunks.append(f'\t(gr_text {title} (at {W / 2:.2f} 2.0 0) (layer "F.SilkS") (uuid "{uuid.uuid4()}") (effects (font (size 1.0 1.0) (thickness 0.15))))\n')
 
-    # Mounting holes
-    mh_ref = "MountingHole:MountingHole_3.2mm_M3"
-    if board_meta.get("holes") != "none" and mh_ref in idx.fps:
-        mh_txt = idx.fps[mh_ref].read_text(encoding="utf-8", errors="ignore")
-        for i, (hx, hy) in enumerate(((4.0, 4.0), (W - 4.0, 4.0), (4.0, H - 4.0), (W - 4.0, H - 4.0)), 1):
-            chunks.append(_embed_fp(mh_txt, mh_ref, f"H{i}", "M3", hx, hy, 0.0, {}, None))
+    if mh_ast is not None:
+        for i, (hx, hy) in enumerate(((mh_inset, mh_inset), (W - mh_inset, mh_inset), (mh_inset, H - mh_inset), (W - mh_inset, H - mh_inset)), 1):
+            chunks.append(_embed_fp(mh_ast, mh_ref, f"H{i}", holes.split("x")[-1], hx, hy, 0.0, {}, None))
 
-    # Circuit footprints
     for it in items:
         p = placed[it["ref"]]
-        chunks.append(_embed_fp(it["mod_text"], it["fp_ref"], it["ref"], it["value"], p["x"], p["y"], p["rot"], it["pad_to_net"], it["model_3d"]))
+        chunks.append(_embed_fp(it["mod_ast"], it["fp_ref"], it["ref"], it["value"], p["x"], p["y"], p["rot"], it["pad_to_net"], it["model_3d"]))
 
     chunks.append(")\n")
     out_dir = project_dir / "board"
     out_dir.mkdir(parents=True, exist_ok=True)
-    pcb_path = out_dir / f"{project_dir.name}.kicad_pcb"
+    pcb_path = out_dir / f"{kicad_lib.board_slug(project_dir)}.kicad_pcb"
     pcb_path.write_text("".join(chunks), encoding="utf-8")
     return pcb_path, board_meta, round(time.monotonic() - t0, 3)
 
 
 def check_and_render(pcb_path: pathlib.Path, out_dir: pathlib.Path) -> dict:
-    cli = os.environ.get("KICAD_CLI") or shutil.which("kicad-cli-nightly") or shutil.which("kicad-cli") or "kicad-cli-nightly"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    drc_path = out_dir / "drc.json"
-    t0 = time.monotonic()
-    drc_run = subprocess.run([cli, "pcb", "drc", "--format", "json", "--severity-all", "--output", str(drc_path), str(pcb_path)], capture_output=True, text=True, timeout=60)
-    det_drc = round(time.monotonic() - t0, 3)
-    if drc_run.returncode != 0 or not drc_path.is_file():
-        return {"ok": False, "errors": [f"kicad-cli drc failed: {drc_run.stderr[-250:].strip()}"], "warnings": 0, "renders": [], "det_drc_sec": det_drc, "det_render_sec": 0.0}
-
-    drc = json.loads(drc_path.read_text(encoding="utf-8"))
-    errors, warns = [], 0
-    for v in drc.get("violations") or []:
-        vtype, sev = str(v.get("type") or ""), str(v.get("severity") or "")
-        if vtype in ("unconnected_items", "unconnected"):
-            continue
-        if sev == "error" or vtype in _HARD_DRC:
-            errors.append(f"{vtype}: {v.get('description', '')}")
-        else:
-            warns += 1
-
-    m_dir = kicad_lib.index().model_dir
-    dvar = ["-D", f"KICAD10_3DMODEL_DIR={m_dir}"] if m_dir else []
-    jobs = [
-        ("3d_top.png", [cli, "pcb", "render", "--side", "top", "--quality", "basic", "--background", "opaque", *dvar, "-o", str(out_dir / "3d_top.png"), str(pcb_path)]),
-        ("3d_bottom.png", [cli, "pcb", "render", "--side", "bottom", "--quality", "basic", "--background", "opaque", *dvar, "-o", str(out_dir / "3d_bottom.png"), str(pcb_path)]),
-        ("3d_iso.png", [cli, "pcb", "render", "--side", "top", "--rotate", "-45,0,30", "--perspective", "--quality", "basic", "--background", "opaque", *dvar, "-o", str(out_dir / "3d_iso.png"), str(pcb_path)]),
-        ("2d_top.svg", [cli, "pcb", "export", "svg", "--layers", "F.Cu,F.SilkS,F.CrtYd,Edge.Cuts", "-o", str(out_dir / "2d_top.svg"), str(pcb_path)]),
-    ]
-    t1 = time.monotonic()
-    renders = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [(name, pool.submit(subprocess.run, cmd, capture_output=True, text=True, timeout=60)) for name, cmd in jobs]
-        for name, fut in futs:
-            r = fut.result()
-            p = out_dir / name
-            if r.returncode == 0 and p.is_file() and p.stat().st_size > 0:
-                renders.append(name)
-            else:
-                errors.append(f"render {name} failed: {(r.stderr or r.stdout)[-180:].strip()}")
-    return {"ok": len(errors) == 0, "errors": errors, "warnings": warns, "renders": renders, "det_drc_sec": det_drc, "det_render_sec": round(time.monotonic() - t1, 3)}
+    drc = kicad_lib.run_drc(pcb_path, out_dir / "drc.json", allow_unconnected=True)
+    renders, r_errs, dt_render = kicad_lib.render_views(pcb_path, out_dir)
+    errors = list(drc["errors"]) + r_errs
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": drc["warnings"],
+        "renders": renders,
+        "det_drc_sec": drc["det_drc_sec"],
+        "det_render_sec": dt_render,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
