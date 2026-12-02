@@ -322,6 +322,22 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertFalse(res_cancel["ok"])
         self.assertTrue(res_cancel.get("cancelled"))
 
+    def test_grid_router_no_float_staircase(self) -> None:
+        import math
+        # Open diagonal+vertical corridor matching 00_rj45_breakout P1_WO + adjacent P2_O obstacle
+        pads = [
+            route.Pad(21.43, 16.385, 21.125, 14.86, 21.735, 17.91, "P1_WO", (0,)),
+            route.Pad(16.11, 33.655, 15.61, 32.40, 16.61, 34.91, "P1_WO", (0,)),
+            route.Pad(22.45, 16.385, 22.145, 14.86, 22.755, 17.91, "P2_O", (0,)),
+            route.Pad(18.65, 30.345, 18.15, 29.09, 19.15, 31.60, "P2_O", (0,)),
+        ]
+        res = route.GridRouter(50.0, 40.0, pads).route_all()
+        self.assertTrue(res["ok"], res)
+        p1_segs = [t for t in res["tracks"] if t[0] == "P1_WO"]
+        self.assertLessEqual(len(p1_segs), 5, p1_segs)
+        tiny_jogs = [t for t in p1_segs if 0.1 < math.hypot(t[4] - t[2], t[5] - t[3]) < 0.6]
+        self.assertEqual(tiny_jogs, [], f"unexpected staircase jogs: {tiny_jogs}")
+
     def test_mouser_parser_and_spec_translation(self) -> None:
         m = parts.parse_mouser_product({
             "ManufacturerPartNumber": "M-0805K1002FST1",

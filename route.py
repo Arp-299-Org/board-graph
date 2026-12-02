@@ -23,7 +23,7 @@ if str(REPO) not in sys.path:
 import kicad_lib
 
 _POWER_NAMES = frozenset({"VCC", "VDD", "V9_IN", "VREF", "+16V", "-16V", "+15V", "-15V", "3V3", "5V", "9V", "VIN", "VBUS"})
-_DIRS = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142))
+_DIRS = ((1, 0, 20000), (-1, 0, 20000), (0, 1, 20000), (0, -1, 20000), (1, 1, 28284), (1, -1, 28284), (-1, 1, 28284), (-1, -1, 28284))
 
 
 def _is_power(net: str) -> bool:
@@ -57,7 +57,7 @@ class GridRouter:
         self._lsz = self.nx * self.ny
         total = 2 * self._lsz
         self._stamp = array.array("I", [0]) * total
-        self._g = array.array("f", [0.0]) * total
+        self._g = array.array("I", [0]) * total
         self._parent = array.array("i", [-1]) * total
         self._sid = 0
         self.routed_segs: list[tuple[str, int, float, float, float, float, float]] = []
@@ -262,17 +262,17 @@ class GridRouter:
         sid = self._sid
         stamp, g_arr, parent = self._stamp, self._g, self._parent
 
-        pq: list[tuple[float, float, int, int]] = []
+        pq: list[tuple[int, int, int, int]] = []
         for st in starts:
             stamp[st] = sid
-            g_arr[st] = 0.0
+            g_arr[st] = 0
             parent[st] = -1
             rem = st % lsz
             gy, gx = divmod(rem, nx)
             dx = gxmin - gx if gx < gxmin else (gx - gxmax if gx > gxmax else 0)
             dy = gymin - gy if gy < gymin else (gy - gymax if gy > gymax else 0)
-            h0 = dx + dy - 0.5858 * (dx if dx < dy else dy)
-            heapq.heappush(pq, (h0, 0.0, st, -1))
+            h0 = (dx + dy) * 20000 - 11716 * (dx if dx < dy else dy)
+            heapq.heappush(pq, (h0, 0, st, -1))
 
         pops = 0
         while pq:
@@ -281,7 +281,7 @@ class GridRouter:
             pops += 1
             _, neg_cost, st, pdir = heapq.heappop(pq)
             cost = -neg_cost
-            if stamp[st] == sid and cost > g_arr[st] + 1e-5:
+            if stamp[st] == sid and cost > g_arr[st]:
                 continue
             if st in goals:
                 path = []
@@ -294,7 +294,6 @@ class GridRouter:
 
             lay, rem = divmod(st, lsz)
             gy, gx = divmod(rem, nx)
-            lw = 1.0 if lay == 0 else 1.25
             blk_l = blocked[lay]
             base = lay * lsz
             for di, (dx, dy, sc) in enumerate(_DIRS):
@@ -307,28 +306,29 @@ class GridRouter:
                     continue
                 if dx and dy and (blk_l[gy * nx + nx_] or blk_l[ny_ * nx + gx]):
                     continue
-                nc = cost + sc * lw + (0.3 if pdir != -1 and pdir != di else 0.0)
+                step = sc if lay == 0 else (sc * 5) // 4
+                nc = cost + step + (6000 if pdir != -1 and pdir != di else 0)
                 if stamp[nst] != sid or nc < g_arr[nst]:
                     stamp[nst] = sid
                     g_arr[nst] = nc
                     parent[nst] = st
                     hdx = gxmin - nx_ if nx_ < gxmin else (nx_ - gxmax if nx_ > gxmax else 0)
                     hdy = gymin - ny_ if ny_ < gymin else (ny_ - gymax if ny_ > gymax else 0)
-                    h = hdx + hdy - 0.5858 * (hdx if hdx < hdy else hdy)
+                    h = (hdx + hdy) * 20000 - 11716 * (hdx if hdx < hdy else hdy)
                     heapq.heappush(pq, (nc + h, -nc, nst, di))
 
             # Layer switch via
             olay = 1 - lay
             nst = olay * lsz + rem
             if via_blk[rem] == 0 and (blocked[olay][rem] == 0 or nst in goals):
-                nc = cost + 6.0
+                nc = cost + 120000
                 if stamp[nst] != sid or nc < g_arr[nst]:
                     stamp[nst] = sid
                     g_arr[nst] = nc
                     parent[nst] = st
                     hdx = gxmin - gx if gx < gxmin else (gx - gxmax if gx > gxmax else 0)
                     hdy = gymin - gy if gy < gymin else (gy - gymax if gy > gymax else 0)
-                    h = hdx + hdy - 0.5858 * (hdx if hdx < hdy else hdy)
+                    h = (hdx + hdy) * 20000 - 11716 * (hdx if hdx < hdy else hdy)
                     heapq.heappush(pq, (nc + h, -nc, nst, -1))
         return None
 
