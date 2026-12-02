@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent
@@ -19,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 LOG_FILE = "pipeline.log"
 DRAFT_DIR = "_draft"
 SAVED_FOLDERS = ("docs", "board", "datasheets")
-SAVED_FILES = ("circuit.json", "parts.json", "sim_report.json")
+SAVED_FILES = ("circuit.json", "parts.json", "sim_report.json", "placement.json")
 
 
 def log_event(project_dir: pathlib.Path, message: str) -> None:
@@ -165,6 +168,53 @@ def check_design(draft: pathlib.Path, *, use_sim: bool = True) -> tuple[bool, st
     return True, f"{p_msg}; {s_msg}"
 
 
+def speculate(gate_fn, downstream_fn):
+    """Charge ahead with downstream_fn while gate_fn runs; cancel & discard if gate fails."""
+    cancel = threading.Event()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        g_fut = pool.submit(gate_fn)
+        d_fut = pool.submit(downstream_fn, cancel)
+        gate_ok, gate_msg = g_fut.result()
+        if not gate_ok:
+            cancel.set()
+            try:
+                d_fut.result(timeout=10)
+            except Exception:
+                pass
+            return False, gate_msg, None
+        return True, gate_msg, d_fut.result()
+
+
+def gaze_placement(draft: pathlib.Path, renders_dir: pathlib.Path, session: AgentSession | None = None) -> tuple[bool, str, dict | None]:
+    """Common-sense visual LLM gaze over rendered 3D PNGs + placement.json."""
+    pngs = [renders_dir / n for n in ("3d_top.png", "3d_iso.png", "3d_bottom.png") if (renders_dir / n).is_file()]
+    if not pngs:
+        return False, f"no rendered PNGs in {renders_dir}", None
+    gazer = session or AgentSession("GAZE", draft)
+    listing = "\n".join(f"- {p}" for p in pngs)
+    prompt = (
+        f"Inspect the PCB placement in {draft}.\n"
+        f"Read docs/PRODUCT_TRUTH.md, {draft / 'placement.json'}, and view EVERY PNG below with read_file:\n{listing}\n\n"
+        "Check physical common sense: connectors facing outward off board edges, knob/jack clearance, "
+        "3D model orientation, clean audio signal flow, and readable silkscreen.\n"
+        "If everything makes physical sense, end with:\nVERDICT: PASS\n"
+        "Otherwise end with:\nVERDICT: ADJUST - <short reason>\n"
+        'followed by a JSON block with only the coordinate overrides to apply, e.g.:\n```json\n{"parts": {"J1": {"x": 25.0, "y": 4.0, "rot": 180}}}\n```'
+    )
+    rc, output = gazer.say(prompt)
+    if rc != 0:
+        return False, f"gaze exited {rc}: {output[-200:].strip()}", None
+    for line in reversed(output.splitlines()):
+        clean = line.strip()
+        if clean.startswith("VERDICT: PASS"):
+            return True, "gaze passed", None
+        if clean.startswith("VERDICT: ADJUST"):
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", output, re.DOTALL)
+            patch = json.loads(m.group(1)) if m else None
+            return False, clean, patch
+    return False, f"gaze did not emit VERDICT: PASS/ADJUST ({output[-180:].strip()})", None
+
+
 def run_pipeline(
     project_dir: pathlib.Path,
     *,
@@ -237,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("project", type=pathlib.Path, help="Project directory")
     parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries")
     parser.add_argument("--no-sim", action="store_true", help="Skip ngspice electrical simulation")
+    parser.add_argument("--no-speculative", action="store_true", help="Wait for gates instead of charging ahead speculatively")
     args = parser.parse_args(argv)
     return run_pipeline(args.project, max_retries=args.max_retries, use_sim=not args.no_sim)
 
