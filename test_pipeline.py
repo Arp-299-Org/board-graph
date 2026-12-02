@@ -362,7 +362,8 @@ class SimplePipelineTests(unittest.TestCase):
             "pin_map": {"4": "4", "5": "5"},
         })
         self.assertEqual(res["footprint"], "local:KMDVLX-5S-N-1")
-        self.assertIn("ISO-10303-21;", pathlib.Path(res["model_3d"]).read_text(encoding="utf-8"))
+        self.assertEqual(res["model_3d"], "board/models/KMDVLX-5S-N-1.step")
+        self.assertIn("ISO-10303-21;", (self.proj / res["model_3d"]).read_text(encoding="utf-8"))
         pcb_path, _, _ = pcb.emit_pcb(self.proj, kicad_lib.KiCadIndex(None, None))
         self.assertIn('(net "MIDI_4")', pcb_path.read_text(encoding="utf-8"))
 
@@ -457,6 +458,53 @@ class SimplePipelineTests(unittest.TestCase):
         sock = kicad_lib.hydrate_part({"mpn": "S2X8", "package": "", "assembly": "smt", "description": "Female Socket", "parameters": {"Pitch - Mating": "2.54mm", "Number of Positions": "16", "Number of Rows": "2"}}, {"type": "header", "positions": 16, "rows": 2, "pins": {"1": "A"}}, idx)
         self.assertEqual(sock["footprint"], "Connector_PinSocket_2.54mm:PinSocket_2x08_P2.54mm_Vertical_SMD")
         self.assertEqual(kicad_lib.board_slug(self.proj / "_draft"), self.proj.name)
+
+    def test_pass3_custom_fp_geometry_paths_and_no_hallucination(self) -> None:
+        # 1. Y-axis flip in write_box_step (+Y down in KiCad -> +Y up in STEP) + degenerate bounds fail loudly
+        sp = custom_fp.write_box_step(self.proj / "board" / "models" / "asym.step", -5.0, -2.0, 5.0, 12.0, 8.0, "ASYM", flip_y=True)
+        txt = sp.read_text(encoding="utf-8")
+        self.assertIn("(-5.0000,-12.0000,0.0000)", txt)
+        self.assertIn("(5.0000,2.0000,8.0000)", txt)
+        with self.assertRaises(ValueError):
+            custom_fp.write_box_step(self.proj / "bad.step", 5.0, 0.0, 5.0, 2.0, 1.0)
+        with self.assertRaises(ValueError):
+            custom_fp.write_box_step(self.proj / "bad.step", 0.0, 0.0, 2.0, 2.0, 0.0)
+
+        # 2. Exact signed-distance pad validation: SOIC-8 rectangular SMD passes, Pin-1 square corner overlap fails, NPTH passes
+        soic_pads = [{"num": str(i + 1), "x": -2.7, "y": i * 1.27, "smd": True, "w": 1.55, "h": 0.60} for i in range(4)]
+        self.assertEqual(custom_fp.validate_pads(soic_pads), [])
+        # Pin 1 is square (1.8x1.8 -> corner at (+0.9,+0.9)); pad 2 is circle (r=0.9) at (1.55, 1.55):
+        # Circle-circle distance would be hypot(1.55,1.55)-1.8 = 0.39mm (pass), but square corner to circle is hypot(0.65,0.65)-0.9 = 0.019mm (fail!)
+        corner_errs = custom_fp.validate_pads([
+            {"num": "1", "x": 0.0, "y": 0.0, "drill": 1.0, "size": 1.8},
+            {"num": "2", "x": 1.55, "y": 1.55, "drill": 1.0, "size": 1.8},
+        ])
+        self.assertTrue(corner_errs, "Pin-1 square corner overlap must be caught")
+        npth_pads = [
+            {"num": "1", "x": 0.0, "y": 0.0, "drill": 1.0, "size": 1.8},
+            {"npth": True, "x": 3.0, "y": 0.0, "drill": 1.6},
+        ]
+        self.assertEqual(custom_fp.validate_pads(npth_pads), [])
+
+        # 3. Relative paths (${KIPRJMOD} in .kicad_mod, board/models/... in parts.json) + no F.SilkS body box
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"J1": {"type": "rj45", "pins": {"1": "A"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TEST-PART": {"mpn": "TEST-PART", "refs": ["J1"], "footprint": None, "pin_map": None}}}), encoding="utf-8")
+        res = custom_fp.write_custom_footprint(self.proj, "TEST-PART", {
+            "body": {"xmin": -5.0, "ymin": -2.0, "xmax": 5.0, "ymax": 12.0, "height_mm": 8.0},
+            "pads": npth_pads,
+            "pin_map": {"1": "1"},
+        }, expected_pins=["1"])
+        self.assertEqual(res["model_3d"], "board/models/TEST-PART.step")
+        mod_txt = (self.proj / "board" / "local.pretty" / "TEST-PART.kicad_mod").read_text(encoding="utf-8")
+        self.assertIn('"${KIPRJMOD}/models/TEST-PART.step"', mod_txt)
+        self.assertIn("np_thru_hole", mod_txt)
+        self.assertNotIn('(fp_rect (start -5.000 -2.000) (end 5.000 12.000) (stroke (width 0.12) (type solid)) (fill none) (layer "F.SilkS"))', mod_txt)
+
+        # 4. Missing datasheet PDF must fail loudly instead of hallucinating
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"NO-DS": {"mpn": "NO-DS", "refs": ["J1"], "footprint": None, "pin_map": None, "datasheet": None, "datasheet_url": ""}}}), encoding="utf-8")
+        with self.assertRaises(RuntimeError) as ctx:
+            custom_fp.hydrate_custom_parts(self.proj)
+        self.assertIn("no local datasheet PDF", str(ctx.exception))
 
 
 if __name__ == "__main__":

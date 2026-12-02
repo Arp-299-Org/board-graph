@@ -121,8 +121,7 @@ def _set_model_path(mod_text: str, abs_step: str | None) -> str:
     if not abs_step:
         return mod_text
     safe = abs_step.replace("\\", "/")
-    if '(model "' in mod_text:
-        return re.sub(r'(\(model\s+)"[^"]*"', rf'\1"{safe}"', mod_text, count=1)
+    mod_text = _strip_top_tokens(mod_text, ("model",))
     return mod_text[:-1] + f'\n\t(model "{safe}"\n\t\t(offset (xyz 0 0 0))\n\t\t(scale (xyz 1 1 1))\n\t\t(rotate (xyz 0 0 0))\n\t)\n)'
 
 
@@ -197,9 +196,12 @@ def load_design(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = No
         bbox = _fp_bbox(mod_text)
         pad_to_net = {str(pmap[pin]): str(net) for pin, net in (cspec.get("pins") or {}).items() if pin in pmap}
         val = str(cspec.get("value") or cspec.get("part") or pinfo.get("mpn") or ref)
+        m3d = pinfo.get("model_3d")
+        if m3d and not pathlib.Path(m3d).is_absolute():
+            m3d = str((project_dir / m3d).resolve())
         items.append({
             "ref": ref, "type": str(cspec.get("type") or ""), "value": val,
-            "fp_ref": fp_ref, "model_3d": pinfo.get("model_3d"), "mod_text": mod_text,
+            "fp_ref": fp_ref, "model_3d": m3d, "mod_text": mod_text,
             "bbox": bbox, "w": round(bbox[2] - bbox[0], 2), "h": round(bbox[3] - bbox[1], 2),
             "pad_to_net": pad_to_net, "nets": set(pad_to_net.values()) - {"GND", "AGND"},
         })
