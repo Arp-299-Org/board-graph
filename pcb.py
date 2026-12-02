@@ -297,6 +297,7 @@ def _embed_fp(mod_text: str, fp_ref: str, ref: str, val: str, x: float, y: float
     txt = mod_text.strip()
     txt = re.sub(r'^\(footprint\s+"[^"]*"', f'(footprint "{fp_ref}"', txt, count=1)
     txt = _strip_top_tokens(txt, ("version", "generator", "generator_version"))
+    txt = re.sub(r'\(uuid\s+"[^"]*"\)', lambda _: f'(uuid "{uuid.uuid4()}")', txt)
     ins = f'\n\t(uuid "{uuid.uuid4()}")\n\t(transform\n\t\t(translate {x:.3f} {y:.3f})\n\t\t(rotate {rot:.1f})\n\t\t(scale 1 1)\n\t)'
     txt = re.sub(r'(\(layer\s+"[^"]+"\))', r"\1" + ins, txt, count=1)
     txt = _replace_property(txt, "Reference", ref)

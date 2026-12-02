@@ -220,7 +220,7 @@ class SimplePipelineTests(unittest.TestCase):
         fp_dir = self.proj / "_kicad_fp"
         m_dir = self.proj / "_kicad_3d"
         for rel, body in (
-            ("Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod", '(footprint "R_0805_2012Metric"\n\t(version 20260206)\n\t(generator "test")\n\t(layer "F.Cu")\n\t(property "Reference" "REF**")\n\t(property "Value" "R")\n\t(fp_rect (start -1.6 -0.9) (end 1.6 0.9) (layer "F.CrtYd"))\n\t(pad "1" smd roundrect (at -0.9 0) (size 1.0 1.4))\n\t(pad "2" smd roundrect (at 0.9 0) (size 1.0 1.4))\n)'),
+            ("Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod", '(footprint "R_0805_2012Metric"\n\t(version 20260206)\n\t(generator "test")\n\t(layer "F.Cu")\n\t(property "Reference" "REF**")\n\t(property "Value" "R")\n\t(fp_rect (start -1.6 -0.9) (end 1.6 0.9) (layer "F.CrtYd"))\n\t(pad "1" smd roundrect (at -0.9 0) (size 1.0 1.4) (uuid "00000000-0000-0000-0000-000000000001"))\n\t(pad "2" smd roundrect (at 0.9 0) (size 1.0 1.4) (uuid "00000000-0000-0000-0000-000000000002"))\n)'),
             ("Diode_SMD.pretty/D_SMA.kicad_mod", '(footprint "D_SMA"\n\t(version 20260206)\n\t(layer "F.Cu")\n\t(property "Reference" "REF**")\n\t(property "Value" "D")\n\t(fp_rect (start -3.0 -1.5) (end 3.0 1.5) (layer "F.CrtYd"))\n\t(pad "1" smd roundrect (at -2 0) (size 1.5 1.7))\n\t(pad "2" smd roundrect (at 2 0) (size 1.5 1.7))\n)'),
             ("MountingHole.pretty/MountingHole_3.2mm_M3.kicad_mod", '(footprint "MountingHole_3.2mm_M3"\n\t(layer "F.Cu")\n\t(property "Reference" "H**")\n\t(property "Value" "M3")\n)'),
         ):
@@ -234,6 +234,7 @@ class SimplePipelineTests(unittest.TestCase):
             "parts": {
                 "D1": {"type": "diode", "part": "SS14", "pins": {"A": "VIN", "K": "VCC"}},
                 "R1": {"type": "resistor", "value": "10k", "pins": {"1": "VCC", "2": "GND"}},
+                "R2": {"type": "resistor", "value": "10k", "pins": {"1": "VCC", "2": "GND"}},
             },
         }), encoding="utf-8")
         # Missing footprint must fail loudly
@@ -241,10 +242,10 @@ class SimplePipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pcb.emit_pcb(self.proj, idx)
 
-        # Hydrated parts emit valid KiCad 11 .kicad_pcb + placement.json
+        # Hydrated parts emit valid KiCad 11 .kicad_pcb + placement.json with unique UUIDs
         (self.proj / "parts.json").write_text(json.dumps({"parts": {
             "SS14": {"mpn": "SS14", "refs": ["D1"], "footprint": "Diode_SMD:D_SMA", "pin_map": {"A": "2", "K": "1"}, "model_3d": None},
-            "R10K": {"mpn": "R10K", "refs": ["R1"], "footprint": "Resistor_SMD:R_0805_2012Metric", "pin_map": {"1": "1", "2": "2"}, "model_3d": None},
+            "R10K": {"mpn": "R10K", "refs": ["R1", "R2"], "footprint": "Resistor_SMD:R_0805_2012Metric", "pin_map": {"1": "1", "2": "2"}, "model_3d": None},
         }}), encoding="utf-8")
         pcb_path, meta, _ = pcb.emit_pcb(self.proj, idx)
         txt = pcb_path.read_text(encoding="utf-8")
@@ -252,6 +253,9 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertIn('(net "VCC")', txt)
         self.assertIn('(net "GND")', txt)
         self.assertIn('(layer "Edge.Cuts")', txt)
+        import re as _re
+        uuids = _re.findall(r'\(uuid\s+"([^"]+)"\)', txt)
+        self.assertEqual(len(uuids), len(set(uuids)))
 
         # Placement override applies exact coordinates
         pl = json.loads((self.proj / "placement.json").read_text(encoding="utf-8"))
