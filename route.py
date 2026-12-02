@@ -319,7 +319,7 @@ class GridRouter:
             olay = 1 - lay
             nst = olay * lsz + rem
             if via_blk[rem] == 0 and (blocked[olay][rem] == 0 or nst in goals):
-                nc = cost + 12.0
+                nc = cost + 6.0
                 if stamp[nst] != sid or nc < g_arr[nst]:
                     stamp[nst] = sid
                     g_arr[nst] = nc
@@ -576,7 +576,7 @@ class GridRouter:
 
             if not failed:
                 break
-            failed_sigs = [n for n in failed if n != gnd_net]
+            failed_sigs = sorted((n for n in failed if n != gnd_net), key=_net_prio)
             order = failed_sigs + [n for n in order if n not in failed_sigs]
 
         return {"ok": len(failed) == 0, "failed_nets": failed, "tracks": self.routed_segs, "vias": self.routed_vias, "has_gnd_zone": has_gnd, "gnd_net": gnd_net or "GND"}
