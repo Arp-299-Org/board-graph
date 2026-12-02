@@ -13,6 +13,7 @@ import kicad_lib
 import parts
 import pcb
 import pipeline
+import route
 import sim
 import threading
 import time
@@ -278,6 +279,31 @@ class SimplePipelineTests(unittest.TestCase):
         ok2, msg2, res2 = pipeline.speculate(lambda: (True, "ok"), lambda cancel: "routed")
         self.assertTrue(ok2)
         self.assertEqual(res2, "routed")
+
+    def test_grid_router_two_layer_via_and_cancel(self) -> None:
+        # Two crossing nets (NET_A horizontal, NET_B vertical) + 3-pin VCC + SMD GND
+        pads = [
+            route.Pad(6.0, 15.0, 5.4, 14.4, 6.6, 15.6, "NET_A", (0,)),
+            route.Pad(34.0, 15.0, 33.4, 14.4, 34.6, 15.6, "NET_A", (0,)),
+            route.Pad(20.0, 5.0, 19.4, 4.4, 20.6, 5.6, "NET_B", (0,)),
+            route.Pad(20.0, 25.0, 19.4, 24.4, 20.6, 25.6, "NET_B", (0,)),
+            route.Pad(10.0, 8.0, 9.4, 7.4, 10.6, 8.6, "VCC", (0,)),
+            route.Pad(30.0, 8.0, 29.4, 7.4, 30.6, 8.6, "VCC", (0,)),
+            route.Pad(30.0, 22.0, 29.4, 21.4, 30.6, 22.6, "VCC", (0,)),
+            route.Pad(10.0, 22.0, 9.4, 21.4, 10.6, 22.6, "GND", (0,)),
+        ]
+        res = route.GridRouter(40.0, 30.0, pads).route_all()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["failed_nets"], [])
+        self.assertTrue(res["has_gnd_zone"])
+        self.assertGreater(len(res["tracks"]), 0)
+        self.assertGreaterEqual(len(res["vias"]), 1)  # SMD GND escape via (and/or crossing via)
+
+        ev = threading.Event()
+        ev.set()
+        res_cancel = route.GridRouter(40.0, 30.0, pads).route_all(cancel=ev)
+        self.assertFalse(res_cancel["ok"])
+        self.assertTrue(res_cancel.get("cancelled"))
 
 
 if __name__ == "__main__":

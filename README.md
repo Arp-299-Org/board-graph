@@ -7,6 +7,7 @@ Lean, dependency-driven KiCad 11 + PCBWay hardware flow validated against 6 real
 - `parts.py`: DigiKey v4 parametric + parallel batch sourcing engine (`circuit.json` -> `parts.json` + `datasheets/`) with hydration-aware candidate ranking (`limit=20`), stdlib only.
 - `kicad_lib.py`: Local KiCad footprint + `.step` 3D model index and deterministic `footprint` / `model_3d` / `pin_map` hydrator, stdlib only.
 - `pcb.py`: Deterministic KiCad 11 `.kicad_pcb` emitter, courtyard-aware auto-placer, DRC checker, and parallel 3D/2D renderer, stdlib only.
+- `route.py`: Deterministic 2-layer octilinear A* grid router + solid `B.Cu` `GND` pour over headless KiCad 11 IPC (`kipy`) + `drc --refill-zones` verifier.
 - `sim.py`: Netlist sanity check + optional `ngspice` DC/AC simulation + parallel `parts.py` build (`sim.py build <project> [--no-sim]`).
 - `test_pipeline.py`: Offline unit tests for draft handling, retry loop, DigiKey parsers/cache, and SPICE compilation.
 
