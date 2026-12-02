@@ -10,6 +10,8 @@ if str(REPO) not in sys.path:
 import kicad_lib
 UA = {"User-Agent": "Mozilla/5.0 (compatible; simple-parts/1.0)"}
 DK_URL = "https://api.digikey.com/products/v4/search/keyword"
+MOUSER_KW_URL = "https://api.mouser.com/api/v1/search/keyword"
+MOUSER_PN_URL = "https://api.mouser.com/api/v1/search/partnumber"
 CATS = {
     "resistor": "52", "mlcc": "60", "electrolytic": "58", "film": "62", "pot": "84",
     "opamp": "687", "ldo": "699", "dac": "701", "diode": "280", "led": "105",
@@ -77,6 +79,56 @@ def parse_digikey_product(p: dict) -> dict:
     params = {str(x.get("ParameterText") or ""): str(x.get("ValueText") or "") for x in (p.get("Parameters") or [])}
     mounting, pkg, desc = params.get("Mounting Type", ""), params.get("Package / Case", "") or params.get("Supplier Device Package", ""), str((p.get("Description") or {}).get("ProductDescription") or "")
     return {"supplier": "DigiKey", "sku": str(best.get("DigiKeyProductNumber") or p.get("ManufacturerProductNumber") or ""), "mpn": str(p.get("ManufacturerProductNumber") or ""), "manufacturer": str((p.get("Manufacturer") or {}).get("Name") or ""), "stock": int(p.get("QuantityAvailable") or 0), "unit_price_usd": float(pricing[0].get("UnitPrice", 0.0)) if pricing else float(p.get("UnitPrice") or 0.0), "assembly": _infer_assembly(mounting, pkg, desc), "mounting": mounting, "package": pkg, "description": desc, "datasheet_url": str(p.get("DatasheetUrl") or ""), "parameters": params}
+
+
+def parse_mouser_product(p: dict) -> dict:
+    lc = str(p.get("LifecycleStatus") or "").lower()
+    raw_stk = re.sub(r"[^0-9]", "", str(p.get("AvailabilityInStock") or ""))
+    stock = 0 if any(x in lc for x in ("obsolete", "end of life", "not recommended")) else (int(raw_stk) if raw_stk else 0)
+    pbs = p.get("PriceBreaks") or []
+    price = 0.0
+    if pbs:
+        rp = pbs[0].get("RawPrice")
+        price = float(rp) if rp is not None else float(re.sub(r"[^0-9.]", "", str(pbs[0].get("Price") or "0")) or 0.0)
+    cat, desc = str(p.get("Category") or ""), str(p.get("Description") or "")
+    params = {str(a.get("AttributeName") or ""): str(a.get("AttributeValue") or "") for a in (p.get("ProductAttributes") or [])}
+    txt = f"{cat} {desc}"
+    pkg = ""
+    for pat, norm in (
+        (r"\b(?:20-TSSOP|TSSOP-20)\b", "20-TSSOP"), (r"\b(?:16-TSSOP|TSSOP-16)\b", "16-TSSOP"),
+        (r"\b(?:16-SOIC|SOIC-16)\b", "16-SOIC"), (r"\b(?:14-SOIC|SOIC-14)\b", "14-SOIC"), (r"\b(?:8-SOIC|SOIC-8|SO-8)\b", "8-SOIC"),
+        (r"\b(?:16-DIP|DIP-16)\b", "16-DIP"), (r"\b(?:14-DIP|DIP-14)\b", "14-DIP"), (r"\b(?:8-DIP|DIP-8|PDIP-8)\b", "8-DIP"),
+        (r"\b(SOT-223|SOT-23-5|SOT-23|TO-220-3|TO-220|TO-92|DO-214AC|SMA|SMB|SOD-123|SOD-323|DO-35|DO-41)\b", None),
+        (r"\b(0402|0603|0805|1206|1210)\b", None),
+    ):
+        if m := re.search(pat, txt, re.IGNORECASE):
+            pkg = norm or m.group(1).upper()
+            break
+    if m := re.search(r"(\d+(?:\.\d+)?)\s*mm\s*[xX]\s*(\d+(?:\.\d+)?)\s*mm", txt):
+        params.setdefault("Size / Dimension", f"({m.group(1)}mm)")
+    if m := re.search(r"(?:LS[=:]?|lead\s*spacing\s*)(\d+(?:\.\d+)?)\s*mm", txt, re.IGNORECASE):
+        params.setdefault("Lead Spacing", f"({m.group(1)}mm)")
+    if "2.54" in txt or "0.100" in txt:
+        params.setdefault("Pitch - Mating", '0.100" (2.54mm)')
+    asm = _infer_assembly(cat, pkg, desc)
+    return {"supplier": "Mouser", "sku": str(p.get("MouserPartNumber") or p.get("ManufacturerPartNumber") or ""), "mpn": str(p.get("ManufacturerPartNumber") or ""), "manufacturer": str(p.get("Manufacturer") or ""), "stock": stock, "unit_price_usd": price, "assembly": asm, "mounting": cat, "package": pkg, "description": desc, "datasheet_url": str(p.get("DataSheetUrl") or ""), "parameters": params}
+
+
+def mouser_search(keyword: str, *, part_number: bool = False, min_stock: int = 1, limit: int = 20) -> list[dict]:
+    key = os.environ.get("MOUSER_API_KEY") or os.environ.get("MOUSER_SEARCH_API_KEY") or ""
+    if not key:
+        raise RuntimeError("Missing MOUSER_API_KEY")
+    if part_number:
+        url = f"{MOUSER_PN_URL}?apiKey={urllib.parse.quote(key)}"
+        body = {"SearchByPartRequest": {"mouserPartNumber": keyword, "partSearchOptions": "None"}}
+    else:
+        url = f"{MOUSER_KW_URL}?apiKey={urllib.parse.quote(key)}"
+        body = {"SearchByKeywordRequest": {"keyword": keyword, "records": min(50, limit), "startingRecord": 0, "searchOptions": "InStock", "searchWithYourSignUpLanguage": "en"}}
+    res = _http_json(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "Accept": "application/json"})
+    if errs := res.get("Errors"):
+        raise RuntimeError(f"Mouser API error: {errs[0]}")
+    pts = (res.get("SearchResults") or {}).get("Parts") or []
+    return [r for p in pts if (r := parse_mouser_product(p))["stock"] >= min_stock and r["assembly"] in ("smt", "tht")][:limit]
 
 
 def _num_val(text: str) -> float | None:
@@ -173,14 +225,25 @@ def _ok_candidate(row: dict, spec: dict) -> bool:
     return True
 
 
-def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[dict], list[str], float]:
+def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str | None = None) -> tuple[list[dict], list[str], float]:
+    sup = (supplier or os.environ.get("PARTS_SUPPLIER") or "digikey").lower()
     t0 = time.monotonic()
     def one(spec: dict) -> dict:
         cspec = spec.get("_cspec")
         if spec.get("module"):
             n = str(spec["module"])
             return {"mpn": n, "manufacturer": n, "supplier": "module", "sku": n, "assembly": "module", "stock": 1, "unit_price_usd": 0.0, "description": str(spec.get("role") or ""), "footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom"}
-        if spec.get("mpn"):
+        if sup == "mouser":
+            if spec.get("mpn"):
+                rows = mouser_search(str(spec["mpn"]), part_number=True, min_stock=int(spec.get("min_stock", 1)), limit=10)
+            else:
+                rows = mouser_search(str(spec.get("q") or ""), min_stock=int(spec.get("min_stock", 1)), limit=20)
+            rows = [r for r in rows if _ok_candidate(r, spec)]
+            if not rows:
+                raise ValueError(f"0 matching in-stock Mouser hits for {spec}")
+            scored = [(kicad_lib.hydrate_part(r, cspec), r) for r in rows]
+            hyd, pick = max(scored, key=lambda x: (x[0]["tier"], bool(x[1]["datasheet_url"]), x[1]["stock"], -x[1]["unit_price_usd"]))
+        elif spec.get("mpn"):
             rows = dk_search(str(spec["mpn"]), min_stock=int(spec.get("min_stock", 1)), limit=5)
             pick = next((r for r in rows if r["mpn"].upper() == str(spec["mpn"]).upper()), rows[0] if rows else None)
             if not pick:
@@ -201,7 +264,8 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[di
         return pick
 
     added, errors = [], []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    workers = 2 if sup == "mouser" else 3
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [(spec, pool.submit(one, spec)) for spec in specs]
         for spec, fut in futs:
             try:
@@ -289,15 +353,63 @@ def spec_to_digikey(spec: dict) -> dict:
     raise ValueError(f"unknown part type {t!r}")
 
 
-def resolve_circuit(project_dir: pathlib.Path) -> tuple[list[dict], list[str], float]:
+def spec_to_mouser(spec: dict) -> dict:
+    """Translate a supplier-agnostic engineering part spec into a Mouser API v1 query."""
+    t = str(spec.get("type") or "").lower()
+    if t == "module":
+        return {"module": str(spec.get("part") or spec.get("name") or "Module"), "role": str(spec.get("role") or "")}
+    pkg, mnt = str(spec.get("pkg") or "0805"), str(spec.get("mount") or "tht").lower()
+    if t == "resistor":
+        return {"q": f"{spec['value']} {spec.get('tol', '1%')} {pkg} thick film resistor"}
+    if t == "cap_cer":
+        return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 25)}V {spec.get('dielectric', 'X7R')} {pkg} MLCC"}
+    if t == "cap_elec":
+        return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 25)}V radial electrolytic capacitor"}
+    if t == "cap_film":
+        return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 50)}V film capacitor through hole"}
+    if t == "pot":
+        return {"q": f"Bourns PTV09A {spec['value']} {'audio' if 'log' in str(spec.get('taper', '')).lower() else 'linear'}"}
+    if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
+        part = str(spec.get("part") or "")
+        return {"mpn": part} if len(part) >= 4 else {"q": f"{part} {spec.get('pkg', '')}".strip()}
+    if t == "led":
+        return {"q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')} LED through hole" if mnt != "smt" else f"{spec.get('color', 'red')} {pkg} SMD LED", "single_led": True}
+    if t == "ferrite":
+        return {"q": f"{spec.get('value', '600')} ohm {pkg} ferrite bead"}
+    if t == "jack_1_4":
+        return {"q": f"Neutrik 6.35mm PCB jack {spec.get('poles', 'mono')}"}
+    if t == "jack_3_5":
+        return {"q": "CUI SJ1-3523N"}
+    if t == "dc_jack":
+        return {"q": "CUI PJ-102AH"}
+    if t == "xlr":
+        return {"q": "Neutrik NC3FAH" if str(spec.get("gender", "female")).lower() == "female" else "Neutrik NC3MAH"}
+    if t == "midi_din":
+        return {"q": "5 pin DIN PCB jack"}
+    if t == "toggle":
+        return {"q": f"{spec.get('poles', 'SPDT')} PCB toggle switch"}
+    if t == "tactile":
+        return {"q": "6mm tactile switch through hole" if mnt != "smt" else "tactile switch SMD"}
+    if t == "footswitch":
+        return {"q": "3PDT pushbutton switch PCB"}
+    if t == "encoder":
+        return {"q": "Bourns PEC11R switch"}
+    if t == "header":
+        pos, rows = int(spec.get("positions", 10)), int(spec.get("rows", 1))
+        return {"cat": "header", "q": f"{pos} position {rows} row 2.54mm header socket", "params": {"Number of Positions": str(pos), "Number of Rows": str(rows)}}
+    raise ValueError(f"unknown part type {t!r}")
+
+
+def resolve_circuit(project_dir: pathlib.Path, *, supplier: str | None = None) -> tuple[list[dict], list[str], float]:
+    sup = (supplier or os.environ.get("PARTS_SUPPLIER") or "digikey").lower()
     circuit = json.loads((project_dir / "circuit.json").read_text(encoding="utf-8"))
     groups: dict[str, tuple[dict, dict, list[str]]] = {}
     for ref, spec in (circuit.get("parts") or {}).items():
-        dk = spec_to_digikey(spec)
-        key = json.dumps(dk, sort_keys=True)
-        groups.setdefault(key, (dk, spec, []))[2].append(ref)
-    unique = [{**dk, "_cspec": cspec} for dk, cspec, _ in groups.values()]
-    added, errors, dt = resolve_specs(project_dir, unique)
+        q = spec_to_mouser(spec) if sup == "mouser" else spec_to_digikey(spec)
+        key = json.dumps(q, sort_keys=True)
+        groups.setdefault(key, (q, spec, []))[2].append(ref)
+    unique = [{**q, "_cspec": cspec} for q, cspec, _ in groups.values()]
+    added, errors, dt = resolve_specs(project_dir, unique, supplier=sup)
     pj = project_dir / "parts.json"
     data = json.loads(pj.read_text(encoding="utf-8"))
     if not errors and len(added) == len(groups):
@@ -341,8 +453,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("cats")
     s = sub.add_parser("search"); s.add_argument("query"); s.add_argument("--cat"); s.add_argument("--param", action="append", default=[]); s.add_argument("--sort", choices=("stock", "price"), default="stock"); s.add_argument("--limit", type=int, default=5); s.add_argument("--json", action="store_true")
-    r = sub.add_parser("resolve"); r.add_argument("project", type=pathlib.Path); r.add_argument("--stdin", action="store_true")
-    sub.add_parser("resolve-circuit").add_argument("project", type=pathlib.Path)
+    r = sub.add_parser("resolve"); r.add_argument("project", type=pathlib.Path); r.add_argument("--stdin", action="store_true"); r.add_argument("--supplier", choices=("digikey", "mouser"), default=None)
+    rc = sub.add_parser("resolve-circuit"); rc.add_argument("project", type=pathlib.Path); rc.add_argument("--supplier", choices=("digikey", "mouser"), default=None)
     sub.add_parser("check").add_argument("project", type=pathlib.Path)
     args = ap.parse_args(argv)
 
@@ -355,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rows, indent=2) if args.json else "\n".join(f"{x['sku']} | {x['mpn']} | {x['manufacturer']} | {x['assembly']} | stock={x['stock']} | ${x['unit_price_usd']:.4f} | {x['package']} | {x['description'][:60]}" for x in rows))
         return 0
     if args.cmd in ("resolve", "resolve-circuit"):
-        added, errors, dt = resolve_circuit(args.project) if args.cmd == "resolve-circuit" else resolve_specs(args.project, json.loads(sys.stdin.read()))
+        added, errors, dt = resolve_circuit(args.project, supplier=args.supplier) if args.cmd == "resolve-circuit" else resolve_specs(args.project, json.loads(sys.stdin.read()), supplier=args.supplier)
         for item in added:
             print(f"OK  {item['mpn']} ({item['supplier']} {item['sku']}, {item['assembly']}, stk={item['stock']}, ${item['unit_price_usd']:.2f}, hyd={item.get('hydration')}, fp={item.get('footprint') or 'custom'})")
         for err in errors:

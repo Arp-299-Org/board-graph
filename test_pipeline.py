@@ -9,7 +9,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+import custom_fp
 import kicad_lib
+import package
 import parts
 import pcb
 import pipeline
@@ -308,6 +310,67 @@ class SimplePipelineTests(unittest.TestCase):
         res_cancel = route.GridRouter(40.0, 30.0, pads).route_all(cancel=ev)
         self.assertFalse(res_cancel["ok"])
         self.assertTrue(res_cancel.get("cancelled"))
+
+    def test_mouser_parser_and_spec_translation(self) -> None:
+        m = parts.parse_mouser_product({
+            "ManufacturerPartNumber": "M-0805K1002FST1",
+            "MouserPartNumber": "71-M-0805K1002FST1",
+            "Manufacturer": "Vishay",
+            "AvailabilityInStock": "199",
+            "Category": "Thick Film Resistors - SMD",
+            "Description": "Thick Film Resistors - SMD M-0805 100PPM 10K 1%",
+            "DataSheetUrl": "https://example.com/r.pdf",
+            "PriceBreaks": [{"Quantity": 1, "RawPrice": 0.12}],
+            "ProductAttributes": [],
+            "LifecycleStatus": None,
+        })
+        self.assertEqual(m["supplier"], "Mouser")
+        self.assertEqual(m["package"], "0805")
+        self.assertEqual(m["assembly"], "smt")
+        self.assertEqual(m["stock"], 199)
+        obs = parts.parse_mouser_product({"ManufacturerPartNumber": "OLD", "AvailabilityInStock": "50", "LifecycleStatus": "Obsolete"})
+        self.assertEqual(obs["stock"], 0)
+        self.assertIn("24", parts.spec_to_mouser({"type": "header", "positions": 24})["q"])
+
+    def test_custom_fp_generates_mod_step_and_emits_pcb(self) -> None:
+        (self.proj / "circuit.json").write_text(json.dumps({
+            "name": "MIDI Test",
+            "parts": {"J3": {"type": "midi_din", "pins": {"4": "MIDI_4", "5": "MIDI_5"}}},
+        }), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"KMDVLX-5S-N-1": {"mpn": "KMDVLX-5S-N-1", "refs": ["J3"], "footprint": None, "pin_map": None}}}), encoding="utf-8")
+        res = custom_fp.write_custom_footprint(self.proj, "KMDVLX-5S-N-1", {
+            "body": {"xmin": -9.0, "ymin": -7.0, "xmax": 9.0, "ymax": 7.0, "height_mm": 15.0},
+            "pads": [{"num": "4", "x": -2.5, "y": 0.0, "drill": 1.0, "size": 1.8}, {"num": "5", "x": 2.5, "y": 0.0, "drill": 1.0, "size": 1.8}],
+            "pin_map": {"4": "4", "5": "5"},
+        })
+        self.assertEqual(res["footprint"], "local:KMDVLX-5S-N-1")
+        self.assertIn("ISO-10303-21;", pathlib.Path(res["model_3d"]).read_text(encoding="utf-8"))
+        pcb_path, _, _ = pcb.emit_pcb(self.proj, kicad_lib.KiCadIndex(None, None))
+        self.assertIn('(net "MIDI_4")', pcb_path.read_text(encoding="utf-8"))
+
+    def test_package_bom_and_cpl_generation(self) -> None:
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"R1": {"type": "resistor", "value": "10k"}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"R10K": {"manufacturer": "Yageo", "supplier": "Mouser", "sku": "Y-1", "assembly": "smt", "footprint": "Resistor_SMD:R_0805_2012Metric", "description": "10k", "refs": ["R1"]}}}), encoding="utf-8")
+        (self.proj / "board" / "test.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
+
+        def fake_run(cmd, **kw):
+            out = pathlib.Path(cmd[cmd.index("-o") + 1])
+            if "gerbers" in cmd:
+                (out / "test-F_Cu.gtl").write_text("G04*", encoding="utf-8")
+            elif "drill" in cmd:
+                (out / "test-PTH.drl").write_text("M48", encoding="utf-8")
+            elif "ipcd356" in cmd:
+                out.write_text("P  JOB", encoding="utf-8")
+            elif "pos" in cmd:
+                out.write_text("Ref,Val,Package,PosX,PosY,Rot,Side\nR1,10k,0805,10.0,20.0,0.0,top\nH1,M3,MH,4.0,4.0,0.0,top\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(package.subprocess, "run", side_effect=fake_run):
+            rep = package.package_project(self.proj, skip_drc=True)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["bom_rows"], 1)
+        self.assertEqual(rep["cpl_rows"], 1)
+        self.assertTrue((self.proj / "board" / "fab" / "SHA256SUMS.txt").is_file())
 
 
 if __name__ == "__main__":

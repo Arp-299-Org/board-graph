@@ -170,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("project", type=pathlib.Path)
         p.add_argument("--no-sim", action="store_true")
+        if name == "build":
+            p.add_argument("--supplier", choices=("digikey", "mouser"), default=None)
     args = ap.parse_args(argv)
     if args.cmd == "check":
         ok, msg, dt = run_sim(args.project, enabled=not args.no_sim)
@@ -178,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
     parts_mod._load_dotenv()
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f_sim = pool.submit(run_sim, args.project, enabled=not args.no_sim)
-        f_pts = pool.submit(parts_mod.resolve_circuit, args.project)
+        f_pts = pool.submit(parts_mod.resolve_circuit, args.project, supplier=args.supplier)
         sim_ok, sim_msg, sim_dt = f_sim.result()
         added, errs, pts_dt = f_pts.result()
     print(f"SIM ({sim_dt:.2f}s): {'OK' if sim_ok else 'FAIL'} - {sim_msg}")
