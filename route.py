@@ -46,7 +46,7 @@ class Pad:
 
 
 class GridRouter:
-    def __init__(self, width_mm: float, height_mm: float, pads: list[Pad], *, grid_mm: float = 0.25, clearance_mm: float = 0.28, edge_mm: float = 0.60):
+    def __init__(self, width_mm: float, height_mm: float, pads: list[Pad], *, grid_mm: float = 0.25, clearance_mm: float = 0.22, edge_mm: float = 0.60):
         self.w = width_mm
         self.h = height_mm
         self.pads = pads
@@ -67,10 +67,10 @@ class GridRouter:
 
     def _mark_box(self, buf: bytearray, xmin: float, ymin: float, xmax: float, ymax: float, val: int = 1) -> None:
         nx, ny, g = self.nx, self.ny, self.g
-        x0 = max(0, int(math.floor(xmin / g)))
-        x1 = min(nx - 1, int(math.ceil(xmax / g)))
-        y0 = max(0, int(math.floor(ymin / g)))
-        y1 = min(ny - 1, int(math.ceil(ymax / g)))
+        x0 = max(0, int(math.ceil((xmin - 1e-6) / g)))
+        x1 = min(nx - 1, int(math.floor((xmax + 1e-6) / g)))
+        y0 = max(0, int(math.ceil((ymin - 1e-6) / g)))
+        y1 = min(ny - 1, int(math.floor((ymax + 1e-6) / g)))
         for gy in range(y0, y1 + 1):
             row = gy * nx
             for gx in range(x0, x1 + 1):
@@ -116,7 +116,7 @@ class GridRouter:
         for net, vx, vy in self.routed_vias:
             if net == cur_net:
                 continue
-            r = 0.30 + self.clr + track_w / 2.0
+            r = 0.30 + self.clr + track_w / 2.0 + 0.05
             self._mark_box(blocked[0], vx - r, vy - r, vx + r, vy + r, 1)
             self._mark_box(blocked[1], vx - r, vy - r, vx + r, vy + r, 1)
             rv = 0.60 + self.clr + 0.05
@@ -125,8 +125,10 @@ class GridRouter:
         # Unblock cur_net's own pad copper so fine-pitch pads (SOIC-8/TSSOP-20) can always exit cleanly
         for p in self.pads:
             if p.net == cur_net:
+                gx, gy = self._gp(p.x, p.y)
                 for lay in p.layers:
                     self._mark_box(blocked[lay], p.xmin, p.ymin, p.xmax, p.ymax, 0)
+                    blocked[lay][gy * nx + gx] = 0
         return blocked, via_blk
 
     def _astar(self, starts: list[tuple[int, int, int]], goals: set[tuple[int, int, int]], blocked: list[bytearray], via_blk: bytearray) -> list[tuple[int, int, int]] | None:
@@ -232,7 +234,7 @@ class GridRouter:
         for vx, vy in vias:
             self.routed_vias.append((net, vx, vy))
 
-    def _escape_smd_gnd(self, pad: Pad, blocked: list[bytearray], via_blk: bytearray) -> bool:
+    def _escape_smd_gnd(self, pad: Pad, blocked: list[bytearray], via_blk: bytearray, gnd_escaped: set[tuple[int, int]]) -> bool:
         nx, ny = self.nx, self.ny
         sx, sy = self._gp(pad.x, pad.y)
         q: collections.deque[tuple[int, int, int]] = collections.deque([(sx, sy, 0)])
@@ -240,16 +242,20 @@ class GridRouter:
         while q:
             gx, gy, dist = q.popleft()
             idx = gy * nx + gx
-            if dist > 0 and via_blk[idx] == 0 and blocked[1][idx] == 0:
+            hit_existing = dist > 0 and (gx, gy) in gnd_escaped
+            hit_via = dist > 0 and via_blk[idx] == 0 and blocked[1][idx] == 0
+            if hit_existing or hit_via:
                 path: list[tuple[int, int, int]] = []
                 cur: tuple[int, int] | None = (gx, gy)
                 while cur is not None:
                     path.append((0, cur[0], cur[1]))
+                    gnd_escaped.add(cur)
                     cur = prev[cur]
                 path.reverse()
-                self._commit_path("GND", 0.30, path, (pad.x, pad.y), None)
-                vx, vy = self._mp(gx, gy)
-                self.routed_vias.append(("GND", vx, vy))
+                self._commit_path("GND", 0.20, path, (pad.x, pad.y), None)
+                if hit_via and not hit_existing:
+                    vx, vy = self._mp(gx, gy)
+                    self.routed_vias.append(("GND", vx, vy))
                 return True
             if dist >= 24:
                 continue
@@ -261,7 +267,7 @@ class GridRouter:
         return False
 
     def _route_net(self, net: str, net_pads: list[Pad]) -> bool:
-        tw = 0.40 if _is_power(net) else 0.25
+        tw = 0.40 if _is_power(net) else 0.20
         blocked, via_blk = self._build_masks(net, tw)
         connected = [net_pads[0]]
         remaining = list(net_pads[1:])
@@ -296,6 +302,7 @@ class GridRouter:
         sig_nets = [n for n, ps in by_net.items() if n != "GND" and len(ps) >= 2]
         sig_nets.sort(key=lambda n: (max(p.x for p in by_net[n]) - min(p.x for p in by_net[n])) + (max(p.y for p in by_net[n]) - min(p.y for p in by_net[n])))
 
+        has_gnd = "GND" in by_net and len(by_net["GND"]) > 0
         order = list(sig_nets)
         failed: list[str] = []
         for _attempt in range(3):
@@ -303,6 +310,18 @@ class GridRouter:
             self.routed_vias.clear()
             self.routed_cells.clear()
             failed = []
+            # Escape SMD GND pads FIRST while F.Cu/B.Cu are open so signals route around them cleanly
+            if has_gnd:
+                gnd_escaped = {self._gp(p.x, p.y) for p in by_net["GND"] if 1 in p.layers}
+                blocked, via_blk = self._build_masks("GND", 0.20)
+                for p in by_net["GND"]:
+                    if cancel and cancel.is_set():
+                        return {"ok": False, "cancelled": True, "failed_nets": ["GND"], "tracks": [], "vias": [], "has_gnd_zone": False}
+                    if 1 not in p.layers:
+                        if not self._escape_smd_gnd(p, blocked, via_blk, gnd_escaped):
+                            failed.append("GND")
+                            break
+                        blocked, via_blk = self._build_masks("GND", 0.20)
             for net in order:
                 if cancel and cancel.is_set():
                     return {"ok": False, "cancelled": True, "failed_nets": order, "tracks": [], "vias": [], "has_gnd_zone": False}
@@ -310,19 +329,8 @@ class GridRouter:
                     failed.append(net)
             if not failed:
                 break
-            order = failed + [n for n in order if n not in failed]
+            order = [n for n in failed if n != "GND"] + [n for n in order if n not in failed]
 
-        has_gnd = "GND" in by_net and len(by_net["GND"]) > 0
-        if not failed and has_gnd:
-            blocked, via_blk = self._build_masks("GND", 0.30)
-            for p in by_net["GND"]:
-                if cancel and cancel.is_set():
-                    return {"ok": False, "cancelled": True, "failed_nets": ["GND"], "tracks": [], "vias": [], "has_gnd_zone": False}
-                if 1 not in p.layers:  # SMD-only GND pad needs escape via to B.Cu pour
-                    if not self._escape_smd_gnd(p, blocked, via_blk):
-                        failed.append("GND")
-                        break
-                    blocked, via_blk = self._build_masks("GND", 0.30)
         return {"ok": len(failed) == 0, "failed_nets": failed, "tracks": self.routed_segs, "vias": self.routed_vias, "has_gnd_zone": has_gnd}
 
 

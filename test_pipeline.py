@@ -388,6 +388,22 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(rep["cpl_rows"], 1)
         self.assertTrue((self.proj / "board" / "fab" / "SHA256SUMS.txt").is_file())
 
+    def test_grid_router_fine_pitch_tssop(self) -> None:
+        # 5 consecutive 0.65mm-pitch TSSOP-20 pads (1.475 x 0.400mm) + remote targets
+        pads = [
+            route.Pad(20.0, 12.000, 19.262, 11.800, 20.738, 12.200, "NET1", (0,)),
+            route.Pad(20.0, 12.650, 19.262, 12.450, 20.738, 12.850, "GND", (0,)),
+            route.Pad(20.0, 13.300, 19.262, 13.100, 20.738, 13.500, "GND", (0,)),
+            route.Pad(20.0, 13.950, 19.262, 13.750, 20.738, 14.150, "NET2", (0,)),
+            route.Pad(20.0, 14.600, 19.262, 14.400, 20.738, 14.800, "NET3", (0,)),
+            route.Pad(8.0, 10.0, 7.5, 9.5, 8.5, 10.5, "NET1", (0,)),
+            route.Pad(8.0, 15.0, 7.5, 14.5, 8.5, 15.5, "NET2", (0,)),
+            route.Pad(8.0, 20.0, 7.5, 19.5, 8.5, 20.5, "NET3", (0,)),
+        ]
+        res = route.GridRouter(35.0, 25.0, pads).route_all()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["failed_nets"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
