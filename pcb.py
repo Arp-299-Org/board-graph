@@ -434,11 +434,13 @@ def auto_place(
 ) -> tuple[dict, dict[str, dict]]:
     total_area = sum(max(4.0, it["w"] + 2.0) * max(4.0, it["h"] + 2.0) for it in items)
     auto_w = max(50.0, math.ceil(math.sqrt(total_area * 2.6) / 5.0) * 5.0)
-    auto_h = max(40.0, math.ceil((total_area * 2.6 / auto_w) / 5.0) * 5.0)
     fixed_w = "width_mm" in board_cfg
     fixed_h = "height_mm" in board_cfg
-    W = float(board_cfg.get("width_mm") or auto_w)
-    H = float(board_cfg.get("height_mm") or auto_h)
+    max_w = float(board_cfg["max_width_mm"]) if board_cfg.get("max_width_mm") else None
+    max_h = float(board_cfg["max_height_mm"]) if board_cfg.get("max_height_mm") else None
+    W = float(board_cfg["width_mm"]) if fixed_w else (min(auto_w, max_w) if max_w is not None else auto_w)
+    auto_h = max(40.0, math.ceil((total_area * 2.6 / max(W, 20.0)) / 5.0) * 5.0)
+    H = float(board_cfg["height_mm"]) if fixed_h else (min(auto_h, max_h) if max_h is not None else auto_h)
     holes = str(board_cfg.get("holes") or "4xM3")
 
     explicit_edges: dict[str, str] = {}
@@ -451,6 +453,7 @@ def auto_place(
 
     edge_items: list[tuple[dict, str]] = []
     interior_items: list[dict] = []
+    region_hints: dict[str, str] = {}
     lr_toggle = 0
     for it in items:
         if it["ref"] in locked or it["ref"] in paired_refs:
@@ -459,10 +462,16 @@ def auto_place(
         if side == "left" and it["ref"] not in explicit_edges:
             side = "left" if lr_toggle % 2 == 0 else "right"
             lr_toggle += 1
-        if side in _EDGE_ANGLE:
+        is_edge_mech = (it["type"] in _CONNECTOR_TYPES) or ("Horizontal" in it["fp_ref"]) or (it.get("outward_axis") is not None)
+        if side in _EDGE_ANGLE and is_edge_mech:
             edge_items.append((it, side))
         else:
             interior_items.append(it)
+            if side in _EDGE_ANGLE:
+                region_hints[it["ref"]] = side
+    region_groups: dict[str, list[str]] = {}
+    for ref, side in sorted(region_hints.items()):
+        region_groups.setdefault(side, []).append(ref)
 
     placed: dict[str, dict] = {}
     boxes: list[tuple[str, float, float, float, float]] = []
@@ -527,15 +536,28 @@ def auto_place(
         }
         while remaining and not failed:
             def _prio(it: dict) -> tuple:
-                is_active = 0 if it["type"] in _ACTIVE_TYPES else 1
+                r_rank = 0 if it["ref"] in region_hints else (1 if it["type"] in _ACTIVE_TYPES else 2)
                 shared = sum(len(it["nets"] & cn) for _, _, cn in placed_centers.values()) if it["nets"] else 0
-                return (is_active, -shared if is_active else 0, -it["w"] * it["h"], it["ref"])
+                return (r_rank, -shared if r_rank == 1 else 0, -it["w"] * it["h"], it["ref"])
             remaining.sort(key=_prio)
             it = remaining.pop(0)
-            nbrs = [(cx, cy) for cx, cy, cn in placed_centers.values() if it["nets"] & cn]
-            tx = sum(p[0] for p in nbrs) / len(nbrs) if nbrs else W * 0.5
-            ty = sum(p[1] for p in nbrs) / len(nbrs) if nbrs else H * 0.5
-            igap = (2.5 if it["type"] in _ACTIVE_TYPES else 1.2) * gap_scale
+            if (rside := region_hints.get(it["ref"])):
+                grp = region_groups[rside]
+                frac = (grp.index(it["ref"]) + 1) / (len(grp) + 1)
+                if rside == "top":
+                    tx, ty = W * frac, H * 0.20
+                elif rside == "bottom":
+                    tx, ty = W * frac, H * 0.80
+                elif rside == "left":
+                    tx, ty = W * 0.20, H * frac
+                else:
+                    tx, ty = W * 0.80, H * frac
+                igap = 1.5 * gap_scale
+            else:
+                nbrs = [(cx, cy) for cx, cy, cn in placed_centers.values() if it["nets"] & cn]
+                tx = sum(p[0] for p in nbrs) / len(nbrs) if nbrs else W * 0.5
+                ty = sum(p[1] for p in nbrs) / len(nbrs) if nbrs else H * 0.5
+                igap = (2.5 if it["type"] in _ACTIVE_TYPES else 1.2) * gap_scale
             res = _place_interior(it, tx, ty, W, H, boxes, gap=igap)
             if not res:
                 failed.append(it["ref"])
@@ -547,15 +569,17 @@ def auto_place(
 
         if not failed:
             break
-        if fixed_w and fixed_h:
+        can_grow_w = not fixed_w and (max_w is None or W < max_w - 1e-6)
+        can_grow_h = not fixed_h and (max_h is None or H < max_h - 1e-6)
+        if not can_grow_w and not can_grow_h:
             if gap_scale > 0.5:
                 gap_scale = 0.4
                 continue
-            raise ValueError(f"auto_place: cannot fit {failed} inside fixed {W}x{H}mm board without courtyard overlap")
-        if not fixed_w and (fixed_h or W <= H):
-            W += 5.0
+            raise ValueError(f"auto_place: cannot fit {failed} inside fixed/envelope {W}x{H}mm board without courtyard overlap")
+        if can_grow_w and (not can_grow_h or W <= H):
+            W = min(max_w, W + 5.0) if max_w is not None else W + 5.0
         else:
-            H += 5.0
+            H = min(max_h, H + 5.0) if max_h is not None else H + 5.0
     else:
         raise ValueError(f"auto_place: failed to pack board after expansion ({W}x{H}mm)")
 

@@ -82,25 +82,25 @@ PART_TYPES: dict[str, dict] = {
     "cap_cer":    {"fields": "value, v, dielectric, pkg", "needs_value": True, "two_pin": True},
     "cap_elec":   {"fields": "value, v, mount", "needs_value": True, "two_pin": True},
     "cap_film":   {"fields": "value, v", "needs_value": True, "two_pin": True},
-    "pot":        {"fields": "value, taper: linear|log, size", "edge": "bottom", "needs_value": True},
+    "pot":        {"fields": "value, taper: linear|log, size", "edge": "bottom", "needs_value": True, "allow_custom_pdf": True},
     "opamp":      {"fields": "part, pkg", "active": True, "active_ic": True},
     "ldo":        {"fields": "part, pkg", "active": True, "active_ic": True},
     "dac":        {"fields": "part, pkg", "active": True, "active_ic": True},
     "opto":       {"fields": "part, pkg", "active": True, "active_ic": True},
     "diode":      {"fields": "part, pkg", "two_pin": True, "active_ic": True},
-    "ic":         {"fields": "part, pkg", "active": True, "active_ic": True},
+    "ic":         {"fields": "part, pkg", "active": True, "active_ic": True, "allow_custom_pdf": True},
     "led":        {"fields": "color, mount", "edge": "bottom", "two_pin": True},
     "ferrite":    {"fields": "value, pkg", "two_pin": True},
-    "jack_1_4":   {"fields": "poles: mono|stereo", "edge": "left", "connector": True, "port": True},
-    "jack_3_5":   {"fields": "poles: mono|stereo", "edge": "right", "connector": True, "port": True},
-    "dc_jack":    {"fields": "size", "edge": "top", "connector": True, "port": True},
-    "xlr":        {"fields": "gender: female|male", "edge": "top", "connector": True, "port": True},
-    "midi_din":   {"fields": "", "edge": "top", "connector": True, "port": True},
-    "rj45":       {"fields": "mount", "edge": "top", "connector": True, "active": True, "port": True},
-    "toggle":     {"fields": "poles", "edge": "bottom", "port": True},
-    "tactile":    {"fields": "mount", "port": True},
-    "footswitch": {"fields": "", "active": True, "port": True},
-    "encoder":    {"fields": "part", "edge": "bottom", "port": True},
+    "jack_1_4":   {"fields": "poles: mono|stereo", "edge": "left", "connector": True, "port": True, "allow_custom_pdf": True},
+    "jack_3_5":   {"fields": "poles: mono|stereo", "edge": "right", "connector": True, "port": True, "allow_custom_pdf": True},
+    "dc_jack":    {"fields": "size", "edge": "top", "connector": True, "port": True, "allow_custom_pdf": True},
+    "xlr":        {"fields": "gender: female|male", "edge": "top", "connector": True, "port": True, "allow_custom_pdf": True},
+    "midi_din":   {"fields": "", "edge": "top", "connector": True, "port": True, "allow_custom_pdf": True},
+    "rj45":       {"fields": "mount", "edge": "top", "connector": True, "active": True, "port": True, "allow_custom_pdf": True},
+    "toggle":     {"fields": "poles", "edge": "bottom", "port": True, "allow_custom_pdf": True},
+    "tactile":    {"fields": "mount", "port": True, "allow_custom_pdf": True},
+    "footswitch": {"fields": "", "active": True, "port": True, "allow_custom_pdf": True},
+    "encoder":    {"fields": "part", "edge": "bottom", "port": True, "allow_custom_pdf": True},
     "header":     {"fields": "positions, rows, mount", "active": True, "port": True},
     "module":     {"fields": "part, role", "port": True},
     "card_edge_500": {"fields": "", "edge": "right", "connector": True, "port": True},
@@ -177,7 +177,7 @@ def format_doer_contract() -> str:
         "   - Use exact datasheet numeric pin numbers for all ICs, LDOs, DACs, and optocouplers (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+; LM1117 SOT-223: 1=GND/ADJ, 2=OUT, 3=IN; 78xx: 1=IN, 2=GND, 3=OUT; 79xx: 1=GND, 2=IN, 3=OUT). NEVER use IN/OUT/GND on LDOs.\n"
         '   - For API 500-series modules, use type `"card_edge_500"` with pins `"1"`..`"15"` (VPR Alliance: 1=CHASSIS_GND, 2=OUT+, 4=OUT-, 5=AUDIO_GND, 8=IN-, 10=IN+, 12=+16V, 13=PWR_GND, 14=-16V, 15=+48V).\n'
         "   - For Daisy Seed (2x 1x20) or Teensy 4.1 (2x 1x24) carrier headers, use two 1-row 2.54mm THT headers (`pcb.py` locks them as a 15.24mm carrier pair).\n"
-        f'   - Optional `"board"`: `{{"holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}` (omit `width_mm`/`height_mm` so `pcb.py` auto-sizes to real footprint courtyards; set them when `docs/PRODUCT_TRUTH.md` mandates an enclosure or exact mm dimensions, e.g. 1590B max 52x95mm, 1590BB max 85x110mm, API 500 max 114x150mm).\n'
+        f'   - Optional `"board"`: `{{"holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}` (omit `width_mm`/`height_mm`; if `docs/PRODUCT_TRUTH.md` mandates an enclosure or max size, set `"max_width_mm"` and `"max_height_mm"` as the envelope ceiling, e.g. 1590B: 52x95mm, 1590BB: 85x110mm, API 500: 114x150mm, so `pcb.py` solves the compact size inside it).\n'
     )
 
 
@@ -203,7 +203,7 @@ def resolve_datasheet_path(project_dir: pathlib.Path, ds_name: str | None) -> pa
     return (project_dir / "datasheets" / name) if name else None
 
 
-def is_buildable(part: dict, project_dir: pathlib.Path | None = None) -> tuple[bool, str]:
+def is_buildable(part: dict, project_dir: pathlib.Path | None = None, part_type: str | None = None) -> tuple[bool, str]:
     """Single source of truth for whether a sourced part can be built onto a PCB."""
     sup = str(part.get("supplier") or "").lower()
     if sup == "module":
@@ -225,6 +225,8 @@ def is_buildable(part: dict, project_dir: pathlib.Path | None = None) -> tuple[b
                     return True, "custom_pdf"
             except OSError:
                 pass
+    if part_type and PART_TYPES.get(part_type.lower(), {}).get("allow_custom_pdf") and part.get("mpn") and part.get("manufacturer"):
+        return True, "custom_fetch"
     return False, "missing stock footprint and no local datasheet PDF"
 
 

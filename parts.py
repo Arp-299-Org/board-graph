@@ -356,8 +356,6 @@ def _unwrap_pdf_url(url: str) -> str:
 
 
 def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
-    if not url:
-        return None
     safe = kicad_lib.safe_name(mpn)
     fname = f"{safe}.pdf"
     use_cache = os.environ.get("PARTS_NO_CACHE") != "1"
@@ -371,6 +369,8 @@ def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
                 return fname
         except OSError:
             pass
+    if not url:
+        return None
     target_url = _unwrap_pdf_url(url)
     try:
         with urllib.request.urlopen(urllib.request.Request(target_url, headers=UA), timeout=4) as r:
@@ -485,8 +485,10 @@ def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
     if t == "pot":
         if any(k in desc_l for k in ("dual gang", "dual-gang", "double", "stereo", "slide", "trimmer", "trimpot", "multiturn", "multi-turn", "solder lug", "3600 degree", "precision")):
             return False
+        if re.match(r"^(?:P09[2-6]|PTD90[2-8])", mpn_u):
+            return False
         want_horiz = str((cspec or {}).get("orientation") or "").lower() == "horizontal" or "horizontal" in str((cspec or {}).get("mount") or "").lower()
-        if not want_horiz and (re.match(r"^PTV09A-[2378]", mpn_u) or mpn_u.startswith(("RV09AF-20", "RD901F-20", "P092")) or any(w in desc_l for w in ("right angle", "horizontal"))):
+        if not want_horiz and (re.match(r"^(?:PTV09A-[2378]|P091[NSMBPCT])", mpn_u) or mpn_u.startswith(("RV09AF-20", "RD901F-20")) or any(w in desc_l for w in ("right angle", "horizontal"))):
             return False
         if cspec and cspec.get("taper"):
             want_t = "A" if any(w in str(cspec["taper"]).lower() for w in ("log", "audio")) else "B"
@@ -619,12 +621,11 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str
             eh, er = err_hit
             er.update({"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "hydration_error": eh["hydration_error"], "datasheet": None})
             return er
-        # Otherwise try downloading a real local %PDF- across top tier=0 candidates
+        # Otherwise try downloading a real local %PDF- (or cached PDF) across top tier=0 candidates
         for ch, cr in scored[:5]:
-            if cr.get("datasheet_url"):
-                if dl := try_download_pdf(cr["datasheet_url"], project_dir / "datasheets", cr["mpn"]):
-                    cr.update({"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "datasheet": dl})
-                    return cr
+            if dl := try_download_pdf(str(cr.get("datasheet_url") or ""), project_dir / "datasheets", cr["mpn"]):
+                cr.update({"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "datasheet": dl})
+                return cr
         pick.update({"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "datasheet": None})
         return pick
 
@@ -722,7 +723,7 @@ def spec_to_mouser(spec: dict) -> dict:
         return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 50)}V 5mm film capacitor"}
     if t == "pot":
         is_log = any(w in str(spec.get("taper") or "").lower() for w in ("log", "audio"))
-        return {"q": f"{spec.get('size', '9mm')} {spec['value']} {'audio' if is_log else 'linear'} potentiometer", "pn_prefix": "PTV09A-4"}
+        return {"q": f"{spec.get('size', '9mm')} {spec['value']} {'audio' if is_log else 'linear'} potentiometer"}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "").strip()
         q = {"q": f"{part} {spec.get('pkg', '')}".strip()}
@@ -810,6 +811,8 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
     parts = data.get("parts", {})
     if not parts:
         return False, "parts.json has no parts"
+    cj = project_dir / "circuit.json"
+    cparts = (json.loads(cj.read_text(encoding="utf-8")).get("parts") or {}) if cj.is_file() else {}
     errors, covered = [], set()
     for mpn, p in parts.items():
         for k in ("manufacturer", "supplier", "sku", "assembly"):
@@ -822,13 +825,14 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
         if p.get("supplier") not in ("module", "pcb_feature"):
             if int(p.get("stock") or 0) <= 0:
                 errors.append(f"{mpn}: stock <= 0")
-            ok_b, msg_b = kicad_lib.is_buildable(p, project_dir)
+            refs = p.get("refs") or []
+            ptype = str((cparts.get(refs[0]) or {}).get("type") or "").lower() if refs else None
+            ok_b, msg_b = kicad_lib.is_buildable(p, project_dir, part_type=ptype)
             if not ok_b:
                 errors.append(f"{mpn}: {msg_b}")
         covered.update(p.get("refs") or [])
-    cj = project_dir / "circuit.json"
     if cj.is_file():
-        missing_refs = sorted(set((json.loads(cj.read_text(encoding="utf-8")).get("parts") or {}).keys()) - covered)
+        missing_refs = sorted(set(cparts.keys()) - covered)
         if missing_refs:
             errors.append(f"refs missing from parts.json: {missing_refs}")
     return (False, "; ".join(errors)) if errors else (True, f"{len(parts)} parts verified")

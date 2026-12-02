@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import json
 import math
+import os
 import pathlib
 import re
 import sys
@@ -372,7 +373,7 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
     cparts = circuit.get("parts") or {}
 
     log_dir = project_dir.parent if project_dir.name == "_draft" else project_dir
-    todo: list[tuple[str, dict, list[str], pathlib.Path]] = []
+    todo: list[tuple[str, dict, list[str], pathlib.Path | None]] = []
     for mpn, info in (data.get("parts") or {}).items():
         if str(info.get("supplier") or "").lower() in ("module", "pcb_feature"):
             continue
@@ -384,17 +385,25 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
                 if pin not in pins:
                     pins.append(pin)
         ds = kicad_lib.resolve_datasheet_path(project_dir, info.get("datasheet"))
-        if (not ds or not ds.is_file()) and info.get("datasheet_url"):
-            dl = parts.try_download_pdf(info["datasheet_url"], project_dir / "datasheets", mpn)
+        if not ds or not ds.is_file():
+            dl = parts.try_download_pdf(str(info.get("datasheet_url") or ""), project_dir / "datasheets", mpn)
             if dl:
                 info["datasheet"] = dl
                 ds = project_dir / "datasheets" / dl
                 pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        if not ds or not ds.is_file():
+        if (not ds or not ds.is_file()) and not info.get("manufacturer"):
             raise RuntimeError(f"{mpn}: no local datasheet PDF available (refusing to hallucinate footprint without datasheet)")
-        todo.append((mpn, info, pins, ds))
+        todo.append((mpn, info, pins, ds if (ds and ds.is_file()) else None))
 
-    def _hydrate_one(item: tuple[str, dict, list[str], pathlib.Path]) -> tuple[str, dict]:
+    def _valid_pdf(p: pathlib.Path | None) -> bool:
+        if not p or not p.is_file():
+            return False
+        try:
+            return p.read_bytes()[:5] == b"%PDF-"
+        except OSError:
+            return False
+
+    def _hydrate_one(item: tuple[str, dict, list[str], pathlib.Path | None]) -> tuple[str, dict]:
         mpn, info, pins, ds = item
         sess = pipeline.AgentSession(f"CUSTOM_FP:{mpn}", project_dir, transcript=log_dir / f"chat_custom_fp_{kicad_lib.safe_name(mpn)}.txt")
         refs = info.get("refs") or []
@@ -404,9 +413,21 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
             "For edge connectors, orient the mating face of `body` (`F.Fab`) so it overhangs the electrical pads by > 1.0mm on the outward mating side.\n"
             if is_conn else ""
         )
+        safe = kicad_lib.safe_name(mpn)
+        target_pdf = project_dir / "datasheets" / f"{safe}.pdf"
+        if ds is not None:
+            ds_step = f"Read the datasheet PDF at {ds} with read_file.\n"
+        else:
+            ds_step = (
+                f"1. No local datasheet PDF is downloaded yet (supplier link was unavailable/blocked). "
+                f"Find and download the official manufacturer datasheet PDF for {mpn} ({info.get('manufacturer', '')}) "
+                f"directly from the manufacturer's website (never bypass anti-bot walls on mouser.com), save it to `{target_pdf}`, "
+                f"verify it is a real `%PDF-` file, and then read the mechanical PCB layout drawing at `{target_pdf}` with read_file.\n"
+                "2. "
+            )
         prompt = (
             f"Extract the exact PCB footprint geometry for {mpn} ({info.get('manufacturer', '')} - {info.get('description', '')}).\n"
-            f"Read the datasheet PDF at {ds} with read_file.\n"
+            f"{ds_step}"
             f"Circuit pins to map: {pins}\n"
             "Use KiCad 2D Top View coordinates (component side looking down through PCB: +X right, +Y down) centered near (0,0). "
             "If the datasheet drawing is a Bottom View, mirror X coordinates to Top View.\n"
@@ -421,18 +442,40 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
             'For non-plated locating/mounting holes set "npth": true, "drill" (no "num").'
         )
         last_err = ""
+        active_ds = ds
         for _attempt in range(3):
-            msg = prompt if not last_err else f"Your footprint JSON failed validation:\n{last_err}\nFix the pad coordinates/sizes from the datasheet and return ONLY the corrected ```json ... ``` block."
+            msg = prompt if not last_err else f"Your footprint JSON failed validation:\n{last_err}\nFix the issue from the datasheet and return ONLY the corrected ```json ... ``` block."
             rc, out = sess.say(msg)
+            if not _valid_pdf(active_ds):
+                if _valid_pdf(target_pdf):
+                    active_ds = target_pdf
+                elif (project_dir / "datasheets").is_dir():
+                    for cand in sorted((project_dir / "datasheets").glob("*.pdf")):
+                        if safe.lower() in cand.stem.lower() and _valid_pdf(cand):
+                            active_ds = cand
+                            break
+            if not _valid_pdf(active_ds):
+                last_err = f"no valid local %PDF- saved at {target_pdf} (refusing to hallucinate footprint without a verified datasheet PDF)"
+                continue
             spec = kicad_lib.extract_json_block(out) if rc == 0 else None
             if not spec:
                 last_err = f"no JSON block returned ({out[-150:].strip()})"
                 continue
             try:
                 res = write_custom_footprint(project_dir, mpn, spec, expected_pins=pins, update_parts_json=False)
+                if ds is None and active_ds is not None:
+                    res["datasheet"] = active_ds.name
+                    if os.environ.get("PARTS_NO_CACHE") != "1":
+                        try:
+                            parts._PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                            (parts._PDF_CACHE_DIR / f"{safe}.pdf").write_bytes(active_ds.read_bytes())
+                        except OSError:
+                            pass
                 return mpn, res
             except Exception as exc:
                 last_err = str(exc)
+        if not _valid_pdf(active_ds):
+            raise RuntimeError(f"{mpn}: no local datasheet PDF available (refusing to hallucinate footprint without datasheet): {last_err}")
         raise RuntimeError(f"failed to build valid custom footprint for {mpn}: {last_err}")
 
     built = []

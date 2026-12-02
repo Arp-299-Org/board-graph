@@ -14,9 +14,9 @@ The 6 real circuits are the truth. Mocked unit tests prove code invariants only,
 ## Architecture
 `circuit.json` (pure EE intent: no supplier SKUs, no KiCad syntax) -> parallel `parts.py` + `sim.py` -> `custom_fp.py` -> `pcb.py` -> speculative `GAZE` || `route.py` -> `package.py` -> `watch.py`.
 
-## Pre-Edit Cognitive Gates
-1. **Primary-Source First:** Before editing code for DigiKey, Mouser, KiCad 11, STEP, ngspice, or PCBWay, inspect 1 real payload, CLI `--help`, or failing artifact. Never guess schemas, flags, or coordinate signs.
-2. **Subtractive Root-Cause First (Anti-Patch):** Name the broken invariant, sibling files with the same flaw, and what brittle branch or loophole can be deleted or unified. "Surgical" means minimal edits at the structural cause, never layering regexes or exceptions. Never cut working code without reading it and proving the invariant still holds.
+## Cognitive Gates (Before Proposing or Editing)
+1. **Primary-Source First:** Before proposing a fix or editing code for DigiKey, Mouser, KiCad 11, STEP, ngspice, PCBWay, or any `STOP`/`FAIL` run, inspect the raw failing artifact (`chat_*.txt`, `circuit.json`, `parts.json`, `drc*.json`, real payload, or CLI `--help`). Never diagnose or propose a fix from a 1-line error summary.
+2. **Subtractive Root-Cause First (Anti-Patch):** Name the broken invariant, which module owns the wrong responsibility, sibling files with the same flaw, and what brittle branch or lookup table can be deleted or unified. Check whether the premise itself is broken before building machinery around it. "Surgical" means minimal edits at the structural cause, never layering regexes or exceptions. Never cut working code without reading it and proving the invariant still holds.
 3. **2nd/3rd-Order Trace:** Check concurrent workers (`speculate`, threads), live observers (`watch.py`), `_draft/` atomicity, and downstream consumers before committing.
 4. **Single Source of Truth, Zero Fallbacks:** Part types, pin aliases, buildability predicates, and geometry rules live ONCE in `kicad_lib.py` and generate runtime prompts (`DOER`/`GAZE`/`CUSTOM_FP`). Fail loudly; never silently demote or fabricate physical data.
 

@@ -5,12 +5,12 @@ description: Runbook for bug fixes, DRC/routing/sourcing failures, or refactors 
 
 # Subtractive Root-Cause Runbook
 
-Use this sequence before calling `edit_file` on any bug fix or refactor:
+Use this sequence before proposing a fix or calling `edit_file` on any bug fix or refactor:
 
 1. **Reproduce & Inspect Raw Reality:**
    - Read the exact failing file, log, HTTP response, or `drc*.json` bytes. Never guess what failed from a summary.
-2. **Name the Broken Invariant:**
-   - State in one sentence what invariant broke and why the current code allowed it (e.g., split producer/consumer predicate, silent fallback/demotion, regex on structured syntax).
+2. **Name the Broken Invariant & Wrong Owner:**
+   - State in one sentence what invariant broke, which module owns the wrong responsibility, and whether the premise itself is broken before adding machinery or lookup tables.
 3. **Trace Sibling Files Across the Chain:**
    - Check every module in `circuit -> parts/sim -> custom_fp -> pcb -> route -> package -> watch` plus runtime prompts (`DOER`, `GAZE`, `CUSTOM_FP`) for the same flaw.
 4. **Subtract Before Adding:**

@@ -486,7 +486,12 @@ def main(argv: list[str] | None = None) -> int:
     print(f"PARTS ({pts_dt:.2f}s): {len(added)} resolved, {len(errs)} error(s)")
     for err in errs:
         print(f"  ERR {err}", file=sys.stderr)
-    return 0 if (sim_ok and not errs) else 1
+    chk_ok, chk_msg = (True, "")
+    if not errs:
+        chk_ok, chk_msg = parts_mod.check_project(args.project)
+        if not chk_ok:
+            print(f"PARTS CHECK FAIL: {chk_msg}", file=sys.stderr)
+    return 0 if (sim_ok and not errs and chk_ok) else 1
 
 
 if __name__ == "__main__":

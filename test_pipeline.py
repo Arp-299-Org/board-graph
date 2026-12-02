@@ -1052,6 +1052,47 @@ class SimplePipelineTests(unittest.TestCase):
         (ds_dir / "P09x.pdf").write_bytes(b"%PDF-1.4\nok")
         self.assertTrue(kicad_lib.is_buildable({"supplier": "Mouser", "datasheet": "datasheets/P09x.pdf"}, self.proj)[0])
 
+        # 7. Envelope bounds (max_width_mm/max_height_mm), vertical-vs-edge separation, custom_fetch boundary & hard %PDF- gate
+        self.assertTrue(kicad_lib.is_buildable({"supplier": "Mouser", "mpn": "RV09AF-40-20K-A100K", "manufacturer": "Alpha", "datasheet": None}, self.proj, part_type="pot")[0])
+        self.assertFalse(kicad_lib.is_buildable({"supplier": "Mouser", "mpn": "ESK107", "manufacturer": "KEMET", "datasheet": None}, self.proj, part_type="cap_elec")[0])
+        self.assertFalse(kicad_lib.is_buildable({"supplier": "Mouser", "mpn": "PTV09A-4", "manufacturer": "Bourns", "hydration_error": "pin mismatch"}, self.proj, part_type="pot")[0])
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "P0925N-FA15AR100K", "package": "", "assembly": "tht", "description": "Potentiometers 100K Ohms 9mm"}, {}, {"type": "pot", "value": "100k", "taper": "log"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "PTD902-1020K-B203", "package": "", "assembly": "tht", "description": "Potentiometers 20K LINEAR"}, {}, {"type": "pot", "value": "20k", "taper": "linear"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "P091N-FC25AR500K", "package": "", "assembly": "tht", "description": "Potentiometers 500K Ohms 9mm"}, {}, {"type": "pot", "value": "500k", "taper": "log"}))
+        self.assertNotIn("pn_prefix", parts.spec_to_mouser({"type": "pot", "value": "100k", "taper": "log"}))
+
+        # 1590B envelope test: 2x 33.9x20.2mm jacks + 1x 11.5x16mm DC jack + 3x 14.4x13.7mm vertical pots + LED inside max 52x95mm
+        dummy_ast = pcb.parse_sexp('(footprint "X" (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6)))')
+        env_items = [
+            {"ref": "J1", "type": "jack_1_4", "value": "IN", "fp_ref": "Connector_Audio:Jack_Horizontal", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-16.95, -10.1, 16.95, 10.1), "w": 33.9, "h": 20.2, "outward_axis": "+X", "pad_to_net": {}, "nets": {"IN"}},
+            {"ref": "J2", "type": "jack_1_4", "value": "OUT", "fp_ref": "Connector_Audio:Jack_Horizontal", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-16.95, -10.1, 16.95, 10.1), "w": 33.9, "h": 20.2, "outward_axis": "+X", "pad_to_net": {}, "nets": {"OUT"}},
+            {"ref": "J3", "type": "dc_jack", "value": "9V", "fp_ref": "Connector_BarrelJack:DC_Horizontal", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-5.75, -8.0, 5.75, 8.0), "w": 11.5, "h": 16.0, "outward_axis": "-Y", "pad_to_net": {}, "nets": {"V9"}},
+            {"ref": "RV1", "type": "pot", "value": "500k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": None, "pad_to_net": {}, "nets": {"G"}},
+            {"ref": "RV2", "type": "pot", "value": "20k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": None, "pad_to_net": {}, "nets": {"T"}},
+            {"ref": "RV3", "type": "pot", "value": "100k", "fp_ref": "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-7.2, -6.85, 7.2, 6.85), "w": 14.4, "h": 13.7, "outward_axis": None, "pad_to_net": {}, "nets": {"L"}},
+            {"ref": "LED1", "type": "led", "value": "RED", "fp_ref": "LED_THT:LED_D3.0mm", "model_3d": None, "mod_ast": dummy_ast, "bbox": (-2.0, -2.0, 2.0, 2.0), "w": 4.0, "h": 4.0, "outward_axis": None, "pad_to_net": {}, "nets": {"V9"}},
+        ]
+        env_meta, _ = pcb.auto_place(env_items, {"max_width_mm": 52, "max_height_mm": 95, "holes": "4xM3", "edges": {"top": ["J3"], "left": ["J2"], "right": ["J1"], "bottom": ["RV1", "RV2", "RV3", "LED1"]}})
+        self.assertLessEqual(env_meta["width_mm"], 52.0)
+        self.assertLessEqual(env_meta["height_mm"], 95.0)
+
+        # custom_fp hard %PDF- gate: refuses JSON if agent did not save a real %PDF-; succeeds once %PDF- is saved
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"RV1": {"type": "pot", "value": "100k", "taper": "log", "pins": {"CCW": "GND", "WIPER": "W", "CW": "IN"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"RV09-TEST": {"mpn": "RV09-TEST", "manufacturer": "Alpha", "refs": ["RV1"], "footprint": None, "pin_map": None, "datasheet": None, "datasheet_url": ""}}}), encoding="utf-8")
+        fake_pot_json = '```json\n{"body": {"xmin": -5, "ymin": -5, "xmax": 5, "ymax": 5, "height_mm": 7}, "pads": [{"num": "1", "x": -2.5, "y": 0, "drill": 1.0, "size": 1.8}, {"num": "2", "x": 0, "y": 0, "drill": 1.0, "size": 1.8}, {"num": "3", "x": 2.5, "y": 0, "drill": 1.0, "size": 1.8}], "pin_map": {"CCW": "1", "WIPER": "2", "CW": "3"}}\n```'
+        with mock.patch.dict(os.environ, {"PARTS_NO_CACHE": "1"}), mock.patch("pipeline.AgentSession.say", return_value=(0, fake_pot_json)):
+            with self.assertRaises(RuntimeError) as ctx_nopdf:
+                custom_fp.hydrate_custom_parts(self.proj)
+            self.assertIn("no local datasheet PDF", str(ctx_nopdf.exception))
+        def _save_pdf_and_reply(*a, **kw):
+            (self.proj / "datasheets" / "RV09-TEST.pdf").write_bytes(b"%PDF-1.7\nreal")
+            return (0, fake_pot_json)
+        with mock.patch.dict(os.environ, {"PARTS_NO_CACHE": "1"}), mock.patch("pipeline.AgentSession.say", side_effect=_save_pdf_and_reply):
+            rep_cf = custom_fp.hydrate_custom_parts(self.proj)
+        self.assertEqual(rep_cf["custom_built"], ["RV09-TEST"])
+        pj_cf = json.loads((self.proj / "parts.json").read_text(encoding="utf-8"))
+        self.assertEqual(pj_cf["parts"]["RV09-TEST"]["datasheet"], "RV09-TEST.pdf")
+
 
 if __name__ == "__main__":
     unittest.main()
