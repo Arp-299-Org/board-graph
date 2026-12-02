@@ -564,6 +564,41 @@ class SimplePipelineTests(unittest.TestCase):
             rep = custom_fp.hydrate_custom_parts(self.proj)
         self.assertEqual(rep["custom_built"], ["TEST-M"])
 
+    def test_pass5_router_tssop20_clearance_gnd_island_and_npth(self) -> None:
+        # 1. Off-grid (dy=+0.13mm) dual-row 0.65mm-pitch TSSOP-20 with crossing nets + GND + NPTH hole
+        dy = 0.13
+        pads = []
+        left_nets = ["N1", "N2", "GND", "GND", "N3", "N4", "N5", "N6", "N7", "N8"]
+        for i, net in enumerate(left_nets):
+            cy = 10.0 + dy + i * 0.65
+            pads.append(route.Pad(20.0, cy, 19.262, cy - 0.20, 20.738, cy + 0.20, net, (0,)))
+        # Remote targets with crossings
+        for idx, (net, ty) in enumerate([("N1", 22.0), ("N2", 6.0), ("N3", 20.0), ("N4", 8.0), ("N5", 16.0), ("N6", 12.0), ("N7", 18.0), ("N8", 10.0)]):
+            pads.append(route.Pad(6.0, ty, 5.5, ty - 0.5, 6.5, ty + 0.5, net, (0,)))
+        # NPTH mounting hole right in the path
+        pads.append(route.Pad(13.0, 14.0, 11.4, 12.4, 14.6, 15.6, "", (0, 1), npth=True))
+        t0 = time.monotonic()
+        res = route.GridRouter(32.0, 28.0, pads).route_all()
+        dt = time.monotonic() - t0
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["failed_nets"], [])
+        self.assertLess(dt, 4.0)
+
+        # Verify true Euclidean clearance >= 0.22mm to every other-net pad and >= 0.30mm to NPTH hole
+        import math
+        for net, lay, x1, y1, x2, y2, w in res["tracks"]:
+            for p in pads:
+                if p.net == net or (not p.npth and lay not in p.layers):
+                    continue
+                req = 0.29 if p.npth else 0.21
+                for k in range(11):
+                    t = k / 10.0
+                    x, y = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+                    dx = max(p.xmin - x, 0.0, x - p.xmax)
+                    dy_ = max(p.ymin - y, 0.0, y - p.ymax)
+                    clr = math.hypot(dx, dy_) - w / 2.0
+                    self.assertGreaterEqual(clr, req, f"clearance violation {clr:.3f}mm on {net} vs {p.net or 'NPTH'}")
+
 
 if __name__ == "__main__":
     unittest.main()

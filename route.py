@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import array
 import collections
-import concurrent.futures
 import dataclasses
 import heapq
-import json
 import math
 import os
 import pathlib
-import shutil
 import signal
 import subprocess
 import sys
@@ -24,13 +22,13 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 import kicad_lib
 
-_POWER_NAMES = {"VCC", "VDD", "V9_IN", "VREF", "+16V", "-16V", "+15V", "-15V", "3V3", "5V", "9V", "VIN", "VBUS"}
-_DIRS = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.414), (1, -1, 1.414), (-1, 1, 1.414), (-1, -1, 1.414))
+_POWER_NAMES = frozenset({"VCC", "VDD", "V9_IN", "VREF", "+16V", "-16V", "+15V", "-15V", "3V3", "5V", "9V", "VIN", "VBUS"})
+_DIRS = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142))
 
 
 def _is_power(net: str) -> bool:
     u = net.upper().lstrip("/")
-    return u in _POWER_NAMES or u.startswith(("+", "-")) and u.endswith("V")
+    return u in _POWER_NAMES or (u.startswith(("+", "-")) and u.endswith("V"))
 
 
 @dataclasses.dataclass
@@ -43,10 +41,11 @@ class Pad:
     ymax: float
     net: str
     layers: tuple[int, ...]  # subset of (0, 1) where 0=F.Cu, 1=B.Cu
+    npth: bool = False
 
 
 class GridRouter:
-    def __init__(self, width_mm: float, height_mm: float, pads: list[Pad], *, grid_mm: float = 0.25, clearance_mm: float = 0.22, edge_mm: float = 0.60):
+    def __init__(self, width_mm: float, height_mm: float, pads: list[Pad], *, grid_mm: float = 0.125, clearance_mm: float = 0.22, edge_mm: float = 0.60):
         self.w = width_mm
         self.h = height_mm
         self.pads = pads
@@ -55,9 +54,15 @@ class GridRouter:
         self.edge = edge_mm
         self.nx = int(round(width_mm / grid_mm)) + 1
         self.ny = int(round(height_mm / grid_mm)) + 1
+        self._lsz = self.nx * self.ny
+        total = 2 * self._lsz
+        self._stamp = array.array("I", [0]) * total
+        self._g = array.array("f", [0.0]) * total
+        self._parent = array.array("i", [-1]) * total
+        self._sid = 0
         self.routed_segs: list[tuple[str, int, float, float, float, float, float]] = []
         self.routed_vias: list[tuple[str, float, float]] = []
-        self.routed_cells: dict[str, set[tuple[int, int, int]]] = {}
+        self.routed_cells: dict[str, set[int]] = {}
 
     def _gp(self, x: float, y: float) -> tuple[int, int]:
         return max(0, min(self.nx - 1, int(round(x / self.g)))), max(0, min(self.ny - 1, int(round(y / self.g))))
@@ -65,217 +70,420 @@ class GridRouter:
     def _mp(self, gx: int, gy: int) -> tuple[float, float]:
         return round(gx * self.g, 4), round(gy * self.g, 4)
 
-    def _mark_box(self, buf: bytearray, xmin: float, ymin: float, xmax: float, ymax: float, val: int = 1) -> None:
+    def _st(self, lay: int, gx: int, gy: int) -> int:
+        return (lay * self.ny + gy) * self.nx + gx
+
+    def _mark_rect_inflated(self, buf: bytearray, xmin: float, ymin: float, xmax: float, ymax: float, rad: float, val: int = 1) -> None:
         nx, ny, g = self.nx, self.ny, self.g
-        x0 = max(0, int(math.ceil((xmin - 1e-6) / g)))
-        x1 = min(nx - 1, int(math.floor((xmax + 1e-6) / g)))
-        y0 = max(0, int(math.ceil((ymin - 1e-6) / g)))
-        y1 = min(ny - 1, int(math.floor((ymax + 1e-6) / g)))
+        x0 = max(0, int(math.floor((xmin - rad) / g)))
+        x1 = min(nx - 1, int(math.ceil((xmax + rad) / g)))
+        y0 = max(0, int(math.floor((ymin - rad) / g)))
+        y1 = min(ny - 1, int(math.ceil((ymax + rad) / g)))
+        r2 = rad * rad + 1e-9
         for gy in range(y0, y1 + 1):
+            y = gy * g
+            dy = xmin - xmin  # 0.0
+            if y < ymin:
+                dy = ymin - y
+            elif y > ymax:
+                dy = y - ymax
+            dy2 = dy * dy
+            if dy2 > r2:
+                continue
             row = gy * nx
             for gx in range(x0, x1 + 1):
-                buf[row + gx] = val
+                x = gx * g
+                if x < xmin:
+                    dx = xmin - x
+                elif x > xmax:
+                    dx = x - xmax
+                else:
+                    dx = 0.0
+                if dx * dx + dy2 <= r2:
+                    buf[row + gx] = val
 
-    def _mark_seg(self, buf: bytearray, x1: float, y1: float, x2: float, y2: float, rad: float) -> None:
-        steps = max(1, int(math.ceil(math.hypot(x2 - x1, y2 - y1) / (self.g * 0.5))))
-        for i in range(steps + 1):
-            t = i / steps
-            cx, cy = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
-            self._mark_box(buf, cx - rad, cy - rad, cx + rad, cy + rad, 1)
-
-    def _build_masks(self, cur_net: str, track_w: float) -> tuple[list[bytearray], bytearray]:
+    def _mark_capsule(self, buf: bytearray, x1: float, y1: float, x2: float, y2: float, rad: float, val: int = 1) -> None:
         nx, ny, g = self.nx, self.ny, self.g
-        blocked = [bytearray(nx * ny), bytearray(nx * ny)]
-        via_blk = bytearray(nx * ny)
+        dx, dy = x2 - x1, y2 - y1
+        len2 = dx * dx + dy * dy
+        r2 = rad * rad + 1e-9
+        y0 = max(0, int(math.floor((min(y1, y2) - rad) / g)))
+        y1_i = min(ny - 1, int(math.ceil((max(y1, y2) + rad) / g)))
+        if len2 < 1e-12:
+            x0 = max(0, int(math.floor((x1 - rad) / g)))
+            x1_i = min(nx - 1, int(math.ceil((x1 + rad) / g)))
+            for gy in range(y0, y1_i + 1):
+                dd_y = (gy * g - y1) ** 2
+                if dd_y > r2:
+                    continue
+                row = gy * nx
+                for gx in range(x0, x1_i + 1):
+                    if (gx * g - x1) ** 2 + dd_y <= r2:
+                        buf[row + gx] = val
+            return
+        inv_len2 = 1.0 / len2
+        abs_dy = abs(dy)
+        x_lo_all = min(x1, x2) - rad
+        x_hi_all = max(x1, x2) + rad
+        for gy in range(y0, y1_i + 1):
+            y = gy * g
+            if abs_dy > 1e-9:
+                ta = max(0.0, min(1.0, (y - rad - y1) / dy))
+                tb = max(0.0, min(1.0, (y + rad - y1) / dy))
+                xa, xb = x1 + ta * dx, x1 + tb * dx
+                x0 = max(0, int(math.floor((min(xa, xb) - rad) / g)))
+                x1_i = min(nx - 1, int(math.ceil((max(xa, xb) + rad) / g)))
+            else:
+                x0 = max(0, int(math.floor(x_lo_all / g)))
+                x1_i = min(nx - 1, int(math.ceil(x_hi_all / g)))
+            row = gy * nx
+            py_y1 = y - y1
+            for gx in range(x0, x1_i + 1):
+                px_x1 = gx * g - x1
+                t = (px_x1 * dx + py_y1 * dy) * inv_len2
+                if t < 0.0:
+                    t = 0.0
+                elif t > 1.0:
+                    t = 1.0
+                ex = px_x1 - t * dx
+                ey = py_y1 - t * dy
+                if ex * ex + ey * ey <= r2:
+                    buf[row + gx] = val
+
+    def _mark_edges(self, bufs: tuple[bytearray, ...]) -> None:
+        nx, ny, g = self.nx, self.ny, self.g
         em = max(1, int(math.ceil(self.edge / g)))
         for gy in range(ny):
             row = gy * nx
             if gy < em or gy >= ny - em:
-                for gx in range(nx):
-                    blocked[0][row + gx] = blocked[1][row + gx] = via_blk[row + gx] = 1
+                for b in bufs:
+                    b[row : row + nx] = b"\x01" * nx
             else:
-                for gx in (*range(em), *range(nx - em, nx)):
-                    blocked[0][row + gx] = blocked[1][row + gx] = via_blk[row + gx] = 1
+                for b in bufs:
+                    b[row : row + em] = b"\x01" * em
+                    b[row + nx - em : row + nx] = b"\x01" * em
+
+    def _build_masks(self, cur_net: str, track_w: float) -> tuple[list[bytearray], bytearray]:
+        lsz = self._lsz
+        blocked = [bytearray(lsz), bytearray(lsz)]
+        via_blk = bytearray(lsz)
+        self._mark_edges((blocked[0], blocked[1], via_blk))
 
         pad_infl = self.clr + track_w / 2.0
         via_infl = self.clr + 0.35
+        npth_clr = max(self.clr, 0.30)
         for p in self.pads:
-            if p.net == cur_net:
-                self._mark_box(via_blk, p.xmin - 0.15, p.ymin - 0.15, p.xmax + 0.15, p.ymax + 0.15, 1)
-                continue
-            for lay in p.layers:
-                self._mark_box(blocked[lay], p.xmin - pad_infl, p.ymin - pad_infl, p.xmax + pad_infl, p.ymax + pad_infl, 1)
-            self._mark_box(via_blk, p.xmin - via_infl, p.ymin - via_infl, p.xmax + via_infl, p.ymax + via_infl, 1)
+            if p.npth:
+                self._mark_rect_inflated(blocked[0], p.xmin, p.ymin, p.xmax, p.ymax, npth_clr + track_w / 2.0, 1)
+                self._mark_rect_inflated(blocked[1], p.xmin, p.ymin, p.xmax, p.ymax, npth_clr + track_w / 2.0, 1)
+                self._mark_rect_inflated(via_blk, p.xmin, p.ymin, p.xmax, p.ymax, npth_clr + 0.35, 1)
+            elif p.net == cur_net:
+                self._mark_rect_inflated(via_blk, p.xmin, p.ymin, p.xmax, p.ymax, 0.35, 1)
+            else:
+                for lay in p.layers:
+                    self._mark_rect_inflated(blocked[lay], p.xmin, p.ymin, p.xmax, p.ymax, pad_infl, 1)
+                self._mark_rect_inflated(via_blk, p.xmin, p.ymin, p.xmax, p.ymax, via_infl, 1)
 
         for net, lay, x1, y1, x2, y2, w in self.routed_segs:
             if net == cur_net:
                 continue
-            self._mark_seg(blocked[lay], x1, y1, x2, y2, self.clr + (w + track_w) / 2.0)
-            self._mark_seg(via_blk, x1, y1, x2, y2, self.clr + w / 2.0 + 0.35)
+            self._mark_capsule(blocked[lay], x1, y1, x2, y2, self.clr + (w + track_w) / 2.0, 1)
+            self._mark_capsule(via_blk, x1, y1, x2, y2, self.clr + w / 2.0 + 0.35, 1)
 
         for net, vx, vy in self.routed_vias:
             if net == cur_net:
                 continue
-            r = 0.30 + self.clr + track_w / 2.0 + 0.05
-            self._mark_box(blocked[0], vx - r, vy - r, vx + r, vy + r, 1)
-            self._mark_box(blocked[1], vx - r, vy - r, vx + r, vy + r, 1)
-            rv = 0.60 + self.clr + 0.05
-            self._mark_box(via_blk, vx - rv, vy - rv, vx + rv, vy + rv, 1)
+            r = 0.30 + self.clr + track_w / 2.0
+            self._mark_capsule(blocked[0], vx, vy, vx, vy, r, 1)
+            self._mark_capsule(blocked[1], vx, vy, vx, vy, r, 1)
+            self._mark_capsule(via_blk, vx, vy, vx, vy, 0.60 + self.clr, 1)
 
-        # Unblock cur_net's own pad copper so fine-pitch pads (SOIC-8/TSSOP-20) can always exit cleanly
-        for p in self.pads:
-            if p.net == cur_net:
-                gx, gy = self._gp(p.x, p.y)
-                for lay in p.layers:
-                    self._mark_box(blocked[lay], p.xmin, p.ymin, p.xmax, p.ymax, 0)
-                    blocked[lay][gy * nx + gx] = 0
         return blocked, via_blk
 
-    def _astar(self, starts: list[tuple[int, int, int]], goals: set[tuple[int, int, int]], blocked: list[bytearray], via_blk: bytearray) -> list[tuple[int, int, int]] | None:
-        nx, ny = self.nx, self.ny
-        goal_xy = [(gx, gy) for _, gx, gy in goals]
+    def _is_trapped(self, seeds: list[int], goal_set: set[int], blocked: list[bytearray], via_blk: bytearray, limit: int = 48) -> bool:
+        nx, ny, lsz = self.nx, self.ny, self._lsz
+        seen = set(seeds)
+        q = collections.deque(seeds)
+        while q and len(seen) < limit:
+            st = q.popleft()
+            if st in goal_set:
+                return False
+            lay, rem = divmod(st, lsz)
+            gy, gx = divmod(rem, nx)
+            blk_l = blocked[lay]
+            for dx, dy, _ in _DIRS[:4]:
+                nx_, ny_ = gx + dx, gy + dy
+                if 0 <= nx_ < nx and 0 <= ny_ < ny:
+                    nidx = ny_ * nx + nx_
+                    nst = lay * lsz + nidx
+                    if nst not in seen and (blk_l[nidx] == 0 or nst in goal_set):
+                        seen.add(nst)
+                        q.append(nst)
+            olay = 1 - lay
+            nst = olay * lsz + rem
+            if nst not in seen and via_blk[rem] == 0 and (blocked[olay][rem] == 0 or nst in goal_set):
+                seen.add(nst)
+                q.append(nst)
+        return len(seen) < limit
 
-        def h(gx: int, gy: int) -> float:
-            best = 1e9
-            for tx, ty in goal_xy:
-                dx, dy = abs(gx - tx), abs(gy - ty)
-                d = max(dx, dy) + 0.414 * min(dx, dy)
-                if d < best:
-                    best = d
-            return best
+    def _astar(
+        self,
+        starts: list[int],
+        goals: set[int],
+        blocked: list[bytearray],
+        via_blk: bytearray,
+        cancel: threading.Event | None = None,
+    ) -> list[int] | None:
+        nx, ny, lsz = self.nx, self.ny, self._lsz
+        if self._is_trapped(starts, goals, blocked, via_blk):
+            return None
+        if len(goals) <= 4 and self._is_trapped(list(goals), set(starts), blocked, via_blk):
+            return None
 
-        pq: list[tuple[float, float, int, int, int, int]] = []
-        g_cost: dict[tuple[int, int, int], float] = {}
-        parent: dict[tuple[int, int, int], tuple[int, int, int] | None] = {}
-        for s in starts:
-            g_cost[s] = 0.0
-            parent[s] = None
-            heapq.heappush(pq, (h(s[1], s[2]), 0.0, s[0], s[1], s[2], -1))
+        gxmin, gxmax, gymin, gymax = nx, -1, ny, -1
+        for st in goals:
+            rem = st % lsz
+            gy, gx = divmod(rem, nx)
+            if gx < gxmin:
+                gxmin = gx
+            if gx > gxmax:
+                gxmax = gx
+            if gy < gymin:
+                gymin = gy
+            if gy > gymax:
+                gymax = gy
 
+        self._sid += 1
+        if self._sid >= 0x7FFFFFF0:
+            self._stamp = array.array("I", [0]) * (2 * lsz)
+            self._sid = 1
+        sid = self._sid
+        stamp, g_arr, parent = self._stamp, self._g, self._parent
+
+        pq: list[tuple[float, float, int, int]] = []
+        for st in starts:
+            stamp[st] = sid
+            g_arr[st] = 0.0
+            parent[st] = -1
+            rem = st % lsz
+            gy, gx = divmod(rem, nx)
+            dx = gxmin - gx if gx < gxmin else (gx - gxmax if gx > gxmax else 0)
+            dy = gymin - gy if gy < gymin else (gy - gymax if gy > gymax else 0)
+            h0 = dx + dy - 0.5858 * (dx if dx < dy else dy)
+            heapq.heappush(pq, (h0, 0.0, st, -1))
+
+        pops = 0
         while pq:
-            _, cost, lay, gx, gy, pdir = heapq.heappop(pq)
-            st = (lay, gx, gy)
-            if cost > g_cost.get(st, 1e9) + 1e-6:
+            if cancel and (pops & 1023) == 0 and cancel.is_set():
+                return None
+            pops += 1
+            _, neg_cost, st, pdir = heapq.heappop(pq)
+            cost = -neg_cost
+            if stamp[st] == sid and cost > g_arr[st] + 1e-5:
                 continue
             if st in goals:
                 path = []
-                cur: tuple[int, int, int] | None = st
-                while cur is not None:
+                cur = st
+                while cur != -1:
                     path.append(cur)
                     cur = parent[cur]
-                return path[::-1]
+                path.reverse()
+                return path
 
-            lw = 1.0 if lay == 0 else 2.5
+            lay, rem = divmod(st, lsz)
+            gy, gx = divmod(rem, nx)
+            lw = 1.0 if lay == 0 else 1.25
             blk_l = blocked[lay]
+            base = lay * lsz
             for di, (dx, dy, sc) in enumerate(_DIRS):
                 nx_, ny_ = gx + dx, gy + dy
                 if nx_ < 0 or nx_ >= nx or ny_ < 0 or ny_ >= ny:
                     continue
                 nidx = ny_ * nx + nx_
-                nst = (lay, nx_, ny_)
+                nst = base + nidx
                 if blk_l[nidx] and nst not in goals:
                     continue
                 if dx and dy and (blk_l[gy * nx + nx_] or blk_l[ny_ * nx + gx]):
                     continue
                 nc = cost + sc * lw + (0.3 if pdir != -1 and pdir != di else 0.0)
-                if nc < g_cost.get(nst, 1e9):
-                    g_cost[nst] = nc
+                if stamp[nst] != sid or nc < g_arr[nst]:
+                    stamp[nst] = sid
+                    g_arr[nst] = nc
                     parent[nst] = st
-                    heapq.heappush(pq, (nc + h(nx_, ny_), nc, lay, nx_, ny_, di))
+                    hdx = gxmin - nx_ if nx_ < gxmin else (nx_ - gxmax if nx_ > gxmax else 0)
+                    hdy = gymin - ny_ if ny_ < gymin else (ny_ - gymax if ny_ > gymax else 0)
+                    h = hdx + hdy - 0.5858 * (hdx if hdx < hdy else hdy)
+                    heapq.heappush(pq, (nc + h, -nc, nst, di))
 
             # Layer switch via
-            idx = gy * nx + gx
             olay = 1 - lay
-            nst = (olay, gx, gy)
-            if via_blk[idx] == 0 and (blocked[olay][idx] == 0 or nst in goals):
-                nc = cost + 14.0
-                if nc < g_cost.get(nst, 1e9):
-                    g_cost[nst] = nc
+            nst = olay * lsz + rem
+            if via_blk[rem] == 0 and (blocked[olay][rem] == 0 or nst in goals):
+                nc = cost + 12.0
+                if stamp[nst] != sid or nc < g_arr[nst]:
+                    stamp[nst] = sid
+                    g_arr[nst] = nc
                     parent[nst] = st
-                    heapq.heappush(pq, (nc + h(gx, gy), nc, olay, gx, gy, -1))
+                    hdx = gxmin - gx if gx < gxmin else (gx - gxmax if gx > gxmax else 0)
+                    hdy = gymin - gy if gy < gymin else (gy - gymax if gy > gymax else 0)
+                    h = hdx + hdy - 0.5858 * (hdx if hdx < hdy else hdy)
+                    heapq.heappush(pq, (nc + h, -nc, nst, -1))
         return None
 
-    def _commit_path(self, net: str, track_w: float, path: list[tuple[int, int, int]], start_xy: tuple[float, float] | None, end_xy: tuple[float, float] | None) -> None:
+    def _commit_path(self, net: str, track_w: float, path: list[int], start_xy: tuple[float, float] | None, end_xy: tuple[float, float] | None) -> None:
+        nx, lsz = self.nx, self._lsz
         cells = self.routed_cells.setdefault(net, set())
-        for st in path:
-            cells.add(st)
-        # Collapse collinear runs on each layer
+        cells.update(path)
         segs: list[tuple[int, float, float, float, float]] = []
         vias: list[tuple[float, float]] = []
         i = 0
         while i < len(path):
-            lay = path[i][0]
+            lay = path[i] // lsz
             j = i
-            while j + 1 < len(path) and path[j + 1][0] == lay:
+            while j + 1 < len(path) and (path[j + 1] // lsz) == lay:
                 j += 1
-            pts = [self._mp(path[k][1], path[k][2]) for k in range(i, j + 1)]
+            pts = [self._mp((path[k] % lsz) % nx, (path[k] % lsz) // nx) for k in range(i, j + 1)]
             if i == 0 and start_xy and math.hypot(pts[0][0] - start_xy[0], pts[0][1] - start_xy[1]) > 1e-3:
                 pts.insert(0, start_xy)
             if j == len(path) - 1 and end_xy and math.hypot(pts[-1][0] - end_xy[0], pts[-1][1] - end_xy[1]) > 1e-3:
                 pts.append(end_xy)
-            # Simplify collinear points
             simp = [pts[0]]
             for p in pts[1:]:
                 if math.hypot(p[0] - simp[-1][0], p[1] - simp[-1][1]) < 1e-4:
                     continue
                 if len(simp) >= 2:
                     a, b = simp[-2], simp[-1]
-                    if abs((b[0] - a[0]) * (p[1] - b[1]) - (b[1] - a[1]) * (p[0] - b[0])) < 1e-4:
-                        simp[-1] = p
-                        continue
+                    abx, aby = b[0] - a[0], b[1] - a[1]
+                    bpx, bpy = p[0] - b[0], p[1] - b[1]
+                    ab_len = math.hypot(abx, aby)
+                    if ab_len > 1e-9 and (abx * bpx + aby * bpy) > 0.0:
+                        perp = abs(abx * bpy - aby * bpx) / ab_len
+                        if perp < 1e-4:
+                            simp[-1] = p
+                            continue
                 simp.append(p)
             for a, b in zip(simp, simp[1:]):
                 segs.append((lay, a[0], a[1], b[0], b[1]))
             if j + 1 < len(path):
-                vias.append(self._mp(path[j][1], path[j][2]))
+                rem = path[j] % lsz
+                vias.append(self._mp(rem % nx, rem // nx))
             i = j + 1
         for lay, x1, y1, x2, y2 in segs:
             self.routed_segs.append((net, lay, x1, y1, x2, y2, track_w))
         for vx, vy in vias:
             self.routed_vias.append((net, vx, vy))
 
-    def _escape_smd_gnd(self, pad: Pad, blocked: list[bytearray], via_blk: bytearray, gnd_escaped: set[tuple[int, int]]) -> bool:
+    def _escape_smd_gnd(self, gnd_net: str, pad: Pad, blocked: list[bytearray], via_blk: bytearray, gnd_escaped: set[tuple[int, int]]) -> bool:
         nx, ny = self.nx, self.ny
         sx, sy = self._gp(pad.x, pad.y)
-        q: collections.deque[tuple[int, int, int]] = collections.deque([(sx, sy, 0)])
+        # Compute outward unit vector away from nearby non-self pads (so vias fan OUTWARD, never under ICs!)
+        near = [(p.x, p.y) for p in self.pads if p is not pad and math.hypot(p.x - pad.x, p.y - pad.y) <= 6.0]
+        if near:
+            cx = sum(p[0] for p in near) / len(near)
+            cy = sum(p[1] for p in near) / len(near)
+            vx, vy = pad.x - cx, pad.y - cy
+            vl = math.hypot(vx, vy)
+            ox, oy = (vx / vl, vy / vl) if vl > 1e-6 else (0.0, 0.0)
+        else:
+            ox, oy = 0.0, 0.0
+
+        pq: list[tuple[float, int, int, int]] = [(0.0, 0, sx, sy)]
         prev: dict[tuple[int, int], tuple[int, int] | None] = {(sx, sy): None}
-        while q:
-            gx, gy, dist = q.popleft()
+        while pq:
+            _, dist, gx, gy = heapq.heappop(pq)
             idx = gy * nx + gx
-            hit_existing = dist > 0 and (gx, gy) in gnd_escaped
+            hit_existing = 0 < dist <= 6 and (gx, gy) in gnd_escaped
             hit_via = dist > 0 and via_blk[idx] == 0 and blocked[1][idx] == 0
             if hit_existing or hit_via:
-                path: list[tuple[int, int, int]] = []
+                path: list[int] = []
                 cur: tuple[int, int] | None = (gx, gy)
                 while cur is not None:
-                    path.append((0, cur[0], cur[1]))
+                    path.append(self._st(0, cur[0], cur[1]))
                     gnd_escaped.add(cur)
                     cur = prev[cur]
                 path.reverse()
-                self._commit_path("GND", 0.20, path, (pad.x, pad.y), None)
+                self._commit_path(gnd_net, 0.20, path, (pad.x, pad.y), None)
                 if hit_via and not hit_existing:
-                    vx, vy = self._mp(gx, gy)
-                    self.routed_vias.append(("GND", vx, vy))
+                    mx, my = self._mp(gx, gy)
+                    self.routed_vias.append((gnd_net, mx, my))
                 return True
-            if dist >= 24:
+            if dist >= 32:
                 continue
             for dx, dy, _ in _DIRS[:4]:
                 nx_, ny_ = gx + dx, gy + dy
                 if 0 <= nx_ < nx and 0 <= ny_ < ny and (nx_, ny_) not in prev and blocked[0][ny_ * nx + nx_] == 0:
                     prev[(nx_, ny_)] = (gx, gy)
-                    q.append((nx_, ny_, dist + 1))
+                    nd = dist + 1
+                    score = nd - 0.5 * ((nx_ - sx) * ox + (ny_ - sy) * oy)
+                    heapq.heappush(pq, (score, nd, nx_, ny_))
         return False
 
-    def _route_net(self, net: str, net_pads: list[Pad]) -> bool:
-        fine = any(min(p.xmax - p.xmin, p.ymax - p.ymin) <= 0.50 for p in net_pads)
+    def _verify_gnd_pour(self, gnd_net: str, gnd_pads: list[Pad], cancel: threading.Event | None) -> bool:
+        """Verify all B.Cu GND anchors (THT pads + GND vias) share one B.Cu pour component; bridge any split island."""
+        nx, ny, lsz = self.nx, self.ny, self._lsz
+        anchors: list[tuple[int, int]] = [self._gp(p.x, p.y) for p in gnd_pads if 1 in p.layers]
+        anchors += [self._gp(vx, vy) for net, vx, vy in self.routed_vias if net == gnd_net]
+        if len(anchors) <= 1:
+            return True
+
+        pour_blk = bytearray(lsz)
+        self._mark_edges((pour_blk,))
+        for p in self.pads:
+            if p.npth:
+                self._mark_rect_inflated(pour_blk, p.xmin, p.ymin, p.xmax, p.ymax, 0.42, 1)
+            elif p.net != gnd_net and 1 in p.layers:
+                self._mark_rect_inflated(pour_blk, p.xmin, p.ymin, p.xmax, p.ymax, 0.38, 1)
+        for net, lay, x1, y1, x2, y2, w in self.routed_segs:
+            if net != gnd_net and lay == 1:
+                self._mark_capsule(pour_blk, x1, y1, x2, y2, w / 2.0 + 0.38, 1)
+        for net, vx, vy in self.routed_vias:
+            if net != gnd_net:
+                self._mark_capsule(pour_blk, vx, vy, vx, vy, 0.68, 1)
+        for gx, gy in anchors:
+            pour_blk[gy * nx + gx] = 0
+
+        # BFS from anchor[0] across B.Cu pour
+        visited = bytearray(lsz)
+        q = collections.deque([anchors[0]])
+        visited[anchors[0][1] * nx + anchors[0][0]] = 1
+        while q:
+            gx, gy = q.popleft()
+            for dx, dy, _ in _DIRS[:4]:
+                nx_, ny_ = gx + dx, gy + dy
+                if 0 <= nx_ < nx and 0 <= ny_ < ny:
+                    idx = ny_ * nx + nx_
+                    if not visited[idx] and not pour_blk[idx]:
+                        visited[idx] = 1
+                        q.append((nx_, ny_))
+
+        disconnected = [(gx, gy) for gx, gy in anchors if not visited[gy * nx + gx]]
+        if not disconnected:
+            return True
+        main_goals = {self._st(1, gx, gy) for gx, gy in anchors if visited[gy * nx + gx]}
+        blocked, via_blk = self._build_masks(gnd_net, 0.25)
+        for gx, gy in disconnected:
+            if cancel and cancel.is_set():
+                return False
+            path = self._astar([self._st(1, gx, gy)], main_goals, blocked, via_blk, cancel=cancel)
+            if not path:
+                return False
+            self._commit_path(gnd_net, 0.25, path, None, None)
+            main_goals.add(self._st(1, gx, gy))
+            blocked, via_blk = self._build_masks(gnd_net, 0.25)
+        return True
+
+    def _route_net(self, net: str, net_pads: list[Pad], cancel: threading.Event | None = None) -> bool:
+        fine = any(min(p.xmax - p.xmin, p.ymax - p.ymin) <= 0.55 for p in net_pads)
         tw = 0.40 if (_is_power(net) and not fine) else 0.20
         blocked, via_blk = self._build_masks(net, tw)
-        connected = [net_pads[0]]
-        remaining = list(net_pads[1:])
-        tree_cells: set[tuple[int, int, int]] = {(lay, *self._gp(net_pads[0].x, net_pads[0].y)) for lay in net_pads[0].layers}
+
+        # Start MST from the most open (widest) pad so fine-pitch pins always search OUTWARD as target
+        ordered = sorted(net_pads, key=lambda p: -min(p.xmax - p.xmin, p.ymax - p.ymin))
+        connected = [ordered[0]]
+        remaining = list(ordered[1:])
+        tree_cells: set[int] = {self._st(lay, *self._gp(ordered[0].x, ordered[0].y)) for lay in ordered[0].layers}
 
         while remaining:
-            # Pick closest remaining pad to already-connected pads (Prim's MST)
             best_i, best_d = 0, 1e9
             for i, p in enumerate(remaining):
                 d = min(math.hypot(p.x - c.x, p.y - c.y) for c in connected)
@@ -283,13 +491,17 @@ class GridRouter:
                     best_i, best_d = i, d
             target = remaining.pop(best_i)
             tgx, tgy = self._gp(target.x, target.y)
-            starts = [(lay, tgx, tgy) for lay in target.layers]
-            path = self._astar(starts, tree_cells, blocked, via_blk)
+            starts = [self._st(lay, tgx, tgy) for lay in target.layers]
+            path = self._astar(starts, tree_cells, blocked, via_blk, cancel=cancel)
             if not path:
                 return False
-            # Determine if goal endpoint is an exact pad center
             end_st = path[-1]
-            end_xy = next(((c.x, c.y) for c in connected if (end_st[1], end_st[2]) == self._gp(c.x, c.y) and end_st[0] in c.layers), None)
+            end_lay, rem = divmod(end_st, self._lsz)
+            ex, ey = self._mp(rem % self.nx, rem // self.nx)
+            end_xy = next(
+                ((c.x, c.y) for c in connected if end_lay in c.layers and c.xmin - self.g <= ex <= c.xmax + self.g and c.ymin - self.g <= ey <= c.ymax + self.g),
+                None,
+            )
             self._commit_path(net, tw, path, (target.x, target.y), end_xy)
             tree_cells.update(path)
             connected.append(target)
@@ -297,42 +509,77 @@ class GridRouter:
 
     def route_all(self, cancel: threading.Event | None = None) -> dict:
         by_net: dict[str, list[Pad]] = {}
+        gnd_net: str | None = None
         for p in self.pads:
-            if p.net:
+            if p.net and not p.npth:
                 by_net.setdefault(p.net, []).append(p)
-        sig_nets = [n for n, ps in by_net.items() if n != "GND" and len(ps) >= 2]
-        sig_nets.sort(key=lambda n: (max(p.x for p in by_net[n]) - min(p.x for p in by_net[n])) + (max(p.y for p in by_net[n]) - min(p.y for p in by_net[n])))
+                if kicad_lib.is_gnd(p.net) and gnd_net is None:
+                    gnd_net = p.net
 
-        has_gnd = "GND" in by_net and len(by_net["GND"]) > 0
-        order = list(sig_nets)
+        def _bbox_hp(n: str) -> float:
+            ps = by_net[n]
+            return (max(p.x for p in ps) - min(p.x for p in ps)) + (max(p.y for p in ps) - min(p.y for p in ps))
+
+        sig_nets = [n for n, ps in by_net.items() if n != gnd_net and len(ps) >= 2]
+        def _net_prio(n: str) -> tuple:
+            ps = by_net[n]
+            is_fine = any(min(p.xmax - p.xmin, p.ymax - p.ymin) <= 0.55 for p in ps)
+            is_sprawl_pwr = _is_power(n) and len(ps) > 2
+            grp = 0 if (is_fine and not is_sprawl_pwr) else (2 if is_sprawl_pwr else 1)
+            return (grp, _bbox_hp(n), n)
+
+        order = sorted(sig_nets, key=_net_prio)
+        has_gnd = gnd_net is not None and len(by_net[gnd_net]) > 0
         failed: list[str] = []
-        for _attempt in range(3):
+
+        for attempt in range(4):
             self.routed_segs.clear()
             self.routed_vias.clear()
             self.routed_cells.clear()
             failed = []
-            # Escape SMD GND pads FIRST while F.Cu/B.Cu are open so signals route around them cleanly
-            if has_gnd:
-                gnd_escaped = {self._gp(p.x, p.y) for p in by_net["GND"] if 1 in p.layers}
-                blocked, via_blk = self._build_masks("GND", 0.20)
-                for p in by_net["GND"]:
+            gnd_first = (attempt % 2 == 1)
+
+            def _do_gnd_escape() -> bool:
+                assert gnd_net is not None
+                gnd_escaped = {self._gp(p.x, p.y) for p in by_net[gnd_net] if 1 in p.layers}
+                blocked, via_blk = self._build_masks(gnd_net, 0.20)
+                for p in by_net[gnd_net]:
                     if cancel and cancel.is_set():
-                        return {"ok": False, "cancelled": True, "failed_nets": ["GND"], "tracks": [], "vias": [], "has_gnd_zone": False}
+                        return False
                     if 1 not in p.layers:
-                        if not self._escape_smd_gnd(p, blocked, via_blk, gnd_escaped):
-                            failed.append("GND")
-                            break
-                        blocked, via_blk = self._build_masks("GND", 0.20)
+                        if not self._escape_smd_gnd(gnd_net, p, blocked, via_blk, gnd_escaped):
+                            failed.append(gnd_net)
+                            return False
+                        blocked, via_blk = self._build_masks(gnd_net, 0.20)
+                return True
+
+            if has_gnd and gnd_first:
+                _do_gnd_escape()
+                if cancel and cancel.is_set():
+                    return {"ok": False, "cancelled": True, "failed_nets": [gnd_net], "tracks": [], "vias": [], "has_gnd_zone": False, "gnd_net": gnd_net}
+
             for net in order:
                 if cancel and cancel.is_set():
-                    return {"ok": False, "cancelled": True, "failed_nets": order, "tracks": [], "vias": [], "has_gnd_zone": False}
-                if not self._route_net(net, by_net[net]):
+                    return {"ok": False, "cancelled": True, "failed_nets": order, "tracks": [], "vias": [], "has_gnd_zone": False, "gnd_net": gnd_net}
+                if not self._route_net(net, by_net[net], cancel=cancel):
                     failed.append(net)
+
+            if has_gnd and not gnd_first and not failed:
+                _do_gnd_escape()
+                if cancel and cancel.is_set():
+                    return {"ok": False, "cancelled": True, "failed_nets": [gnd_net], "tracks": [], "vias": [], "has_gnd_zone": False, "gnd_net": gnd_net}
+
+            if has_gnd and not failed:
+                assert gnd_net is not None
+                if not self._verify_gnd_pour(gnd_net, by_net[gnd_net], cancel=cancel):
+                    failed.append(gnd_net)
+
             if not failed:
                 break
-            order = [n for n in failed if n != "GND"] + [n for n in order if n not in failed]
+            failed_sigs = [n for n in failed if n != gnd_net]
+            order = failed_sigs + [n for n in order if n not in failed_sigs]
 
-        return {"ok": len(failed) == 0, "failed_nets": failed, "tracks": self.routed_segs, "vias": self.routed_vias, "has_gnd_zone": has_gnd}
+        return {"ok": len(failed) == 0, "failed_nets": failed, "tracks": self.routed_segs, "vias": self.routed_vias, "has_gnd_zone": has_gnd, "gnd_net": gnd_net or "GND"}
 
 
 def _find_ipc_python() -> str | None:
@@ -344,19 +591,25 @@ def _find_ipc_python() -> str | None:
 
 def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading.Event | None = None) -> dict:
     from kipy import KiCad
-    from kipy.board_types import BoardLayer, Track, Via, Zone
+    from kipy.board_types import BoardLayer, PadType, Track, Via, Zone
     from kipy.geometry import PolyLineNode, PolygonWithHoles, Vector2
     from kipy.util import from_mm, to_mm
 
-    cli = os.environ.get("KICAD_CLI") or shutil.which("kicad-cli-nightly") or shutil.which("kicad-cli") or "kicad-cli-nightly"
+    cli = kicad_lib.kicad_cli()
     sock = pathlib.Path(tempfile.gettempdir()) / f"route-{os.getpid()}-{int(time.time() * 1000)}.sock"
+    err_log = pathlib.Path(tempfile.gettempdir()) / f"route-{os.getpid()}-stderr.log"
     sock.unlink(missing_ok=True)
-    proc = subprocess.Popen([cli, "api-server", "--socket", str(sock), str(pcb_path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    err_fh = err_log.open("w+", encoding="utf-8")
+    proc = subprocess.Popen([cli, "api-server", "--socket", str(sock), str(pcb_path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_fh, start_new_session=True)
+    if cancel is not None and hasattr(cancel, "track"):
+        cancel.track(proc)
     t0 = time.monotonic()
     try:
         board = None
         for _ in range(50):
-            time.sleep(0.3)
+            if cancel and cancel.is_set():
+                return {"ok": False, "cancelled": True, "failed_nets": [], "unconnected": -1, "errors": ["cancelled"], "tracks": 0, "vias": 0, "det_route_sec": round(time.monotonic() - t0, 3), "det_drc_sec": 0.0, "det_render_sec": 0.0}
+            time.sleep(0.25)
             if proc.poll() is not None:
                 break
             try:
@@ -365,71 +618,79 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
             except Exception:
                 continue
         if board is None:
-            raise RuntimeError(f"kicad-cli api-server did not answer for {pcb_path}")
+            err_fh.flush()
+            stderr_txt = err_log.read_text(encoding="utf-8", errors="replace")[-300:].strip()
+            raise RuntimeError(f"kicad-cli api-server did not answer for {pcb_path}: {stderr_txt}")
 
-        # Determine board dimensions from Edge.Cuts shapes
+        # Determine exact board bounds strictly from Edge.Cuts shapes (normalized to origin 0,0)
+        all_shapes = list(board.get_shapes())
+        edge_shapes = [s for s in all_shapes if getattr(s, "layer", None) == BoardLayer.BL_Edge_Cuts] or all_shapes
         xs, ys = [], []
-        for s in board.get_shapes():
+        for s in edge_shapes:
             bb = board.get_item_bounding_box(s)
             xs += [to_mm(bb.pos.x), to_mm(bb.pos.x + bb.size.x)]
             ys += [to_mm(bb.pos.y), to_mm(bb.pos.y + bb.size.y)]
-        W, H = (max(xs), max(ys)) if xs else (100.0, 80.0)
+        ox, oy = (min(xs), min(ys)) if xs else (0.0, 0.0)
+        W, H = (max(xs) - ox, max(ys) - oy) if xs else (100.0, 80.0)
 
         net_objs = {n.name: n for n in board.get_nets()}
         pads: list[Pad] = []
         for p in board.get_pads():
             bb = board.get_item_bounding_box(p)
-            lays = []
-            ps_lays = set(p.padstack.layers)
-            if BoardLayer.BL_F_Cu in ps_lays:
-                lays.append(0)
-            if BoardLayer.BL_B_Cu in ps_lays:
-                lays.append(1)
-            if not lays:
-                lays = [0, 1]
+            is_npth = getattr(p, "pad_type", None) == PadType.PT_NPTH
+            if is_npth:
+                lays: tuple[int, ...] = (0, 1)
+                pnet = ""
+            else:
+                ps_lays = set(p.padstack.layers)
+                ll = ([0] if BoardLayer.BL_F_Cu in ps_lays else []) + ([1] if BoardLayer.BL_B_Cu in ps_lays else [])
+                lays = tuple(ll) if ll else (0, 1)
+                pnet = p.net.name if p.net else ""
             pads.append(Pad(
-                x=to_mm(p.position.x), y=to_mm(p.position.y),
-                xmin=to_mm(bb.pos.x), ymin=to_mm(bb.pos.y),
-                xmax=to_mm(bb.pos.x + bb.size.x), ymax=to_mm(bb.pos.y + bb.size.y),
-                net=p.net.name if p.net else "", layers=tuple(lays),
+                x=to_mm(p.position.x) - ox, y=to_mm(p.position.y) - oy,
+                xmin=to_mm(bb.pos.x) - ox, ymin=to_mm(bb.pos.y) - oy,
+                xmax=to_mm(bb.pos.x + bb.size.x) - ox, ymax=to_mm(bb.pos.y + bb.size.y) - oy,
+                net=pnet, layers=lays, npth=is_npth,
             ))
 
         res = GridRouter(W, H, pads).route_all(cancel=cancel)
         if not res["ok"]:
-            return {"ok": False, "failed_nets": res["failed_nets"], "unconnected": -1, "errors": [f"unrouted: {res['failed_nets']}"], "tracks": 0, "vias": 0, "det_route_sec": round(time.monotonic() - t0, 3), "det_drc_sec": 0.0, "det_render_sec": 0.0}
+            return {"ok": False, "cancelled": res.get("cancelled", False), "failed_nets": res["failed_nets"], "unconnected": -1, "errors": [f"unrouted: {res['failed_nets']}"], "tracks": 0, "vias": 0, "det_route_sec": round(time.monotonic() - t0, 3), "det_drc_sec": 0.0, "det_render_sec": 0.0}
 
-        # Clear old copper & commit new tracks, vias, and B.Cu GND zone
         old_items = list(board.get_tracks()) + list(board.get_vias()) + list(board.get_zones())
         commit = board.begin_commit()
         if old_items:
             board.remove_items(old_items)
         new_items = []
         for net, lay, x1, y1, x2, y2, w in res["tracks"]:
+            if net not in net_objs:
+                raise RuntimeError(f"routed track net {net!r} missing from board nets")
             tr = Track()
-            tr.start = Vector2.from_xy(from_mm(x1), from_mm(y1))
-            tr.end = Vector2.from_xy(from_mm(x2), from_mm(y2))
+            tr.start = Vector2.from_xy(from_mm(x1 + ox), from_mm(y1 + oy))
+            tr.end = Vector2.from_xy(from_mm(x2 + ox), from_mm(y2 + oy))
             tr.width = from_mm(w)
             tr.layer = BoardLayer.BL_F_Cu if lay == 0 else BoardLayer.BL_B_Cu
-            if net in net_objs:
-                tr.net = net_objs[net]
+            tr.net = net_objs[net]
             new_items.append(tr)
         for net, vx, vy in res["vias"]:
+            if net not in net_objs:
+                raise RuntimeError(f"routed via net {net!r} missing from board nets")
             v = Via()
-            v.position = Vector2.from_xy(from_mm(vx), from_mm(vy))
+            v.position = Vector2.from_xy(from_mm(vx + ox), from_mm(vy + oy))
             v.diameter = from_mm(0.60)
             v.drill_diameter = from_mm(0.30)
-            if net in net_objs:
-                v.net = net_objs[net]
+            v.net = net_objs[net]
             new_items.append(v)
-        if res["has_gnd_zone"] and "GND" in net_objs:
+        gnd_net = res.get("gnd_net") or "GND"
+        if res["has_gnd_zone"] and gnd_net in net_objs:
             z = Zone()
             z.layers = [BoardLayer.BL_B_Cu]
-            z.net = net_objs["GND"]
+            z.net = net_objs[gnd_net]
             z.clearance = from_mm(0.25)
             z.min_thickness = from_mm(0.25)
             poly = PolygonWithHoles()
             for cx, cy in ((0.5, 0.5), (W - 0.5, 0.5), (W - 0.5, H - 0.5), (0.5, H - 0.5)):
-                poly.outline.append(PolyLineNode.from_xy(from_mm(cx), from_mm(cy)))
+                poly.outline.append(PolyLineNode.from_xy(from_mm(cx + ox), from_mm(cy + oy)))
             poly.outline.closed = True
             z.outline = poly
             new_items.append(z)
@@ -444,47 +705,37 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
                 os.killpg(proc.pid, signal.SIGTERM)
             else:
                 proc.terminate()
-            proc.wait(timeout=10)
+            proc.wait(timeout=5)
         except Exception:
-            proc.kill()
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        err_fh.close()
+        err_log.unlink(missing_ok=True)
         sock.unlink(missing_ok=True)
 
-    # Run KiCad 11 DRC with --refill-zones
     out_dir = pcb_path.parent / "renders"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    drc_path = out_dir / "drc_routed.json"
-    t1 = time.monotonic()
-    drc_run = subprocess.run([cli, "pcb", "drc", "--format", "json", "--severity-all", "--refill-zones", "--output", str(drc_path), str(pcb_path)], capture_output=True, text=True, timeout=60)
-    det_drc = round(time.monotonic() - t1, 3)
-    drc = json.loads(drc_path.read_text(encoding="utf-8")) if drc_path.is_file() else {}
-    unconn = len(drc.get("unconnected_items") or [])
-    errs = [f"{v.get('type')}: {v.get('description')}" for v in (drc.get("violations") or []) if v.get("severity") == "error"]
-    if drc_run.returncode != 0 and not drc_path.is_file():
-        errs.append(f"drc failed: {drc_run.stderr[-200:].strip()}")
-
+    drc = kicad_lib.run_drc(pcb_path, out_dir / "drc_routed.json", refill_zones=True, allow_unconnected=False)
+    errs = list(drc["errors"])
     det_render = 0.0
     if render:
-        m_dir = kicad_lib.index().model_dir
-        dvar = ["-D", f"KICAD10_3DMODEL_DIR={m_dir}"] if m_dir else []
-        jobs = [
-            [cli, "pcb", "render", "--side", "top", "--quality", "basic", "--background", "opaque", *dvar, "-o", str(out_dir / "routed_3d_top.png"), str(pcb_path)],
-            [cli, "pcb", "render", "--side", "bottom", "--quality", "basic", "--background", "opaque", *dvar, "-o", str(out_dir / "routed_3d_bottom.png"), str(pcb_path)],
-            [cli, "pcb", "export", "svg", "--layers", "F.Cu,B.Cu,Edge.Cuts", "-o", str(out_dir / "routed_copper.svg"), str(pcb_path)],
-        ]
-        t2 = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            [pool.submit(subprocess.run, cmd, capture_output=True, text=True, timeout=60).result() for cmd in jobs]
-        det_render = round(time.monotonic() - t2, 3)
+        _, r_errs, det_render = kicad_lib.render_views(pcb_path, out_dir, prefix="routed_", include_iso=False, svg_layers="F.Cu,B.Cu,Edge.Cuts")
+        errs += r_errs
 
     return {
-        "ok": unconn == 0 and len(errs) == 0,
+        "ok": drc["unconnected"] == 0 and len(errs) == 0,
         "failed_nets": [],
-        "unconnected": unconn,
+        "unconnected": drc["unconnected"],
         "errors": errs,
         "tracks": len(res["tracks"]),
         "vias": len(res["vias"]),
         "det_route_sec": det_route,
-        "det_drc_sec": det_drc,
+        "det_drc_sec": drc["det_drc_sec"],
         "det_render_sec": det_render,
     }
 
