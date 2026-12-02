@@ -148,12 +148,16 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     else:
         st_sim = {"state": "fail", "detail": "; ".join(sr.get("fails") or ["failed"])[:80]}
 
-    # PCB node
+    # PCB & Route nodes (post-route DRC also validates PCB if newer than pre-route DRC)
     drc_pre = _drc_summary(drc_pre_p)
+    drc_rt = _drc_summary(drc_rt_p)
+    rt_fresh = bool(drc_rt and _mtime(drc_rt_p) + 0.05 >= mt_pcb)
     if not pcb_p:
         st_pcb = {"state": "missing", "detail": "no .kicad_pcb"}
     elif mt_pcb + 0.05 < max(mt_cj, mt_pj):
         st_pcb = {"state": "stale", "detail": "older than circuit/parts"}
+    elif rt_fresh and not drc_rt["errors"]:
+        st_pcb = {"state": "verified", "detail": f"0 err ({drc_rt['warnings']} warn)"}
     elif not drc_pre:
         st_pcb = {"state": "pending", "detail": pcb_p.name}
     elif _mtime(drc_pre_p) + 0.05 < mt_pcb:
@@ -163,16 +167,14 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     else:
         st_pcb = {"state": "verified", "detail": f"0 err ({drc_pre['warnings']} warn)"}
 
-    # Route node
-    drc_rt = _drc_summary(drc_rt_p)
     if not drc_rt:
         st_route = {"state": "missing", "detail": "not routed"}
-    elif _mtime(drc_rt_p) + 0.05 < mt_pcb:
+    elif not rt_fresh:
         st_route = {"state": "stale", "detail": "older than .kicad_pcb"}
     elif drc_rt["unconnected"] > 0 or drc_rt["errors"]:
         st_route = {"state": "fail", "detail": f"unconn={drc_rt['unconnected']} err={len(drc_rt['errors'])}"}
     else:
-        st_route = {"state": "verified", "detail": f"0 unconn, 0 err"}
+        st_route = {"state": "verified", "detail": "0 unconn, 0 err"}
 
     # Fab / Order Truth node (cryptographically verified against live disk bytes!)
     bom_hdr, bom_rows, cpl_hdr, cpl_rows, zip_members, sha_lines = [], [], [], [], [], []
@@ -281,41 +283,41 @@ _HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>board-graph live truth</title>
 <style>
 :root{--bg:#0f1115;--card:#171a21;--bdr:#262b36;--txt:#e6e9ef;--mut:#8b93a7;--ok:#2ecc71;--warn:#f1c40f;--err:#e74c3c;--run:#3498db;--stale:#e67e22}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-header{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;border-bottom:1px solid var(--bdr);background:#12151b}
-header h1{margin:0;font-size:14px;font-weight:600;letter-spacing:.3px}
-.meta{color:var(--mut);font-size:12px;display:flex;gap:12px;align-items:center}
-.strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;padding:12px 16px;border-bottom:1px solid var(--bdr)}
-.card{background:var(--card);border:1px solid var(--bdr);border-radius:6px;padding:10px;cursor:pointer;transition:border-color .15s}
-.card:hover,.card.sel{border-color:var(--run)}
-.card-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-weight:600}
-.badge{font-size:10px;padding:1px 6px;border-radius:10px;text-transform:uppercase;border:1px solid var(--bdr)}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;background:var(--bg);color:var(--txt);font:12.5px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--bdr);background:#12151b;flex-shrink:0}
+header h1{margin:0;font-size:13px;font-weight:600;letter-spacing:.3px}
+.meta{color:var(--mut);font-size:11.5px;display:flex;gap:10px;align-items:center}
+.strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(390px,1fr));gap:4px 8px;padding:6px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0}
+.card{background:var(--card);border:1px solid var(--bdr);border-radius:4px;padding:3px 8px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;white-space:nowrap}
+.card:hover,.card.sel{border-color:var(--run);background:#1b202a}
+.cname{font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;min-width:110px}
+.badge{font-size:10px;padding:0 5px;border-radius:8px;text-transform:uppercase;border:1px solid var(--bdr)}
 .b-running{color:var(--run);border-color:var(--run)}.b-idle{color:var(--mut)}.b-draft{color:var(--warn);border-color:var(--warn)}.b-verified{color:var(--ok);border-color:var(--ok)}.b-stale{color:var(--stale);border-color:var(--stale)}.b-fail{color:var(--err);border-color:var(--err)}
-.dots{display:flex;gap:6px;margin:6px 0;flex-wrap:wrap}
-.dot{font-size:10px;padding:2px 5px;border-radius:4px;background:#1f2430;color:var(--mut)}
+.dots{display:flex;gap:3px;align-items:center}
+.dot{font-size:10px;padding:1px 4px;border-radius:3px;background:#1f2430;color:var(--mut)}
 .dot.verified{background:#143022;color:var(--ok)}.dot.fail{background:#34181b;color:var(--err)}.dot.stale{background:#332312;color:var(--stale)}.dot.skipped,.dot.pending{background:#232834;color:var(--warn)}
-.lastlog{color:var(--mut);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.main{display:grid;grid-template-columns:1fr 1.35fr;gap:12px;padding:12px 16px;height:calc(100vh - 175px);min-height:420px}
-.pane{background:var(--card);border:1px solid var(--bdr);border-radius:6px;display:flex;flex-direction:column;overflow:hidden}
-.pane-hdr{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;border-bottom:1px solid var(--bdr);background:#14171e}
-.tabs{display:flex;gap:6px}
-button{background:#1f2430;color:var(--txt);border:1px solid var(--bdr);border-radius:4px;padding:3px 9px;font:inherit;font-size:12px;cursor:pointer}
+.main{display:grid;grid-template-columns:1fr 1.35fr;gap:8px;padding:8px 12px;flex:1;min-height:0}
+.pane{background:var(--card);border:1px solid var(--bdr);border-radius:5px;display:flex;flex-direction:column;overflow:hidden;min-height:0}
+.pane-hdr{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;border-bottom:1px solid var(--bdr);background:#14171e;flex-shrink:0}
+.tabs{display:flex;gap:5px}
+button{background:#1f2430;color:var(--txt);border:1px solid var(--bdr);border-radius:4px;padding:2px 8px;font:inherit;font-size:11.5px;cursor:pointer}
 button.act{border-color:var(--run);color:var(--run)}
-.body{padding:10px 12px;overflow:auto;flex:1}
-.log-line{padding:2px 0;border-bottom:1px solid #1e222c;font-size:12px;white-space:pre-wrap;word-break:break-word}
+.body{padding:8px 10px;overflow:auto;flex:1}
+.log-line{padding:2px 0;border-bottom:1px solid #1e222c;font-size:11.5px;white-space:pre-wrap;word-break:break-word}
+.log-ts{color:var(--mut);margin-right:6px}
 .log-PASS,.log-DONE{color:var(--ok)}.log-FAIL,.log-STOP,.log-ERR{color:var(--err)}
-table{width:100%;border-collapse:collapse;font-size:11.5px;margin-bottom:12px}
-th,td{text-align:left;padding:4px 6px;border-bottom:1px solid #222733}th{color:var(--mut);position:sticky;top:0;background:var(--card)}
-.rgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
+table{width:100%;border-collapse:collapse;font-size:11.5px;margin-bottom:10px}
+th,td{text-align:left;padding:3px 6px;border-bottom:1px solid #222733}th{color:var(--mut);position:sticky;top:0;background:var(--card)}
+.rgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px}
 .rcard{border:1px solid var(--bdr);border-radius:5px;padding:6px;background:#101319;cursor:pointer}
 .rcard img{width:100%;height:170px;object-fit:contain;background:#090b0f;display:block;border-radius:3px}
 .rcap{display:flex;justify-content:space-between;font-size:11px;margin-top:4px;color:var(--mut)}
 #lb{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;align-items:center;justify-content:center;flex-direction:column;z-index:99;padding:24px}
 #lb.open{display:flex}#lb img{max-width:92vw;max-height:84vh;object-fit:contain;border:1px solid var(--bdr)}
 #lb .cap{margin-top:10px;color:var(--txt);font-size:13px}
-pre{margin:0 0 10px;padding:8px;background:#101319;border:1px solid var(--bdr);border-radius:4px;white-space:pre-wrap;font-size:11.5px}
+pre{margin:0 0 8px;padding:8px;background:#101319;border:1px solid var(--bdr);border-radius:4px;white-space:pre-wrap;font-size:11.5px}
 </style></head><body>
-<header><h1>board-graph // live truth (zero-reload)</h1><div class="meta"><span id="poll-st">connecting...</span><button id="pause-btn" onclick="togglePause()">Pause feed</button></div></header>
+<header><h1>board-graph // live truth</h1><div class="meta"><span id="poll-st">connecting...</span><button id="pause-btn" onclick="togglePause()">Pause feed</button></div></header>
 <div class="strip" id="strip"></div>
 <div class="main">
   <div class="pane"><div class="pane-hdr"><strong id="log-title">Process Log (newest first)</strong><span class="meta" id="proc-meta"></span></div><div class="body" id="log-body"></div></div>
@@ -325,6 +327,17 @@ pre{margin:0 0 10px;padding:8px;background:#101319;border:1px solid var(--bdr);b
 <script>
 let state=[], selId=null, tab='order', paused=false, lastHash='';
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function fmtDT(d){
+  if(isNaN(d.getTime()))return '';
+  const m=d.getMonth()+1, day=d.getDate(), yr=String(d.getFullYear()).slice(-2);
+  let h=d.getHours(); const ap=h>=12?'p':'a'; h=h%12||12;
+  return `${m}-${day}-${yr} ${h}:${String(d.getMinutes()).padStart(2,'0')}${ap}`;
+}
+function fmtLogLine(l){
+  const m=l.match(/^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\]\s*(.*)$/);
+  if(!m) return esc(l);
+  return `<span class="log-ts">${fmtDT(new Date(m[1]))}</span>${esc(m[2])}`;
+}
 function togglePause(){paused=!paused;document.getElementById('pause-btn').textContent=paused?'Resume feed':'Pause feed';document.getElementById('pause-btn').classList.toggle('act',paused);}
 function setTab(t){tab=t;['order','renders','drc','chat'].forEach(k=>document.getElementById('t-'+k).classList.toggle('act',k===t));renderDetail(true);}
 function selBoard(id){selId=id;renderStrip();renderDetail(true);}
@@ -336,9 +349,9 @@ function renderStrip(){
     const pcls=b.proc.state==='running'?'b-running':'b-idle';
     const sc=b.proc.scope==='DRAFT'?'<span class="badge b-draft">DRAFT</span>':'';
     return `<div class="card ${b.id===selId?'sel':''}" onclick="selBoard('${esc(b.id)}')">
-      <div class="card-top"><span>${esc(b.id)}</span><span>${sc} <span class="badge ${pcls}">${b.proc.state}</span></span></div>
-      <div class="dots">${dots}</div>
-      <div class="lastlog">${esc(b.logs[0]||b.chain.fab.detail||b.chain.route.detail||'no events yet')}</div>
+      <span class="cname">${esc(b.id)}</span>
+      <span class="dots">${dots}</span>
+      <span>${sc} <span class="badge ${pcls}">${b.proc.state}</span></span>
     </div>`;
   }).join('');
 }
@@ -349,7 +362,7 @@ function renderDetail(force){
   if(!paused || force){
     document.getElementById('log-body').innerHTML=b.logs.length?b.logs.map(l=>{
       const cls=l.includes('PASS')||l.includes('DONE')?'log-PASS':(l.includes('FAIL')||l.includes('STOP')||l.includes('ERR')?'log-FAIL':'');
-      return `<div class="log-line ${cls}">${esc(l)}</div>`;
+      return `<div class="log-line ${cls}">${fmtLogLine(l)}</div>`;
     }).join(''):'<div class="meta">No pipeline.log entries yet.</div>';
   }
   const fabSt=b.chain.fab.state;
@@ -388,7 +401,7 @@ async function poll(){
   try{
     const r=await fetch('/api/state',{cache:'no-store'});
     const txt=await r.text();
-    document.getElementById('poll-st').textContent='live · '+new Date().toLocaleTimeString();
+    document.getElementById('poll-st').textContent='live · '+fmtDT(new Date());
     if(txt===lastHash)return;
     lastHash=txt;
     state=JSON.parse(txt);
