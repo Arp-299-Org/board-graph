@@ -267,7 +267,8 @@ class GridRouter:
         return False
 
     def _route_net(self, net: str, net_pads: list[Pad]) -> bool:
-        tw = 0.40 if _is_power(net) else 0.20
+        fine = any(min(p.xmax - p.xmin, p.ymax - p.ymin) <= 0.50 for p in net_pads)
+        tw = 0.40 if (_is_power(net) and not fine) else 0.20
         blocked, via_blk = self._build_masks(net, tw)
         connected = [net_pads[0]]
         remaining = list(net_pads[1:])
