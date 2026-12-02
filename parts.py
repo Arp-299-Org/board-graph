@@ -359,9 +359,11 @@ def spec_to_digikey(spec: dict) -> dict:
         return {"cat": "pushbutton", "q": "3PDT", "params": {"Mounting Type": "Through Hole"}}
     if t == "encoder":
         return {"cat": "encoder", "q": str(spec.get("part") or "EC11"), "params": {"Mounting Type": "Through Hole"}}
+    if t == "rj45":
+        return {"q": f"RJ45 8P8C modular jack {'SMT' if mnt == 'smt' else 'through hole'}"}
     if t == "header":
         pos, rows = int(spec.get("positions", 10)), int(spec.get("rows", 1))
-        return {"cat": "header", "q": f"{pos} pos 2.54mm", "params": {"Mounting Type": "Through Hole", "Number of Positions": str(pos), "Number of Rows": str(rows)}}
+        return {"cat": "header", "q": f"{pos} pos 2.54mm", "params": {"Mounting Type": mnt_dk, "Number of Positions": str(pos), "Number of Rows": str(rows)}}
     raise ValueError(f"unknown part type {t!r}")
 
 
@@ -406,8 +408,12 @@ def spec_to_mouser(spec: dict) -> dict:
         return {"q": "3PDT pushbutton switch PCB"}
     if t == "encoder":
         return {"q": "Bourns PEC11R switch"}
+    if t == "rj45":
+        return {"q": "RJ45 8P8C right angle SMT unshielded" if mnt == "smt" else "RJ45 8P8C PCB jack"}
     if t == "header":
         pos, rows = int(spec.get("positions", 10)), int(spec.get("rows", 1))
+        if mnt == "smt":
+            return {"cat": "header", "q": f"{pos} position {rows} row 2.54mm SMD vertical male pin header", "params": {"Number of Positions": str(pos), "Number of Rows": str(rows)}}
         return {"cat": "header", "q": f"{pos} position {rows} row 2.54mm header socket", "params": {"Number of Positions": str(pos), "Number of Rows": str(rows)}}
     raise ValueError(f"unknown part type {t!r}")
 

@@ -141,10 +141,12 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(len(calls), 3)
 
     def test_sim_netlist_and_spice_compile(self) -> None:
-        bad_circuit = {"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "VCC", "2": "FLOATING"}}}}
+        bad_circuit = {"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "VCC", "2": "FLOATING"}}}, "sim": {"checks": [{"dc": "VCC", "min": 4, "max": 5}]}}
         errs = sim.check_netlist(bad_circuit)
         self.assertTrue(any("GND" in e for e in errs))
         self.assertTrue(any("FLOATING" in e for e in errs))
+        passive_breakout = {"parts": {"J1": {"type": "rj45", "pins": {"1": "P1"}}, "J2": {"type": "header", "pins": {"1": "P1"}}}}
+        self.assertEqual(sim.check_netlist(passive_breakout), [])
 
         good_circuit = {
             "parts": {

@@ -9,7 +9,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 import parts as parts_mod
 
-PORT_TYPES = {"module", "header", "jack_1_4", "jack_3_5", "dc_jack", "xlr", "midi_din", "encoder"}
+PORT_TYPES = {"module", "header", "jack_1_4", "jack_3_5", "dc_jack", "xlr", "midi_din", "encoder", "rj45"}
 
 
 def _node(net: str) -> str:
@@ -36,7 +36,7 @@ def check_netlist(circuit: dict) -> list[str]:
             continue
         for pin, net in spec["pins"].items():
             net_pins.setdefault(str(net), []).append((ref, str(spec["type"])))
-    if not any(n.upper() in ("GND", "AGND", "0") for n in net_pins):
+    if circuit.get("sim") and not any(n.upper() in ("GND", "AGND", "0") for n in net_pins):
         errs.append("no GND net in circuit.json")
     sim = circuit.get("sim") or {}
     sim_nets = {str(s["net"]) for s in (sim.get("supplies") or [])} | {str(l["net"]) for l in (sim.get("loads") or [])}

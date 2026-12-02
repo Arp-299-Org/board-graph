@@ -48,6 +48,7 @@ _ELECTROMECH_LIBS = (
     "Connector_Audio",
     "Connector_BarrelJack",
     "Connector_DIN",
+    "Connector_RJ",
     "Potentiometer_THT",
     "Button_Switch_THT",
     "Button_Switch_SMD",
@@ -201,6 +202,10 @@ def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | Non
         if pos > 0 and rows > 0 and pos % rows == 0:
             cols = pos // rows
             is_sock = any(w in f"{params.get('Contact Type', '')} {desc}".lower() for w in ("socket", "receptacle"))
+            if asm == "smt" and rows == 1 and not is_sock:
+                ref = f"Connector_PinHeader_2.54mm:PinHeader_1x{cols:02d}_P2.54mm_Vertical_SMD_Pin1Left"
+                if ref in idx.fps:
+                    return ref
             lib = "Connector_PinSocket_2.54mm" if is_sock else "Connector_PinHeader_2.54mm"
             pfx = "PinSocket" if is_sock else "PinHeader"
             ref = f"{lib}:{pfx}_{rows}x{cols:02d}_P2.54mm_Vertical"

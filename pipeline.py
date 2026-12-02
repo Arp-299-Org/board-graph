@@ -130,6 +130,7 @@ def do_design(
     *,
     doer: AgentSession | None = None,
     use_sim: bool = True,
+    supplier: str | None = None,
 ) -> None:
     py = sys.executable
     session = doer or AgentSession("DOER", draft)
@@ -141,6 +142,7 @@ def do_design(
         return
 
     sim_flag = "" if use_sim else " --no-sim"
+    sup_flag = f" --supplier {supplier}" if supplier else ""
     sim_hint = (
         'For analog audio circuits, include a `"sim"` block with `"supplies"`, `"input"`, `"loads"`, and `"checks"` '
         '(e.g. DC bias `{"dc": "VREF", "min": 4.2, "max": 4.8}` and AC passband `{"ac_db": "OUT", "f_low": 20, "f_high": 20000, "min_db": -2.0, "max_db": 2.0}`).\n'
@@ -151,10 +153,11 @@ def do_design(
         "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
         f"1. Write `{draft / 'circuit.json'}` in pure electrical-engineering terms (no supplier SKUs, no KiCad syntax):\n"
         '   - `"parts"`: map of ref (`U1`, `R1`, `C1`, `RV1`, `J1`, ...) -> `{"type": ..., "pins": {...}, ...}`.\n'
-        "   - Valid types: resistor (value, tol, pkg), cap_cer (value, v, dielectric, pkg), cap_elec (value, v, mount), cap_film (value, v), pot (value, taper: linear|log, size), opamp/ldo/dac/opto/diode (part, pkg), led (color, mount), ferrite (value, pkg), jack_1_4/jack_3_5 (poles: mono|stereo), dc_jack (size), xlr (gender: female|male), midi_din, toggle (poles), tactile (mount), footswitch, encoder (part), header (positions), module (part, role).\n"
+        "   - Valid types: resistor (value, tol, pkg), cap_cer (value, v, dielectric, pkg), cap_elec (value, v, mount), cap_film (value, v), pot (value, taper: linear|log, size), opamp/ldo/dac/opto/diode (part, pkg), led (color, mount), ferrite (value, pkg), jack_1_4/jack_3_5 (poles: mono|stereo), dc_jack (size), xlr (gender: female|male), midi_din, rj45 (mount), toggle (poles), tactile (mount), footswitch, encoder (part), header (positions, rows, mount), module (part, role).\n"
         "   - Use standard pin numbers for ICs (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+) and semantic pin names for electromechanicals (CW/Wiper/CCW, Tip/Sleeve, A/K, IN/OUT/GND).\n"
+        '   - Optional `"board"`: `{"width_mm": ..., "height_mm": ..., "holes": "4xM3", "edges": {"top": [...], "bottom": [...]}}`.\n'
         f"   {sim_hint}"
-        f"2. Run `{py} {REPO_ROOT / 'sim.py'} build {draft}{sim_flag}` (runs electrical sim + part sourcing in parallel). "
+        f"2. Run `{py} {REPO_ROOT / 'sim.py'} build {draft}{sim_flag}{sup_flag}` (runs electrical sim + part sourcing in parallel). "
         "If anything fails, fix ONLY the failing part/net in `circuit.json` and re-run until exit 0. Do not run git commands."
     )
     session.say(prompt)
@@ -223,6 +226,7 @@ def run_pipeline(
     *,
     max_retries: int = 3,
     use_sim: bool = True,
+    supplier: str | None = None,
     do_fn=do_design,
     check_fn=check_design,
 ) -> int:
@@ -241,7 +245,7 @@ def run_pipeline(
         t0 = time.monotonic()
         try:
             if do_fn is do_design:
-                do_design(draft, attempt, last_error, doer=doer, use_sim=use_sim)
+                do_design(draft, attempt, last_error, doer=doer, use_sim=use_sim, supplier=supplier)
             else:
                 do_fn(draft, attempt, last_error)
         except Exception as exc:
@@ -290,9 +294,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("project", type=pathlib.Path, help="Project directory")
     parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries")
     parser.add_argument("--no-sim", action="store_true", help="Skip ngspice electrical simulation")
+    parser.add_argument("--supplier", choices=("digikey", "mouser"), default=None, help="Part supplier")
     parser.add_argument("--no-speculative", action="store_true", help="Wait for gates instead of charging ahead speculatively")
     args = parser.parse_args(argv)
-    return run_pipeline(args.project, max_retries=args.max_retries, use_sim=not args.no_sim)
+    return run_pipeline(args.project, max_retries=args.max_retries, use_sim=not args.no_sim, supplier=args.supplier)
 
 
 if __name__ == "__main__":
