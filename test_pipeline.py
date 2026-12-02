@@ -724,6 +724,46 @@ class SimplePipelineTests(unittest.TestCase):
         st3 = watch.inspect_board(self.proj)
         self.assertEqual(st3["chain"]["fab"]["state"], "fail")
 
+        # Run timing: multi-run log ending in DONE
+        (self.proj / "pipeline.log").write_text(
+            "[2026-12-02T17:06:00Z] START project=p sim=on\n"
+            "[2026-12-02T17:09:12Z] STOP downstream failed: oops\n"
+            "[2026-12-02T18:45:11Z] START project=p sim=on\n"
+            "[2026-12-02T18:48:03Z] DONE saved in 171.5s (llm_total=138.6s det_total=47.7s)\n",
+            encoding="utf-8",
+        )
+        t_done = watch.inspect_board(self.proj)["timing"]
+        self.assertEqual(t_done["outcome"], "done")
+        self.assertEqual(t_done["duration_sec"], 171.5)
+        self.assertEqual(t_done["llm_sec"], 138.6)
+        self.assertEqual(t_done["det_sec"], 47.7)
+        self.assertIsNotNone(t_done["start_ts"])
+        self.assertIsNotNone(t_done["end_ts"])
+
+        # Run timing: STOP uses exact timestamp diff
+        (self.proj / "pipeline.log").write_text(
+            "[2026-12-02T17:06:00Z] START project=p sim=on\n"
+            "[2026-12-02T17:11:17Z] STOP downstream failed: err\n",
+            encoding="utf-8",
+        )
+        t_stop = watch.inspect_board(self.proj)["timing"]
+        self.assertEqual(t_stop["outcome"], "stop")
+        self.assertEqual(t_stop["duration_sec"], 317.0)
+        self.assertIsNone(t_stop["llm_sec"])
+
+        # Run timing: live running PID -> duration_sec is None, start_ts matches pipeline.pid mtime
+        pid_p = self.proj / "pipeline.pid"
+        pid_p.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        try:
+            with mock.patch.object(watch, "_pid_alive", return_value=True):
+                st_run = watch.inspect_board(self.proj)
+            self.assertEqual(st_run["proc"]["state"], "running")
+            self.assertEqual(st_run["timing"]["outcome"], "running")
+            self.assertIsNone(st_run["timing"]["duration_sec"])
+            self.assertAlmostEqual(st_run["timing"]["start_ts"], round(pid_p.stat().st_mtime, 3), places=2)
+        finally:
+            pid_p.unlink(missing_ok=True)
+
     def test_atomic_swap_and_sha256_drc_reuse(self) -> None:
         # 1. atomic_swap_dir replaces old generation cleanly with zero leftovers
         old_d = self.proj / "board" / "renders"

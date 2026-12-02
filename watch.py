@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import hashlib
 import http.server
 import json
 import mimetypes
 import os
 import pathlib
+import re
 import sys
+import time
 import urllib.parse
 import zipfile
 
@@ -59,6 +62,79 @@ def _drc_summary(p: pathlib.Path) -> dict | None:
     return kicad_lib.eval_drc_dict(data, allow_unconnected=False) if data else None
 
 
+_LOG_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\]\s*(.*)$")
+_DONE_DUR_RE = re.compile(r"\bsaved in (\d+(?:\.\d+)?)s\b")
+_LLM_TOT_RE = re.compile(r"\bllm_total=(\d+(?:\.\d+)?)s\b")
+_DET_TOT_RE = re.compile(r"\bdet_total=(\d+(?:\.\d+)?)s\b")
+
+
+def _parse_log_ts(line: str) -> tuple[float | None, str]:
+    m = _LOG_TS_RE.match(line)
+    if not m:
+        return None, line
+    ts = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+    return ts, m.group(2)
+
+
+def _parse_run_timing(lines_chrono: list[str], proc_state: str, started_at: float) -> dict:
+    start_idx: int | None = None
+    for i in range(len(lines_chrono) - 1, -1, -1):
+        _, msg = _parse_log_ts(lines_chrono[i])
+        if msg == "START" or msg.startswith("START "):
+            start_idx = i
+            break
+    run_lines = lines_chrono[start_idx:] if start_idx is not None else []
+    log_start_ts = _parse_log_ts(run_lines[0])[0] if run_lines else None
+
+    if proc_state == "running":
+        start_ts = round(started_at, 3) if started_at > 0 else log_start_ts
+        return {"start_ts": start_ts, "end_ts": None, "duration_sec": None, "llm_sec": None, "det_sec": None, "outcome": "running"}
+
+    if not run_lines:
+        return {"start_ts": None, "end_ts": None, "duration_sec": None, "llm_sec": None, "det_sec": None, "outcome": "none"}
+
+    end_ts: float | None = None
+    duration_sec: float | None = None
+    llm_sec: float | None = None
+    det_sec: float | None = None
+    outcome = "crashed"
+
+    for ln in reversed(run_lines):
+        ts, msg = _parse_log_ts(ln)
+        if msg == "DONE" or msg.startswith("DONE "):
+            outcome = "done"
+            end_ts = ts
+            md = _DONE_DUR_RE.search(msg)
+            if md:
+                duration_sec = float(md.group(1))
+            elif end_ts is not None and log_start_ts is not None:
+                duration_sec = round(max(0.0, end_ts - log_start_ts), 1)
+            ml = _LLM_TOT_RE.search(msg)
+            if ml:
+                llm_sec = float(ml.group(1))
+            mt = _DET_TOT_RE.search(msg)
+            if mt:
+                det_sec = float(mt.group(1))
+            break
+        if msg == "STOP" or msg.startswith("STOP "):
+            outcome = "stop"
+            end_ts = ts
+            if end_ts is not None and log_start_ts is not None:
+                duration_sec = round(max(0.0, end_ts - log_start_ts), 1)
+            break
+
+    if outcome == "crashed":
+        for ln in reversed(run_lines):
+            ts, _ = _parse_log_ts(ln)
+            if ts is not None:
+                end_ts = ts
+                break
+        if end_ts is not None and log_start_ts is not None:
+            duration_sec = round(max(0.0, end_ts - log_start_ts), 1)
+
+    return {"start_ts": log_start_ts, "end_ts": end_ts, "duration_sec": duration_sec, "llm_sec": llm_sec, "det_sec": det_sec, "outcome": outcome}
+
+
 def inspect_board(project_dir: pathlib.Path) -> dict:
     project_dir = project_dir.resolve()
     # 1. OS Process Truth (never a proxy)
@@ -79,10 +155,12 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     rel_prefix = "_draft/" if has_draft else ""
 
     log_file = project_dir / "pipeline.log"
+    lines: list[str] = []
     logs: list[str] = []
     if log_file.is_file():
         lines = [ln for ln in log_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
         logs = list(reversed(lines[-200:]))  # newest-first!
+    timing = _parse_run_timing(lines, proc_state, started_at)
 
     # 2. Circuit Truth Chain (mathematically freshness-checked from real file mtimes + SHA-256)
     cj_p = root / "circuit.json"
@@ -257,6 +335,7 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
         "id": project_dir.name,
         "path": str(project_dir),
         "proc": {"state": proc_state, "pid": pid, "started_at": started_at, "scope": scope},
+        "timing": timing,
         "chain": {"circuit": st_circuit, "parts": st_parts, "sim": st_sim, "pcb": st_pcb, "route": st_route, "fab": st_fab},
         "logs": logs,
         "order": {"source": fab_source, "bom_hdr": bom_hdr, "bom_rows": bom_rows, "cpl_hdr": cpl_hdr, "cpl_rows": cpl_rows, "gerbers": zip_members, "sha": sha_lines},
@@ -295,10 +374,13 @@ _HTML = r"""<!doctype html>
 header{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--bdr);background:#12151b;flex-shrink:0}
 header h1{margin:0;font-size:13px;font-weight:600;letter-spacing:.3px}
 .meta{color:var(--mut);font-size:11.5px;display:flex;gap:10px;align-items:center}
-.strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(390px,1fr));gap:4px 8px;padding:6px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0}
+.strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(430px,1fr));gap:4px 8px;padding:6px 12px;border-bottom:1px solid var(--bdr);flex-shrink:0}
 .card{background:var(--card);border:1px solid var(--bdr);border-radius:4px;padding:3px 8px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:8px;white-space:nowrap}
 .card:hover,.card.sel{border-color:var(--run);background:#1b202a}
 .cname{font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;min-width:110px}
+.card-r{display:inline-flex;align-items:center;gap:5px;flex-shrink:0}
+.dur{font-size:11px;font-variant-numeric:tabular-nums;color:var(--mut);min-width:46px;text-align:right;display:inline-block}
+.dur.running{color:var(--run);font-weight:600}.dur.done{color:var(--ok)}.dur.stop,.dur.crashed{color:var(--err)}
 .badge{font-size:10px;padding:0 5px;border-radius:8px;text-transform:uppercase;border:1px solid var(--bdr)}
 .b-running{color:var(--run);border-color:var(--run)}.b-idle{color:var(--mut)}.b-draft{color:var(--warn);border-color:var(--warn)}.b-verified{color:var(--ok);border-color:var(--ok)}.b-stale{color:var(--stale);border-color:var(--stale)}.b-fail{color:var(--err);border-color:var(--err)}
 .dots{display:flex;gap:3px;align-items:center}
@@ -333,13 +415,40 @@ pre{margin:0 0 8px;padding:8px;background:#101319;border:1px solid var(--bdr);bo
 </div>
 <div id="lb" onclick="this.classList.remove('open')"><img id="lb-img"><div class="cap" id="lb-cap"></div></div>
 <script>
-let state=[], selId=null, tab='order', paused=false, lastHash='';
+let state=[], selId=null, tab='order', paused=false, lastHash='', clockOffset=0;
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function fmtDT(d){
   if(isNaN(d.getTime()))return '';
   const m=d.getMonth()+1, day=d.getDate(), yr=String(d.getFullYear()).slice(-2);
   let h=d.getHours(); const ap=h>=12?'p':'a'; h=h%12||12;
   return `${m}-${day}-${yr} ${h}:${String(d.getMinutes()).padStart(2,'0')}${ap}`;
+}
+function fmtDur(sec,floorMode){
+  if(sec==null||isNaN(sec))return '';
+  const s=Math.max(0,floorMode?Math.floor(sec):Math.round(sec));
+  const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), r=s%60;
+  if(h>0)return `${h}h ${String(m).padStart(2,'0')}m ${String(r).padStart(2,'0')}s`;
+  if(m>0)return `${m}m ${String(r).padStart(2,'0')}s`;
+  return `${r}s`;
+}
+function durSpan(t){
+  if(!t)return '';
+  if(t.outcome==='running'&&t.start_ts!=null){
+    return `<span class="dur running" data-start="${t.start_ts}" title="running (live timer)"></span>`;
+  }
+  if(t.duration_sec!=null){
+    const split=(t.llm_sec!=null&&t.det_sec!=null)?` (llm ${t.llm_sec}s, det ${t.det_sec}s)`:'';
+    const tip=`${t.outcome}: ${t.duration_sec}s${split}`;
+    return `<span class="dur ${esc(t.outcome)}" title="${esc(tip)}">${fmtDur(t.duration_sec,false)}</span>`;
+  }
+  return '';
+}
+function tickTimers(){
+  const nowSrv=(Date.now()/1000)-clockOffset;
+  document.querySelectorAll('[data-start]').forEach(el=>{
+    const st=parseFloat(el.dataset.start);
+    if(!isNaN(st))el.textContent=fmtDur(Math.max(0,nowSrv-st),true);
+  });
 }
 function fmtLogLine(l){
   const m=l.match(/^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\]\s*(.*)$/);
@@ -359,14 +468,23 @@ function renderStrip(){
     return `<div class="card ${b.id===selId?'sel':''}" onclick="selBoard('${esc(b.id)}')">
       <span class="cname">${esc(b.id)}</span>
       <span class="dots">${dots}</span>
-      <span>${sc} <span class="badge ${pcls}">${b.proc.state}</span></span>
+      <span class="card-r">${sc}${durSpan(b.timing)}<span class="badge ${pcls}">${b.proc.state}</span></span>
     </div>`;
   }).join('');
+  tickTimers();
 }
 function renderDetail(force){
   const b=state.find(x=>x.id===selId)||state[0]; if(!b)return;
   document.getElementById('log-title').textContent=`${b.id} // Process Log (newest first)`;
-  document.getElementById('proc-meta').textContent=`${b.proc.scope}${b.proc.pid?' · pid '+b.proc.pid:''} · ${b.logs.length} lines`;
+  const t=b.timing||{};
+  const dHtml=durSpan(t);
+  const split=(t.outcome!=='running'&&t.llm_sec!=null&&t.det_sec!=null)?` (llm ${fmtDur(t.llm_sec,false)} · det ${fmtDur(t.det_sec,false)})`:'';
+  const parts=[esc(b.proc.scope)];
+  if(b.proc.pid)parts.push(`pid ${esc(b.proc.pid)}`);
+  if(dHtml)parts.push(`${dHtml}${split}`);
+  parts.push(`${b.logs.length} lines`);
+  document.getElementById('proc-meta').innerHTML=parts.join(' · ');
+  tickTimers();
   if(!paused || force){
     document.getElementById('log-body').innerHTML=b.logs.length?b.logs.map(l=>{
       const cls=l.includes('PASS')||l.includes('DONE')?'log-PASS':(l.includes('FAIL')||l.includes('STOP')||l.includes('ERR')?'log-FAIL':'');
@@ -408,6 +526,8 @@ function renderDetail(force){
 async function poll(){
   try{
     const r=await fetch('/api/state',{cache:'no-store'});
+    const srvNow=parseFloat(r.headers.get('X-Server-Time'));
+    if(!isNaN(srvNow)) clockOffset=(Date.now()/1000)-srvNow;
     const txt=await r.text();
     document.getElementById('poll-st').textContent='live · '+fmtDT(new Date());
     if(txt===lastHash)return;
@@ -418,7 +538,7 @@ async function poll(){
     if(!paused) renderDetail(false);
   }catch(e){document.getElementById('poll-st').textContent='disconnected';}
 }
-poll(); setInterval(poll,2500);
+poll(); setInterval(poll,2500); setInterval(tickTimers,1000);
 </script></body></html>
 """
 
@@ -428,11 +548,13 @@ def serve(paths: list[pathlib.Path], *, host: str = "127.0.0.1", port: int = 800
         def log_message(self, fmt, *args):
             return
 
-        def _send(self, code: int, body: bytes, ctype: str) -> None:
+        def _send(self, code: int, body: bytes, ctype: str, extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
@@ -443,7 +565,7 @@ def serve(paths: list[pathlib.Path], *, host: str = "127.0.0.1", port: int = 800
                 return
             if u.path == "/api/state":
                 data = [inspect_board(b) for b in discover_boards(paths)]
-                self._send(200, json.dumps(data).encode("utf-8"), "application/json")
+                self._send(200, json.dumps(data).encode("utf-8"), "application/json", {"X-Server-Time": f"{time.time():.3f}"})
                 return
             if u.path.startswith("/file/"):
                 parts = u.path[6:].split("/", 1)
