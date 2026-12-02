@@ -109,6 +109,26 @@ def write_box_step(step_path: pathlib.Path, xmin: float, ymin: float, xmax: floa
     return step_path
 
 
+def validate_pads(pads: list[dict], min_gap_mm: float = 0.22) -> list[str]:
+    errs = []
+    for p in pads:
+        if not p.get("smd"):
+            sz, dr = float(p.get("size", 2.0)), float(p.get("drill", 1.0))
+            if sz < dr + 0.30:
+                errs.append(f"pad {p['num']}: size {sz:.2f}mm too small for drill {dr:.2f}mm (need >= {dr + 0.30:.2f}mm)")
+    for i, a in enumerate(pads):
+        ax, ay = float(a["x"]), float(a["y"])
+        ra = max(float(a.get("w", a.get("size", 1.8))), float(a.get("h", a.get("size", 1.8)))) / 2.0 if a.get("smd") else float(a.get("size", 2.0)) / 2.0
+        for b in pads[i + 1 :]:
+            bx, by = float(b["x"]), float(b["y"])
+            rb = max(float(b.get("w", b.get("size", 1.8))), float(b.get("h", b.get("size", 1.8)))) / 2.0 if b.get("smd") else float(b.get("size", 2.0)) / 2.0
+            d = ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
+            gap = d - (ra + rb)
+            if gap < min_gap_mm:
+                errs.append(f"pads {a['num']} and {b['num']} collide (center_dist={d:.2f}mm, gap={gap:.2f}mm < {min_gap_mm:.2f}mm)")
+    return errs
+
+
 def write_custom_footprint(project_dir: pathlib.Path, mpn: str, spec: dict) -> dict:
     body = spec["body"]
     pads = spec["pads"]
@@ -117,6 +137,8 @@ def write_custom_footprint(project_dir: pathlib.Path, mpn: str, spec: dict) -> d
     missing = [f"{k}->{v}" for k, v in pin_map.items() if str(v) not in pad_nums]
     if missing:
         raise ValueError(f"{mpn}: pin_map targets not in pads: {missing}")
+    if pad_errs := validate_pads(pads):
+        raise ValueError(f"{mpn}: pad geometry invalid: {'; '.join(pad_errs)}")
 
     safe = _safe_name(mpn)
     step_path = write_box_step(
@@ -213,13 +235,25 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
             '```json\n{"body": {"xmin": -7.0, "ymin": -7.0, "xmax": 7.0, "ymax": 7.0, "height_mm": 14.0}, '
             '"pads": [{"num": "1", "x": 0.0, "y": 0.0, "drill": 1.0, "size": 1.8}], '
             '"pin_map": {"pin_name": "pad_num"}}\n```\n'
-            "Use mm coordinates centered near (0,0). For SMD pads set \"smd\": true, \"w\", \"h\" instead of \"drill\"."
+            "Use mm coordinates centered near (0,0). Ensure >= 0.25mm copper clearance between all adjacent pads and size >= drill + 0.35mm. "
+            "For SMD pads set \"smd\": true, \"w\", \"h\" instead of \"drill\"."
         )
-        rc, out = sess.say(prompt)
-        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", out, re.DOTALL)
-        if rc != 0 or not m:
-            raise RuntimeError(f"failed to extract custom footprint JSON for {mpn}: {out[-200:].strip()}")
-        write_custom_footprint(project_dir, mpn, json.loads(m.group(1)))
+        last_err = ""
+        for _attempt in range(3):
+            msg = prompt if not last_err else f"Your footprint JSON failed validation:\n{last_err}\nFix the pad coordinates/sizes from the datasheet and return ONLY the corrected ```json ... ``` block."
+            rc, out = sess.say(msg)
+            m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", out, re.DOTALL)
+            if rc != 0 or not m:
+                last_err = f"no JSON block returned ({out[-150:].strip()})"
+                continue
+            try:
+                write_custom_footprint(project_dir, mpn, json.loads(m.group(1)))
+                last_err = ""
+                break
+            except Exception as exc:
+                last_err = str(exc)
+        if last_err:
+            raise RuntimeError(f"failed to build valid custom footprint for {mpn}: {last_err}")
         built.append(mpn)
     filled = fill_missing_steps(project_dir)
     return {"custom_built": built, "steps_filled": filled}

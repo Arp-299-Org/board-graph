@@ -246,19 +246,18 @@ def auto_place(items: list[dict], board_cfg: dict, overrides: dict | None = None
     right_pad = 9.0 + (right_w + 3.0 if edge_groups["right"] else 0.0)
 
     if "width_mm" not in board_cfg:
-        W = max(W, math.ceil((left_pad + right_pad + 30.0) / 5.0) * 5.0)
-    if not fixed_h:
-        lr_h = max(sum(it["h"] + 3.0 for it in edge_groups["left"]), sum(it["h"] + 3.0 for it in edge_groups["right"]), 25.0)
-        H = max(H, math.ceil((top_pad + lr_h + bot_pad) / 5.0) * 5.0)
+        top_w = sum(it["w"] + 3.0 for it in edge_groups["top"]) + 24.0
+        bot_w = sum(it["w"] + 3.0 for it in edge_groups["bottom"]) + 24.0
+        W = max(W, math.ceil(max(left_pad + right_pad + 30.0, top_w, bot_w) / 5.0) * 5.0)
 
-    # Place top/bottom edge parts cleanly inside [10, W-10], left/right below top_pad
-    for side in ("top", "bottom"):
-        cur_x = 12.0
-        for it in edge_groups[side]:
-            xmin, ymin, xmax, ymax = it["bbox"]
-            cy = (5.0 - ymin) if side == "top" else (H - 5.0 - ymax)
-            placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(cy, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
-            cur_x += it["w"] + 3.0
+    # Place top, left, right, and interior parts FIRST so final H is known before placing bottom edge!
+    cur_x = 12.0
+    for it in edge_groups["top"]:
+        xmin, ymin, xmax, ymax = it["bbox"]
+        placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(5.0 - ymin, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
+        cur_x += it["w"] + 3.0
+
+    max_content_y = top_pad
     for side in ("left", "right"):
         cur_y = top_pad
         for it in edge_groups[side]:
@@ -266,6 +265,7 @@ def auto_place(items: list[dict], board_cfg: dict, overrides: dict | None = None
             cx = (5.0 - xmin) if side == "left" else (W - 5.0 - xmax)
             placed[it["ref"]] = {"x": round(cx, 2), "y": round(cur_y - ymin, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
             cur_y += it["h"] + 3.0
+        max_content_y = max(max_content_y, cur_y)
 
     # Pack interior parts in clean non-overlapping rows (ICs/headers first, then passives)
     interior.sort(key=lambda it: (0 if it["type"] in ("opamp", "dac", "opto", "ldo", "header") else 1, -it["w"] * it["h"], it["ref"]))
@@ -281,15 +281,36 @@ def auto_place(items: list[dict], board_cfg: dict, overrides: dict | None = None
         placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(cur_y - ymin, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
         cur_x += it["w"] + 2.5
         row_h = max(row_h, it["h"])
+    max_content_y = max(max_content_y, cur_y + row_h + 2.5)
     if not fixed_h:
-        H = max(H, math.ceil((cur_y + row_h + bot_pad) / 5.0) * 5.0)
+        H = max(H, math.ceil((max_content_y + bot_pad) / 5.0) * 5.0)
+
+    # Place bottom edge parts LAST using final H
+    cur_x = 12.0
+    for it in edge_groups["bottom"]:
+        xmin, ymin, xmax, ymax = it["bbox"]
+        placed[it["ref"]] = {"x": round(cur_x - xmin, 2), "y": round(H - 5.0 - ymax, 2), "rot": 0.0, "w": it["w"], "h": it["h"], "fp": it["fp_ref"]}
+        cur_x += it["w"] + 3.0
 
     # Apply explicit overrides from placement.json
+    has_ov = bool((overrides or {}).get("parts"))
     for ref, ov in ((overrides or {}).get("parts") or {}).items():
         if ref in placed and isinstance(ov, dict):
             for k in ("x", "y", "rot"):
                 if k in ov:
                     placed[ref][k] = float(ov[k])
+
+    # Mathematical courtyard overlap invariant for auto-placement
+    if not has_ov:
+        boxes = []
+        for it in items:
+            p = placed[it["ref"]]
+            x0, y0, x1, y1 = it["bbox"]
+            boxes.append((it["ref"], p["x"] + x0, p["y"] + y0, p["x"] + x1, p["y"] + y1))
+        for i, (r1, ax0, ay0, ax1, ay1) in enumerate(boxes):
+            for r2, bx0, by0, bx1, by1 in boxes[i + 1 :]:
+                if ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0:
+                    raise ValueError(f"auto_place courtyard overlap between {r1} and {r2}")
     return {"width_mm": W, "height_mm": H, "holes": holes}, placed
 
 

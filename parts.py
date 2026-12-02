@@ -91,18 +91,20 @@ def parse_mouser_product(p: dict) -> dict:
         rp = pbs[0].get("RawPrice")
         price = float(rp) if rp is not None else float(re.sub(r"[^0-9.]", "", str(pbs[0].get("Price") or "0")) or 0.0)
     cat, desc = str(p.get("Category") or ""), str(p.get("Description") or "")
+    img = str(p.get("ImagePath") or "").rsplit("/", 1)[-1]
     params = {str(a.get("AttributeName") or ""): str(a.get("AttributeValue") or "") for a in (p.get("ProductAttributes") or [])}
-    txt = f"{cat} {desc}"
+    txt = f"{cat} {desc} {img}"
     pkg = ""
     for pat, norm in (
-        (r"\b(?:20-TSSOP|TSSOP-20)\b", "20-TSSOP"), (r"\b(?:16-TSSOP|TSSOP-16)\b", "16-TSSOP"),
-        (r"\b(?:16-SOIC|SOIC-16)\b", "16-SOIC"), (r"\b(?:14-SOIC|SOIC-14)\b", "14-SOIC"), (r"\b(?:8-SOIC|SOIC-8|SO-8)\b", "8-SOIC"),
-        (r"\b(?:16-DIP|DIP-16)\b", "16-DIP"), (r"\b(?:14-DIP|DIP-14)\b", "14-DIP"), (r"\b(?:8-DIP|DIP-8|PDIP-8)\b", "8-DIP"),
-        (r"\b(SOT-223|SOT-23-5|SOT-23|TO-220-3|TO-220|TO-92|DO-214AC|SMA|SMB|SOD-123|SOD-323|DO-35|DO-41)\b", None),
+        (r"(?:20[-_]TSSOP|TSSOP[-_]20)", "20-TSSOP"), (r"(?:16[-_]TSSOP|TSSOP[-_]16)", "16-TSSOP"),
+        (r"(?:16[-_]SOIC|SOIC[-_]16|SO[-_]16)", "16-SOIC"), (r"(?:14[-_]SOIC|SOIC[-_]14|SO[-_]14)", "14-SOIC"),
+        (r"(?:8[-_]SOIC|SOIC[-_]8|SO[-_]8)", "8-SOIC"),
+        (r"(?:16[-_]DIP|DIP[-_]16)", "16-DIP"), (r"(?:14[-_]DIP|DIP[-_]14)", "14-DIP"), (r"(?:8[-_]DIP|DIP[-_]8|PDIP[-_]8)", "8-DIP"),
+        (r"(SOT[-_]223|SOT[-_]23[-_]5|SOT[-_]23|TO[-_]220[-_]3|TO[-_]220|TO[-_]92|DO[-_]214AC|SMA|SMB|SOD[-_]123|SOD[-_]323|DO[-_]35|DO[-_]41)", None),
         (r"\b(0402|0603|0805|1206|1210)\b", None),
     ):
         if m := re.search(pat, txt, re.IGNORECASE):
-            pkg = norm or m.group(1).upper()
+            pkg = norm or m.group(1).upper().replace("_", "-")
             break
     if m := re.search(r"(\d+(?:\.\d+)?)\s*mm\s*[xX]\s*(\d+(?:\.\d+)?)\s*mm", txt):
         params.setdefault("Size / Dimension", f"({m.group(1)}mm)")
@@ -110,10 +112,18 @@ def parse_mouser_product(p: dict) -> dict:
         params.setdefault("Lead Spacing", f"({m.group(1)}mm)")
     if "2.54" in txt or "0.100" in txt:
         params.setdefault("Pitch - Mating", '0.100" (2.54mm)')
-    asm = _infer_assembly(cat, pkg, desc)
-    if asm == "other" and any(w in txt.lower() for w in ("pcb", "pin", "dip", "radial", "axial", "phone connector", "dc power", "din", "xlr", "potentiometer", "encoder", "led")):
-        asm = "tht"
-    return {"supplier": "Mouser", "sku": str(p.get("MouserPartNumber") or p.get("ManufacturerPartNumber") or ""), "mpn": str(p.get("ManufacturerPartNumber") or ""), "manufacturer": str(p.get("Manufacturer") or ""), "stock": stock, "unit_price_usd": price, "assembly": asm, "mounting": cat, "package": pkg, "description": desc, "datasheet_url": str(p.get("DataSheetUrl") or ""), "parameters": params}
+    low = f"{cat} {desc}".lower()
+    if "panel mount" in low:
+        asm = "panel_only"
+    else:
+        asm = _infer_assembly(cat, pkg, desc)
+        if asm == "other":
+            packaging = str(params.get("Packaging") or "").lower()
+            if (p.get("Reeling") or any(w in packaging for w in ("reel", "cut tape"))) and not any(w in low for w in ("radial", "axial", "through hole", "ammo")):
+                asm = "smt"
+            elif any(w in low for w in ("pcb", "pin", "dip", "radial", "axial", "phone", "dc power", "din", "xlr", "potentiometer", "encoder", "led", "header", "socket", "switch", "optocoupler")):
+                asm = "tht"
+    return {"supplier": "Mouser", "sku": str(p.get("MouserPartNumber") or p.get("ManufacturerPartNumber") or ""), "mpn": str(p.get("ManufacturerPartNumber") or ""), "manufacturer": str(p.get("Manufacturer") or ""), "stock": stock, "unit_price_usd": price, "assembly": asm, "mounting": cat, "package": pkg, "description": desc, "datasheet_url": str(p.get("DataSheetUrl") or ""), "product_url": str(p.get("ProductDetailUrl") or ""), "parameters": params}
 
 
 def mouser_search(keyword: str, *, part_number: bool = False, min_stock: int = 1, limit: int = 20) -> list[dict]:
@@ -373,11 +383,9 @@ def spec_to_mouser(spec: dict) -> dict:
         return {"q": f"Bourns PTV09A {spec['value']} {'audio' if 'log' in str(spec.get('taper', '')).lower() else 'linear'}"}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "")
-        raw_pkg = str(spec.get("pkg") or "")
-        p_tok = re.sub(r"-\d+$", "", raw_pkg) if raw_pkg.upper().startswith(("SOIC", "TSSOP", "DIP")) else raw_pkg
-        return {"q": f"{part} {p_tok}".strip()}
+        return {"q": f"{part} {spec.get('pkg', '')}".strip()}
     if t == "led":
-        return {"q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')} LED", "single_led": True}
+        return {"q": f"Standard LEDs Through Hole {spec.get('color', 'red')} {spec.get('pkg', '3mm')}" if mnt != "smt" else f"{spec.get('color', 'red')} {pkg} SMD LED", "single_led": True}
     if t == "ferrite":
         return {"q": f"{spec.get('value', '600')} ohm {pkg} ferrite bead"}
     if t == "jack_1_4":
@@ -446,7 +454,8 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
         if p.get("supplier") != "module":
             if int(p.get("stock") or 0) <= 0:
                 errors.append(f"{mpn}: stock <= 0")
-            if not p.get("datasheet") and not p.get("datasheet_url"):
+            has_doc = bool(p.get("datasheet") or p.get("datasheet_url") or (p.get("supplier") == "Mouser" and p.get("product_url") and p.get("footprint")))
+            if not has_doc:
                 errors.append(f"{mpn}: no datasheet PDF or URL")
     return (False, "; ".join(errors)) if errors else (True, f"{len(parts)} parts verified")
 

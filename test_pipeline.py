@@ -330,6 +330,15 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(m["stock"], 199)
         obs = parts.parse_mouser_product({"ManufacturerPartNumber": "OLD", "AvailabilityInStock": "50", "LifecycleStatus": "Obsolete"})
         self.assertEqual(obs["stock"], 0)
+        tl = parts.parse_mouser_product({
+            "ManufacturerPartNumber": "TL072ACDT", "MouserPartNumber": "511-TL072ACDT",
+            "Manufacturer": "STMicroelectronics", "AvailabilityInStock": "142493",
+            "Category": "Operational Amplifiers - Op Amps", "Description": "Dual Low Noise JFET",
+            "ImagePath": "https://www.mouser.com/images/mouserelectronics/images/SO_8_t.jpg",
+            "DataSheetUrl": "", "ProductDetailUrl": "https://www.mouser.com/TL072ACDT",
+            "Reeling": True, "PriceBreaks": [{"Quantity": 1, "RawPrice": 0.80}], "ProductAttributes": [],
+        })
+        self.assertEqual((tl["assembly"], tl["package"], tl["stock"]), ("smt", "8-SOIC", 142493))
         self.assertIn("24", parts.spec_to_mouser({"type": "header", "positions": 24})["q"])
 
     def test_custom_fp_generates_mod_step_and_emits_pcb(self) -> None:
@@ -338,6 +347,13 @@ class SimplePipelineTests(unittest.TestCase):
             "parts": {"J3": {"type": "midi_din", "pins": {"4": "MIDI_4", "5": "MIDI_5"}}},
         }), encoding="utf-8")
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"KMDVLX-5S-N-1": {"mpn": "KMDVLX-5S-N-1", "refs": ["J3"], "footprint": None, "pin_map": None}}}), encoding="utf-8")
+        # Overlapping pads must fail loudly
+        with self.assertRaises(ValueError):
+            custom_fp.write_custom_footprint(self.proj, "KMDVLX-5S-N-1", {
+                "body": {"xmin": -7.0, "ymin": -7.0, "xmax": 7.0, "ymax": 7.0, "height_mm": 14.0},
+                "pads": [{"num": "2", "x": 2.85, "y": 0.30, "drill": 1.0, "size": 1.8}, {"num": "4", "x": 2.35, "y": 1.90, "drill": 1.0, "size": 1.8}],
+                "pin_map": {"4": "4"},
+            })
         res = custom_fp.write_custom_footprint(self.proj, "KMDVLX-5S-N-1", {
             "body": {"xmin": -9.0, "ymin": -7.0, "xmax": 9.0, "ymax": 7.0, "height_mm": 15.0},
             "pads": [{"num": "4", "x": -2.5, "y": 0.0, "drill": 1.0, "size": 1.8}, {"num": "5", "x": 2.5, "y": 0.0, "drill": 1.0, "size": 1.8}],
