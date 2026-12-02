@@ -174,7 +174,7 @@ def format_doer_contract() -> str:
         f"   - Valid types: {types_s}.\n"
         f"   - Semantic pin names ({pin_rules}). ALWAYS use `A`/`K` for diode and led (NEVER numeric `1`/`2`). ALWAYS use `+`/`-` for cap_elec.\n"
         "   - Use exact datasheet numeric pin numbers for all ICs, LDOs, DACs, and optocouplers (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+; LM1117 SOT-223: 1=GND/ADJ, 2=OUT, 3=IN; 78xx: 1=IN, 2=GND, 3=OUT; 79xx: 1=GND, 2=IN, 3=OUT). NEVER use IN/OUT/GND on LDOs.\n"
-        f'   - Optional `"board"`: `{{"width_mm": ..., "height_mm": ..., "holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}`.\n'
+        f'   - Optional `"board"`: `{{"holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}` (omit `width_mm`/`height_mm` so `pcb.py` auto-sizes to real footprint courtyards; only set them if `docs/PRODUCT_TRUTH.md` mandates exact mm enclosure dimensions).\n'
     )
 
 

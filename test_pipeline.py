@@ -770,6 +770,7 @@ class SimplePipelineTests(unittest.TestCase):
             m_q = parts.spec_to_mouser(sp)
             self.assertIsInstance(dk_q, dict)
             self.assertIsInstance(m_q, dict)
+        self.assertIn("omit `width_mm`/`height_mm`", contract_txt)
         self.assertIsNone(parts.spec_to_digikey({"type": "ic", "part": "THAT1646"})["cat"])
         for t, aliases in kicad_lib._PIN_ALIASES.items():
             for ak in aliases:
