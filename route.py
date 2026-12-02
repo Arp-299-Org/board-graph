@@ -486,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         import kipy  # noqa: F401
     except ImportError:
         py = _find_ipc_python()
-        if py and os.path.realpath(py) != os.path.realpath(sys.executable):
+        if py and os.path.abspath(py) != os.path.abspath(sys.executable):
             os.execv(py, [py, "-B", __file__, *(argv if argv is not None else sys.argv[1:])])
         raise
     ap = argparse.ArgumentParser(description=__doc__)
