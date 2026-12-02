@@ -417,6 +417,20 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["failed_nets"], [])
 
+        # Power track (0.50mm) near board edge must maintain >= 0.50mm copper-to-edge clearance
+        edge_pads = [
+            route.Pad(2.0, 1.5, 1.5, 1.0, 2.5, 2.0, "V9", (0, 1)),
+            route.Pad(22.0, 1.5, 21.5, 1.0, 22.5, 2.0, "V9", (0, 1)),
+            route.Pad(12.0, 3.0, 10.0, 1.8, 14.0, 4.2, "BLK", (0, 1)),
+        ]
+        eres = route.GridRouter(25.0, 15.0, edge_pads).route_all()
+        self.assertTrue(eres["ok"], eres)
+        for _net, _lay, x1, y1, x2, y2, w in eres["tracks"]:
+            for x, y in ((x1, y1), (x2, y2)):
+                self.assertGreaterEqual(min(x, 25.0 - x, y, 15.0 - y) - w / 2.0, 0.50 - 1e-6)
+        for _net, vx, vy in eres["vias"]:
+            self.assertGreaterEqual(min(vx, 25.0 - vx, vy, 15.0 - vy) - 0.30, 0.50 - 1e-6)
+
     def test_pass1_pass2_subtractive_invariants(self) -> None:
         # 1. R-notation & numeric normalization
         self.assertEqual(parts._norm_r("4k7"), "4.7 kOhms")

@@ -45,7 +45,7 @@ class Pad:
 
 
 class GridRouter:
-    def __init__(self, width_mm: float, height_mm: float, pads: list[Pad], *, grid_mm: float = 0.125, clearance_mm: float = 0.22, edge_mm: float = 0.60):
+    def __init__(self, width_mm: float, height_mm: float, pads: list[Pad], *, grid_mm: float = 0.125, clearance_mm: float = 0.22, edge_mm: float = 0.55):
         self.w = width_mm
         self.h = height_mm
         self.pads = pads
@@ -150,9 +150,10 @@ class GridRouter:
                 if ex * ex + ey * ey <= r2:
                     buf[row + gx] = val
 
-    def _mark_edges(self, bufs: tuple[bytearray, ...]) -> None:
+    def _mark_edges(self, bufs: tuple[bytearray, ...], margin_mm: float | None = None) -> None:
         nx, ny, g = self.nx, self.ny, self.g
-        em = max(1, int(math.ceil(self.edge / g)))
+        m = self.edge if margin_mm is None else margin_mm
+        em = max(1, int(math.ceil(m / g)))
         for gy in range(ny):
             row = gy * nx
             if gy < em or gy >= ny - em:
@@ -167,7 +168,8 @@ class GridRouter:
         lsz = self._lsz
         blocked = [bytearray(lsz), bytearray(lsz)]
         via_blk = bytearray(lsz)
-        self._mark_edges((blocked[0], blocked[1], via_blk))
+        self._mark_edges((blocked[0], blocked[1]), self.edge + track_w / 2.0)
+        self._mark_edges((via_blk,), self.edge + 0.35)
 
         pad_infl = self.clr + track_w / 2.0
         via_infl = self.clr + 0.35
