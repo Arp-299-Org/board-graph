@@ -6,8 +6,10 @@ import argparse
 import concurrent.futures
 import csv
 import hashlib
+import json
 import math
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +29,7 @@ def _write_bom(project_dir: pathlib.Path, bom_path: pathlib.Path) -> tuple[int, 
     smt_refs: set[str] = set()
     item_no = 0
     for mpn, info in (parts_data.get("parts") or {}).items():
-        if str(info.get("assembly") or "").lower() in ("module", "pcb_feature"):
+        if kicad_lib.is_virtual_part(info):
             continue
         refs = sorted(info.get("refs") or [])
         if not refs:
@@ -80,6 +82,152 @@ def _normalize_cpl(raw_pos: pathlib.Path, cpl_path: pathlib.Path, smt_refs: set[
         w.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
         w.writerows(rows)
     return len(rows)
+
+
+_SHA_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^/\\]+)$")
+
+
+def _read_csv_rows(p: pathlib.Path) -> tuple[list[str], list[list[str]]]:
+    with p.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    return (rows[0], rows[1:]) if rows else ([], [])
+
+
+def verify_fab(project_dir: pathlib.Path, *, check_freshness: bool = True) -> dict:
+    """Single source of truth for fabrication package validity & cryptographic lineage."""
+    fab_dir = project_dir / "board" / "fab"
+    sums_p = fab_dir / "SHA256SUMS.txt"
+    empty = {
+        "ok": False, "state": "missing", "detail": "not packaged", "errors": ["missing SHA256SUMS.txt"],
+        "bom_file": None, "bom_hdr": [], "bom_rows": [], "cpl_file": None, "cpl_hdr": [], "cpl_rows": [],
+        "gerbers_zip": None, "gerbers": [], "ipc": None, "sha": [],
+    }
+    if not sums_p.is_file():
+        return empty
+
+    errors: list[str] = []
+    sha_lines: list[dict] = []
+    seen_files: set[str] = set()
+    bom_files, cpl_files, zip_files, ipc_files = [], [], [], []
+    bom_hdr, bom_rows, cpl_hdr, cpl_rows, zip_members = [], [], [], [], []
+
+    raw_lines = [ln for ln in sums_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if not raw_lines:
+        errors.append("empty SHA256SUMS.txt")
+
+    for ln in raw_lines:
+        m = _SHA_LINE_RE.match(ln.strip())
+        if not m:
+            errors.append(f"malformed SHA256SUMS line: {ln[:40]}")
+            continue
+        want_sha, fname = m.group(1), m.group(2)
+        if fname in ("..", ".") or fname in seen_files:
+            errors.append(f"invalid/duplicate entry {fname}")
+            continue
+        seen_files.add(fname)
+        fpath = fab_dir / fname
+        if not fpath.is_file() or fpath.stat().st_size == 0:
+            errors.append(f"missing/empty {fname}")
+            sha_lines.append({"file": fname, "sha256": want_sha[:12], "ok": False})
+            continue
+        got_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        ok_h = got_sha == want_sha
+        if not ok_h:
+            errors.append(f"sha mismatch {fname}")
+        sha_lines.append({"file": fname, "sha256": want_sha[:12], "ok": ok_h})
+
+        fl = fname.lower()
+        if fl.endswith("_gerbers.zip"):
+            zip_files.append(fname)
+            try:
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    zip_members = sorted(zf.namelist())
+                if not zip_members or not any(n.lower().endswith(".drl") for n in zip_members):
+                    errors.append(f"{fname}: missing .drl drill file")
+                if not any("f_silk" in n.lower() for n in zip_members):
+                    errors.append(f"{fname}: missing F.SilkS Gerber")
+            except Exception:
+                errors.append(f"corrupt {fname}")
+        elif fl.endswith("_bom.csv"):
+            bom_files.append(fname)
+            try:
+                bom_hdr, bom_rows = _read_csv_rows(fpath)
+                if not bom_hdr or not bom_rows:
+                    errors.append(f"{fname}: empty BOM")
+            except Exception:
+                errors.append(f"corrupt {fname}")
+        elif fl.endswith("_cpl.csv"):
+            cpl_files.append(fname)
+            try:
+                cpl_hdr, cpl_rows = _read_csv_rows(fpath)
+                if not cpl_hdr:
+                    errors.append(f"{fname}: empty CPL header")
+            except Exception:
+                errors.append(f"corrupt {fname}")
+        elif fl == "netlist.ipc":
+            ipc_files.append(fname)
+
+    if len(zip_files) != 1:
+        errors.append("missing *_gerbers.zip in SHA256SUMS.txt")
+    if len(bom_files) != 1:
+        errors.append("missing *_BOM.csv in SHA256SUMS.txt")
+    if len(cpl_files) != 1:
+        errors.append("missing *_CPL.csv in SHA256SUMS.txt")
+    if len(ipc_files) != 1:
+        errors.append("missing netlist.ipc in SHA256SUMS.txt")
+
+    stale = False
+    if not errors and check_freshness:
+        meta_p = fab_dir / "fab_meta.json"
+        cj_p, pj_p = project_dir / "circuit.json", project_dir / "parts.json"
+        try:
+            pcb_p = kicad_lib.select_pcb(project_dir)
+        except Exception:
+            pcb_p = None
+        if meta_p.is_file():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                if cj_p.is_file() and meta.get("circuit_sha256") and meta["circuit_sha256"] != kicad_lib.file_sha256(cj_p):
+                    stale = True
+                if pj_p.is_file() and meta.get("parts_sha256") and meta["parts_sha256"] != kicad_lib.file_sha256(pj_p):
+                    stale = True
+                if pcb_p and pcb_p.is_file() and meta.get("pcb_sha256") and meta["pcb_sha256"] != kicad_lib.file_sha256(pcb_p):
+                    stale = True
+            except Exception:
+                stale = True
+        else:
+            mt_fab = sums_p.stat().st_mtime
+            mt_in = max(
+                cj_p.stat().st_mtime if cj_p.is_file() else 0.0,
+                pj_p.stat().st_mtime if pj_p.is_file() else 0.0,
+                pcb_p.stat().st_mtime if (pcb_p and pcb_p.is_file()) else 0.0,
+            )
+            if mt_fab + 0.05 < mt_in:
+                stale = True
+
+    if errors:
+        state, detail = "fail", "; ".join(errors)[:100]
+    elif stale:
+        state, detail = "stale", "older than pcb/parts/circuit"
+    else:
+        state, detail = "verified", f"BOM={len(bom_rows)} CPL={len(cpl_rows)} SHA256 OK"
+
+    return {
+        "ok": state == "verified",
+        "state": state,
+        "detail": detail,
+        "errors": errors,
+        "bom_file": bom_files[0] if bom_files else None,
+        "bom_hdr": bom_hdr,
+        "bom_rows": bom_rows,
+        "cpl_file": cpl_files[0] if cpl_files else None,
+        "cpl_hdr": cpl_hdr,
+        "cpl_rows": cpl_rows,
+        "gerbers_zip": zip_files[0] if zip_files else None,
+        "gerbers": zip_members,
+        "ipc": ipc_files[0] if ipc_files else None,
+        "sha": sha_lines,
+    }
 
 
 def package_project(project_dir: pathlib.Path, *, skip_drc: bool = False) -> dict:
@@ -143,12 +291,22 @@ def package_project(project_dir: pathlib.Path, *, skip_drc: bool = False) -> dic
                 raise RuntimeError(f"missing or empty deliverable: {p.name}")
         sums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in deliverables]
         (stage_dir / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+        fab_meta = {
+            "circuit_sha256": kicad_lib.file_sha256(project_dir / "circuit.json") if (project_dir / "circuit.json").is_file() else None,
+            "parts_sha256": kicad_lib.file_sha256(project_dir / "parts.json") if (project_dir / "parts.json").is_file() else None,
+            "pcb_sha256": kicad_lib.file_sha256(pcb_path) if pcb_path.is_file() else None,
+        }
+        (stage_dir / "fab_meta.json").write_text(json.dumps(fab_meta, indent=2) + "\n", encoding="utf-8")
 
         fab_dir = project_dir / "board" / "fab"
         kicad_lib.atomic_swap_dir(stage_dir, fab_dir)
     except Exception:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
+
+    ver = verify_fab(project_dir, check_freshness=True)
+    if not ver["ok"]:
+        raise RuntimeError(f"packaged fab failed self-verification ({ver['state']}): {ver['detail']}")
 
     return {
         "ok": True,

@@ -194,6 +194,7 @@ class GridRouter:
 
         for net, vx, vy in self.routed_vias:
             if net == cur_net:
+                self._mark_capsule(via_blk, vx, vy, vx, vy, 0.60, 1)
                 continue
             r = 0.30 + self.clr + track_w / 2.0
             self._mark_capsule(blocked[0], vx, vy, vx, vy, r, 1)
@@ -615,8 +616,9 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
     from kipy.util import from_mm, to_mm
 
     cli = kicad_lib.kicad_cli()
-    sock = pathlib.Path(tempfile.gettempdir()) / f"route-{os.getpid()}-{int(time.time() * 1000)}.sock"
-    err_log = pathlib.Path(tempfile.gettempdir()) / f"route-{os.getpid()}-stderr.log"
+    stamp_ms = int(time.time() * 1000)
+    sock = pathlib.Path(tempfile.gettempdir()) / f"route-{os.getpid()}-{stamp_ms}.sock"
+    err_log = pathlib.Path(tempfile.gettempdir()) / f"route-{os.getpid()}-{stamp_ms}-stderr.log"
     sock.unlink(missing_ok=True)
     err_fh = err_log.open("w+", encoding="utf-8")
     proc = subprocess.Popen([cli, "api-server", "--socket", str(sock), str(pcb_path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err_fh, start_new_session=True)
@@ -715,6 +717,8 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
             poly.outline.closed = True
             z.outline = poly
             new_items.append(z)
+        if cancel and cancel.is_set():
+            return {"ok": False, "cancelled": True, "failed_nets": [], "unconnected": -1, "errors": ["cancelled"], "tracks": 0, "vias": 0, "det_route_sec": round(time.monotonic() - t0, 3), "det_drc_sec": 0.0, "det_render_sec": 0.0}
         board.create_items(new_items)
         board.push_commit(commit, "route.py")
         board.refill_zones()
@@ -740,6 +744,8 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
         err_log.unlink(missing_ok=True)
         sock.unlink(missing_ok=True)
 
+    if cancel and cancel.is_set():
+        return {"ok": False, "cancelled": True, "failed_nets": [], "unconnected": -1, "errors": ["cancelled"], "tracks": len(res["tracks"]), "vias": len(res["vias"]), "det_route_sec": det_route, "det_drc_sec": 0.0, "det_render_sec": 0.0}
     stage_dir = pcb_path.parent / "_renders_routed"
     if stage_dir.exists():
         import shutil
@@ -748,6 +754,8 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
     drc = kicad_lib.run_drc(pcb_path, stage_dir / "drc_routed.json", refill_zones=True, allow_unconnected=False)
     errs = list(drc["errors"])
     det_render = 0.0
+    if cancel and cancel.is_set():
+        return {"ok": False, "cancelled": True, "failed_nets": [], "unconnected": drc["unconnected"], "errors": ["cancelled"], "tracks": len(res["tracks"]), "vias": len(res["vias"]), "det_route_sec": det_route, "det_drc_sec": drc["det_drc_sec"], "det_render_sec": 0.0}
     if render:
         _, r_errs, det_render = kicad_lib.render_views(pcb_path, stage_dir, prefix="", include_iso=True, svg_layers="F.Cu,B.Cu,Edge.Cuts")
         errs += r_errs

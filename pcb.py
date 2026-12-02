@@ -222,34 +222,34 @@ def load_design(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = No
             continue
         if str(pinfo.get("supplier") or "").lower() == "module":
             continue
-        fp_ref, pmap = pinfo.get("footprint"), pinfo.get("pin_map")
+        fp_ref = pinfo.get("footprint")
         if not fp_ref:
             errs.append(f"{ref} ({pinfo.get('mpn', '?')}): missing footprint")
-            continue
-        if not pmap:
-            errs.append(f"{ref} ({pinfo.get('mpn', '?')}): missing pin_map")
             continue
         mod_path = _resolve_mod_path(project_dir, fp_ref, idx)
         if not mod_path:
             errs.append(f"{ref}: footprint file not found for {fp_ref}")
             continue
         cpins = cspec.get("pins") or {}
-        unmapped = [pin for pin in cpins if pin not in pmap]
-        if unmapped:
-            errs.append(f"{ref} ({pinfo.get('mpn', '?')}): pins missing from pin_map: {unmapped}")
-            continue
         mod_text = mod_path.read_text(encoding="utf-8", errors="ignore")
         mod_ast = parse_sexp(mod_text)
+        try:
+            pmap = kicad_lib.validate_pin_map(
+                pinfo.get("pin_map"),
+                kicad_lib.extract_ast_pads(mod_ast),
+                list(cpins.keys()),
+                label=f"{ref} ({pinfo.get('mpn', '?')})",
+            )
+        except ValueError as exc:
+            errs.append(str(exc))
+            continue
         bbox = _fp_bbox(mod_ast)
         assert bbox is not None
-        pad_to_net = {str(pmap[pin]): str(net) for pin, net in cpins.items()}
+        pad_to_net = {pmap[pin]: str(net) for pin, net in cpins.items()}
         val = str(cspec.get("value") or cspec.get("part") or pinfo.get("mpn") or ref)
-        m3d = pinfo.get("model_3d")
-        if m3d and not pathlib.Path(m3d).is_absolute():
-            m3d = str((project_dir / m3d).resolve())
         items.append({
             "ref": ref, "type": str(cspec.get("type") or ""), "value": val,
-            "fp_ref": fp_ref, "model_3d": m3d, "mod_ast": mod_ast,
+            "fp_ref": fp_ref, "mod_ast": mod_ast,
             "bbox": bbox, "w": round(bbox[2] - bbox[0], 2), "h": round(bbox[3] - bbox[1], 2),
             "outward_axis": _local_outward_axis(mod_ast),
             "pad_to_net": pad_to_net,
@@ -277,7 +277,7 @@ def _extract_locked_overrides(overrides: dict | None) -> dict[str, dict]:
         return {}
     locked: dict[str, dict] = {}
     for ref, ov in (overrides.get("overrides") or {}).items():
-        if isinstance(ov, dict):
+        if ref != "board" and isinstance(ov, dict):
             locked[ref] = ov
     for ref, ov in (overrides.get("parts") or {}).items():
         if ref in locked or not isinstance(ov, dict):
@@ -627,11 +627,10 @@ def _embed_fp(
     y: float,
     rot: float,
     pad_to_net: dict[str, str],
-    abs_step: str | None,
 ) -> str:
     node = copy.deepcopy(mod_ast)
     node[1] = _quote(fp_ref)
-    drop = {"version", "generator", "generator_version", "uuid", "at", "transform", "model"}
+    drop = {"version", "generator", "generator_version", "uuid", "at", "transform"}
     node[2:] = [c for c in node[2:] if not (isinstance(c, list) and c and c[0] in drop)]
     _regen_uuids(node)
 
@@ -672,13 +671,6 @@ def _embed_fp(
             else:
                 at.append(f"{new_r:g}")
 
-    if abs_step:
-        node.append([
-            "model", _quote(abs_step.replace("\\", "/")),
-            ["offset", ["xyz", "0", "0", "0"]],
-            ["scale", ["xyz", "1", "1", "1"]],
-            ["rotate", ["xyz", "0", "0", "0"]],
-        ])
     return "\t" + dump_sexp(node, indent=1) + "\n"
 
 
@@ -686,8 +678,15 @@ def emit_pcb(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None)
     t0 = time.monotonic()
     idx = idx or kicad_lib.index()
     circuit, items = load_design(project_dir, idx)
+    cj_sha = kicad_lib.file_sha256(project_dir / "circuit.json")
+    pj_sha = kicad_lib.file_sha256(project_dir / "parts.json")
     pl_path = project_dir / "placement.json"
     overrides = json.loads(pl_path.read_text(encoding="utf-8")) if pl_path.is_file() else {}
+    if overrides and (
+        (overrides.get("circuit_sha256") and overrides["circuit_sha256"] != cj_sha)
+        or (overrides.get("parts_sha256") and overrides["parts_sha256"] != pj_sha)
+    ):
+        overrides = {}
     board_cfg = {**(circuit.get("board") or {}), **((overrides.get("overrides") or {}).get("board") or {})}
 
     holes = str(board_cfg.get("holes") or "4xM3")
@@ -699,11 +698,13 @@ def emit_pcb(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None)
     pl_out: dict = {
         "board": board_meta,
         "parts": placed,
-        "circuit_sha256": kicad_lib.file_sha256(project_dir / "circuit.json"),
-        "parts_sha256": kicad_lib.file_sha256(project_dir / "parts.json"),
+        "circuit_sha256": cj_sha,
+        "parts_sha256": pj_sha,
     }
     if overrides.get("overrides"):
-        pl_out["overrides"] = overrides["overrides"]
+        pruned = {k: v for k, v in overrides["overrides"].items() if k == "board" or k in placed}
+        if pruned:
+            pl_out["overrides"] = pruned
     pl_path.write_text(json.dumps(pl_out, indent=2) + "\n", encoding="utf-8")
 
     W, H = board_meta["width_mm"], board_meta["height_mm"]
@@ -711,16 +712,30 @@ def emit_pcb(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None)
     for (x1, y1), (x2, y2) in (((0, 0), (W, 0)), ((W, 0), (W, H)), ((W, H), (0, H)), ((0, H), (0, 0))):
         chunks.append(f'\t(gr_line (start {x1:.3f} {y1:.3f}) (end {x2:.3f} {y2:.3f}) (stroke (width 0.15) (type solid)) (layer "Edge.Cuts") (uuid "{uuid.uuid4()}"))\n')
     if W >= 30.0:
-        title = _quote(str(circuit.get("name") or kicad_lib.board_slug(project_dir)))
-        chunks.append(f'\t(gr_text {title} (at {W / 2:.2f} 2.0 0) (layer "F.SilkS") (uuid "{uuid.uuid4()}") (effects (font (size 1.0 1.0) (thickness 0.15))))\n')
+        title_str = str(circuit.get("name") or kicad_lib.board_slug(project_dir))
+        title = _quote(title_str)
+        placed_boxes = []
+        for it in items:
+            p = placed[it["ref"]]
+            rx0, ry0, rx1, ry1 = rot_bbox(it["bbox"], p["rot"])
+            placed_boxes.append((it["ref"], p["x"] + rx0, p["y"] + ry0, p["x"] + rx1, p["y"] + ry1))
+        tw = min(W - 12.0, max(10.0, len(title_str) * 0.9))
+        ty = None
+        for cand_y in (2.0, H - 2.0):
+            tbox = (W / 2.0 - tw / 2.0, cand_y - 1.0, W / 2.0 + tw / 2.0, cand_y + 1.0)
+            if not _overlaps(tbox, placed_boxes, gap=0.3):
+                ty = cand_y
+                break
+        if ty is not None:
+            chunks.append(f'\t(gr_text {title} (at {W / 2:.2f} {ty:.2f} 0) (layer "F.SilkS") (uuid "{uuid.uuid4()}") (effects (font (size 1.0 1.0) (thickness 0.15))))\n')
 
     if mh_ast is not None:
         for i, (hx, hy) in enumerate(((mh_inset, mh_inset), (W - mh_inset, mh_inset), (mh_inset, H - mh_inset), (W - mh_inset, H - mh_inset)), 1):
-            chunks.append(_embed_fp(mh_ast, mh_ref, f"H{i}", holes.split("x")[-1], hx, hy, 0.0, {}, None))
+            chunks.append(_embed_fp(mh_ast, mh_ref, f"H{i}", holes.split("x")[-1], hx, hy, 0.0, {}))
 
     for it in items:
         p = placed[it["ref"]]
-        chunks.append(_embed_fp(it["mod_ast"], it["fp_ref"], it["ref"], it["value"], p["x"], p["y"], p["rot"], it["pad_to_net"], it["model_3d"]))
+        chunks.append(_embed_fp(it["mod_ast"], it["fp_ref"], it["ref"], it["value"], p["x"], p["y"], p["rot"], it["pad_to_net"]))
 
     chunks.append(")\n")
     out_dir = project_dir / "board"
@@ -730,9 +745,12 @@ def emit_pcb(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None)
     return pcb_path, board_meta, round(time.monotonic() - t0, 3)
 
 
-def check_and_render(pcb_path: pathlib.Path, out_dir: pathlib.Path) -> dict:
+def check_and_render(pcb_path: pathlib.Path, out_dir: pathlib.Path, *, render: bool = True) -> dict:
     drc = kicad_lib.run_drc(pcb_path, out_dir / "drc.json", allow_unconnected=True)
-    renders, r_errs, dt_render = kicad_lib.render_views(pcb_path, out_dir)
+    if render:
+        renders, r_errs, dt_render = kicad_lib.render_views(pcb_path, out_dir)
+    else:
+        renders, r_errs, dt_render = [], [], 0.0
     errors = list(drc["errors"]) + r_errs
     return {
         "ok": len(errors) == 0,

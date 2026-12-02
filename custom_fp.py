@@ -17,7 +17,6 @@ REPO = pathlib.Path(__file__).resolve().parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 import kicad_lib
-import pcb
 
 
 def write_box_step(
@@ -135,28 +134,30 @@ def normalize_pads(pads: list[dict]) -> list[dict]:
         if not isinstance(p, dict) or "x" not in p or "y" not in p:
             raise ValueError(f"pad[{i}]: missing x/y coordinates")
         x, y = float(p["x"]), float(p["y"])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError(f"pad[{i}]: non-finite x/y coordinates")
         if p.get("npth") or p.get("type") == "npth":
             dr = float(p.get("drill", 0))
-            if dr <= 0:
+            if not math.isfinite(dr) or dr <= 0:
                 raise ValueError(f"pad[{i}] (npth): drill must be > 0")
             out.append({"kind": "npth", "num": "", "x": x, "y": y, "w": dr, "h": dr, "drill": dr, "shape": "circle"})
             continue
         num = str(p.get("num") or "").strip()
-        if not num:
-            raise ValueError(f"pad[{i}]: missing pad num")
+        if not num or any(ch in num for ch in ('"', "\n", "\r", "(", ")")):
+            raise ValueError(f"pad[{i}]: invalid pad num {num!r}")
         if num in seen_nums:
             raise ValueError(f"duplicate pad num '{num}'")
         seen_nums.add(num)
         if p.get("smd"):
             w = float(p.get("w", p.get("size", 0)))
             h = float(p.get("h", p.get("size", 0)))
-            if w <= 0 or h <= 0:
+            if not (math.isfinite(w) and math.isfinite(h)) or w <= 0 or h <= 0:
                 raise ValueError(f"pad {num} (smd): w and h must be > 0")
             out.append({"kind": "smd", "num": num, "x": x, "y": y, "w": w, "h": h, "drill": 0.0, "shape": "rect"})
         else:
             dr = float(p.get("drill", 0))
             sz = float(p.get("size", 0))
-            if dr <= 0 or sz <= 0:
+            if not (math.isfinite(dr) and math.isfinite(sz)) or dr <= 0 or sz <= 0:
                 raise ValueError(f"pad {num} (thru_hole): drill and size must be > 0")
             shape = "rect" if num == "1" else "circle"
             out.append({"kind": "thru_hole", "num": num, "x": x, "y": y, "w": sz, "h": sz, "drill": dr, "shape": shape})
@@ -215,28 +216,18 @@ def write_custom_footprint(
     update_parts_json: bool = True,
 ) -> dict:
     body = spec["body"]
+    if "height_mm" not in body or body["height_mm"] is None:
+        raise ValueError(f"{mpn}: body missing height_mm")
     xmin, ymin, xmax, ymax = float(body["xmin"]), float(body["ymin"]), float(body["xmax"]), float(body["ymax"])
-    height_mm = float(body.get("height_mm", 10.0))
-    if xmin >= xmax or ymin >= ymax or not (0.0 < height_mm <= 300.0) or (xmax - xmin) > 300.0 or (ymax - ymin) > 300.0:
+    height_mm = float(body["height_mm"])
+    if not all(math.isfinite(v) for v in (xmin, ymin, xmax, ymax, height_mm)) or xmin >= xmax or ymin >= ymax or not (0.0 < height_mm <= 300.0) or (xmax - xmin) > 300.0 or (ymax - ymin) > 300.0:
         raise ValueError(f"{mpn}: invalid body bounds x=[{xmin},{xmax}] y=[{ymin},{ymax}] h={height_mm}")
     norm_pads = normalize_pads(spec["pads"])
     if pad_errs := validate_pads(spec["pads"]):
         raise ValueError(f"{mpn}: pad geometry invalid: {'; '.join(pad_errs)}")
 
-    pin_map = spec.get("pin_map")
-    if not isinstance(pin_map, dict) or not pin_map:
-        raise ValueError(f"{mpn}: pin_map must be a non-empty dict")
     elec_nums = {p["num"] for p in norm_pads if p["kind"] != "npth"}
-    missing = [f"{k}->{v}" for k, v in pin_map.items() if str(v) not in elec_nums]
-    if missing:
-        raise ValueError(f"{mpn}: pin_map targets not in electrical pads: {missing}")
-    targets = [str(v) for v in pin_map.values()]
-    if len(targets) != len(set(targets)):
-        raise ValueError(f"{mpn}: pin_map maps multiple pins to the same pad: {pin_map}")
-    if expected_pins:
-        unmapped = [p for p in expected_pins if p not in pin_map]
-        if unmapped:
-            raise ValueError(f"{mpn}: pin_map missing circuit pins: {unmapped}")
+    pin_map = kicad_lib.validate_pin_map(spec.get("pin_map"), elec_nums, expected_pins, label=mpn)
 
     safe = kicad_lib.safe_name(mpn)
     step_rel = f"board/models/{safe}.step"
@@ -259,7 +250,7 @@ def write_custom_footprint(
             pad_blocks.append(f'\t(pad "{p["num"]}" thru_hole {p["shape"]} (at {px:.3f} {py:.3f}) (size {p["w"]:.3f} {p["h"]:.3f}) (drill {p["drill"]:.3f}) (layers "*.Cu" "*.Mask") (uuid "{uuid.uuid4()}"))')
 
     p1 = next((p for p in norm_pads if p["num"] == "1"), norm_pads[0])
-    dot_x, dot_y = max(cx0 + 0.25, xmin - 0.35), p1["y"]
+    dot_x, dot_y = cx0 + 0.25, p1["y"]
     mod_lines = [
         f'(footprint "{safe}"',
         '\t(version 20260206)',
@@ -284,37 +275,9 @@ def write_custom_footprint(
         data = json.loads(pj.read_text(encoding="utf-8"))
         if mpn in (data.get("parts") or {}):
             data["parts"][mpn].update({"footprint": f"local:{safe}", "model_3d": step_rel, "pin_map": pin_map, "hydration": "custom_ready"})
+            data["parts"][mpn].pop("hydration_error", None)
             pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return {"footprint": f"local:{safe}", "model_3d": step_rel, "pin_map": pin_map}
-
-
-def fill_missing_steps(project_dir: pathlib.Path) -> int:
-    pj = project_dir / "parts.json"
-    data = json.loads(pj.read_text(encoding="utf-8"))
-    idx = kicad_lib.index()
-    filled = 0
-    for mpn, info in (data.get("parts") or {}).items():
-        fp_ref = info.get("footprint")
-        if not fp_ref or info.get("model_3d"):
-            continue
-        mod_path = pcb._resolve_mod_path(project_dir, fp_ref, idx)
-        if not mod_path:
-            continue
-        mod_text = mod_path.read_text(encoding="utf-8", errors="ignore")
-        x0, y0, x1, y1 = pcb._fp_bbox(mod_text, layers=("F.Fab",)) or pcb._fp_bbox(mod_text)
-        if (x1 - x0) > 1.0:
-            x0, x1 = x0 + 0.3, x1 - 0.3
-        if (y1 - y0) > 1.0:
-            y0, y1 = y0 + 0.3, y1 - 0.3
-        h = 2.0 if info.get("assembly") == "smt" else 10.0
-        safe = kicad_lib.safe_name(mpn)
-        step_rel = f"board/models/{safe}.step"
-        write_box_step(project_dir / step_rel, x0, y0, x1, y1, h, safe, flip_y=True)
-        info["model_3d"] = step_rel
-        filled += 1
-    if filled:
-        pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return filled
 
 
 def write_api500_edge_footprint(project_dir: pathlib.Path) -> pathlib.Path:
@@ -335,7 +298,7 @@ def write_api500_edge_footprint(project_dir: pathlib.Path) -> pathlib.Path:
         '\t(property "Reference" "REF**" (at 0 -31.200 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))',
         '\t(property "Value" "API500_Edge_15pin" (at 0 31.200 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))',
         '\t(attr board_only exclude_from_pos_files exclude_from_bom)',
-        '\t(fp_rect (start -4.400 -29.800) (end 5.800 29.800) (stroke (width 0.10) (type solid)) (fill none) (layer "F.Fab"))',
+        '\t(fp_rect (start -4.400 -29.800) (end 4.500 29.800) (stroke (width 0.10) (type solid)) (fill none) (layer "F.Fab"))',
         '\t(fp_rect (start -4.800 -30.000) (end 4.800 30.000) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))',
         *pad_lines,
         ')',
@@ -375,7 +338,7 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
     log_dir = project_dir.parent if project_dir.name == "_draft" else project_dir
     todo: list[tuple[str, dict, list[str], pathlib.Path | None]] = []
     for mpn, info in (data.get("parts") or {}).items():
-        if str(info.get("supplier") or "").lower() in ("module", "pcb_feature"):
+        if kicad_lib.is_virtual_part(info):
             continue
         if info.get("footprint") and info.get("pin_map"):
             continue
@@ -385,23 +348,21 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
                 if pin not in pins:
                     pins.append(pin)
         ds = kicad_lib.resolve_datasheet_path(project_dir, info.get("datasheet"))
-        if not ds or not ds.is_file():
-            dl = parts.try_download_pdf(str(info.get("datasheet_url") or ""), project_dir / "datasheets", mpn)
-            if dl:
-                info["datasheet"] = dl
-                ds = project_dir / "datasheets" / dl
+        if not kicad_lib.is_valid_pdf(ds):
+            exact_pdf = project_dir / "datasheets" / f"{kicad_lib.safe_name(mpn)}.pdf"
+            if kicad_lib.is_valid_pdf(exact_pdf):
+                info["datasheet"] = exact_pdf.name
+                ds = exact_pdf
                 pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        if (not ds or not ds.is_file()) and not info.get("manufacturer"):
+            else:
+                dl = parts.try_download_pdf(str(info.get("datasheet_url") or ""), project_dir / "datasheets", mpn)
+                if dl:
+                    info["datasheet"] = dl
+                    ds = project_dir / "datasheets" / dl
+                    pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        if not kicad_lib.is_valid_pdf(ds) and not info.get("manufacturer"):
             raise RuntimeError(f"{mpn}: no local datasheet PDF available (refusing to hallucinate footprint without datasheet)")
-        todo.append((mpn, info, pins, ds if (ds and ds.is_file()) else None))
-
-    def _valid_pdf(p: pathlib.Path | None) -> bool:
-        if not p or not p.is_file():
-            return False
-        try:
-            return p.read_bytes()[:5] == b"%PDF-"
-        except OSError:
-            return False
+        todo.append((mpn, info, pins, ds if kicad_lib.is_valid_pdf(ds) else None))
 
     def _hydrate_one(item: tuple[str, dict, list[str], pathlib.Path | None]) -> tuple[str, dict]:
         mpn, info, pins, ds = item
@@ -446,15 +407,9 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
         for _attempt in range(3):
             msg = prompt if not last_err else f"Your footprint JSON failed validation:\n{last_err}\nFix the issue from the datasheet and return ONLY the corrected ```json ... ``` block."
             rc, out = sess.say(msg)
-            if not _valid_pdf(active_ds):
-                if _valid_pdf(target_pdf):
-                    active_ds = target_pdf
-                elif (project_dir / "datasheets").is_dir():
-                    for cand in sorted((project_dir / "datasheets").glob("*.pdf")):
-                        if safe.lower() in cand.stem.lower() and _valid_pdf(cand):
-                            active_ds = cand
-                            break
-            if not _valid_pdf(active_ds):
+            if not kicad_lib.is_valid_pdf(active_ds) and kicad_lib.is_valid_pdf(target_pdf):
+                active_ds = target_pdf
+            if not kicad_lib.is_valid_pdf(active_ds):
                 last_err = f"no valid local %PDF- saved at {target_pdf} (refusing to hallucinate footprint without a verified datasheet PDF)"
                 continue
             spec = kicad_lib.extract_json_block(out) if rc == 0 else None
@@ -472,9 +427,9 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
                         except OSError:
                             pass
                 return mpn, res
-            except Exception as exc:
+            except (ValueError, KeyError, TypeError) as exc:
                 last_err = str(exc)
-        if not _valid_pdf(active_ds):
+        if not kicad_lib.is_valid_pdf(active_ds):
             raise RuntimeError(f"{mpn}: no local datasheet PDF available (refusing to hallucinate footprint without datasheet): {last_err}")
         raise RuntimeError(f"failed to build valid custom footprint for {mpn}: {last_err}")
 
@@ -493,26 +448,22 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
                 data["parts"][mpn].pop("hydration_error", None)
         pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
-    filled = fill_missing_steps(project_dir)
     det_s = max(0.0, (time.monotonic() - t0) - llm_wall)
-    return {"custom_built": built, "steps_filled": filled, "llm_s": round(llm_wall, 2), "det_s": round(det_s, 2)}
+    return {"custom_built": built, "llm_s": round(llm_wall, 2), "det_s": round(det_s, 2)}
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("apply"); a.add_argument("project", type=pathlib.Path); a.add_argument("mpn"); a.add_argument("--spec", type=pathlib.Path, required=True)
-    sub.add_parser("fill-steps").add_argument("project", type=pathlib.Path)
     sub.add_parser("hydrate").add_argument("project", type=pathlib.Path)
     args = ap.parse_args(argv)
     if args.cmd == "apply":
         res = write_custom_footprint(args.project, args.mpn, json.loads(args.spec.read_text(encoding="utf-8")))
         print(f"CUSTOM_FP {args.mpn} -> {res['footprint']} step={res['model_3d']}")
-    elif args.cmd == "fill-steps":
-        print(f"FILLED_STEPS={fill_missing_steps(args.project)}")
     else:
         rep = hydrate_custom_parts(args.project)
-        print(f"HYDRATE custom_built={rep['custom_built']} steps_filled={rep['steps_filled']} llm={rep['llm_s']}s det={rep['det_s']}s")
+        print(f"HYDRATE custom_built={rep['custom_built']} llm={rep['llm_s']}s det={rep['det_s']}s")
     return 0
 
 

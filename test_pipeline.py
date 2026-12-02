@@ -554,7 +554,7 @@ class SimplePipelineTests(unittest.TestCase):
             '\t(property "Reference" "REF**")\n\t(property "Value" "a\\"b")\n\t(layer "F.Cu")\n'
             '\t(pad "1" smd rect (at 1 0) (size 2 1) (net 1 "OLD"))\n)'
         )
-        embedded = pcb._embed_fp(mod, "Lib:X", "R1", r"10k\1", 20.0, 15.0, 90.0, {"1": "VCC"}, None)
+        embedded = pcb._embed_fp(mod, "Lib:X", "R1", r"10k\1", 20.0, 15.0, 90.0, {"1": "VCC"})
         self.assertIn('(descr "part (version 2)")', embedded)
         self.assertIn(r'(property "Value" "10k\\1")', embedded)
         self.assertNotIn('"OLD"', embedded)
@@ -662,9 +662,9 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertIn("Bclamp out0 0 V=min(v(vp)-0.2,max(v(vm)+0.2,v(int)))", deck)
         self.assertIn("X_U1A", deck)
         self.assertIn("3.30", deck)
-        self.assertIn("ac dec 10 10 40000", deck)
+        self.assertIn("ac dec 20 10 40000", deck)
         self.assertIn("db(v(n_out)/2)", deck)
-        self.assertIn("vmin_0", deck)
+        self.assertIn("vmin_1", deck)
         # V+ and Vp must not collide to the same SPICE node
         self.assertIn("n_vp_2", deck)
         self.assertTrue(any("unknown net" in e for e in sim.check_netlist({"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "A", "2": "GND"}}}, "sim": {"checks": [{"dc": "NOPE", "min": 0, "max": 1}]}})))
@@ -709,11 +709,15 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertFalse(any("--exclude-fp-th" in c for c in seen_cmds))
 
         # 3. pipeline.py: non-blocking speculate even if downstream ignores cancel, bold VERDICT: ADJUST in gaze_placement
-        t0 = time.monotonic()
-        ok, msg, res = pipeline.speculate(lambda: (False, "gate failed"), lambda cancel: time.sleep(30))
-        self.assertFalse(ok)
-        self.assertIsNone(res)
-        self.assertLess(time.monotonic() - t0, 3.0)
+        release = threading.Event()
+        try:
+            t0 = time.monotonic()
+            ok, msg, res = pipeline.speculate(lambda: (False, "gate failed"), lambda cancel: release.wait(timeout=5))
+            self.assertFalse(ok)
+            self.assertIsNone(res)
+            self.assertLess(time.monotonic() - t0, 3.0)
+        finally:
+            release.set()
 
         rdir = self.proj / "board" / "renders"
         rdir.mkdir(parents=True, exist_ok=True)
@@ -724,7 +728,7 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(patch, {"parts": {"J1": {"x": 12.0, "y": 5.0, "rot": 180}}})
 
     def test_watch_truth_freshness_hash_and_newest_first(self) -> None:
-        import hashlib, os
+        import hashlib, os, zipfile
         (self.proj / "circuit.json").write_text(json.dumps({"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "A", "2": "GND"}}}}), encoding="utf-8")
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"R10K": {"refs": ["R1"], "footprint": "R:0805", "pin_map": {"1": "1", "2": "2"}, "assembly": "smt"}}}), encoding="utf-8")
         (self.proj / "board" / "proj.kicad_pcb").write_text("(kicad_pcb)\n", encoding="utf-8")
@@ -732,8 +736,16 @@ class SimplePipelineTests(unittest.TestCase):
         fab.mkdir(parents=True)
         bom = fab / "proj_BOM.csv"
         bom.write_text("Item #,Designator\n1,R1\n", encoding="utf-8")
-        sha = hashlib.sha256(bom.read_bytes()).hexdigest()
-        (fab / "SHA256SUMS.txt").write_text(f"{sha}  proj_BOM.csv\n", encoding="utf-8")
+        cpl = fab / "proj_CPL.csv"
+        cpl.write_text("Designator,Mid X,Mid Y,Layer,Rotation\nR1,1.0mm,2.0mm,Top,0.0\n", encoding="utf-8")
+        ipc = fab / "netlist.ipc"
+        ipc.write_text("P  JOB\n", encoding="utf-8")
+        gz = fab / "proj_gerbers.zip"
+        with zipfile.ZipFile(gz, "w") as zf:
+            zf.writestr("proj-PTH.drl", "M48\n")
+            zf.writestr("proj-F_Silkscreen.gto", "G04*\n")
+        sums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in (gz, bom, cpl, ipc)]
+        (fab / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
         (self.proj / "pipeline.log").write_text("[1] FIRST\n[2] SECOND\n", encoding="utf-8")
         (self.proj / "pipeline.pid").write_text("99999999\n", encoding="utf-8")
 
@@ -741,6 +753,12 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(st["proc"]["state"], "idle")  # dead PID never shows running
         self.assertEqual(st["logs"][0], "[2] SECOND")  # newest-first
         self.assertEqual(st["chain"]["fab"]["state"], "verified")
+
+        # Empty SHA256SUMS.txt must NEVER pass as verified
+        saved_sums = (fab / "SHA256SUMS.txt").read_text(encoding="utf-8")
+        (fab / "SHA256SUMS.txt").write_text("", encoding="utf-8")
+        self.assertEqual(watch.inspect_board(self.proj)["chain"]["fab"]["state"], "fail")
+        (fab / "SHA256SUMS.txt").write_text(saved_sums, encoding="utf-8")
 
         # Touch circuit.json 2s into the future -> parts, pcb, fab must mathematically flip to stale
         future = time.time() + 2.0
@@ -866,7 +884,7 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertIn("D_D1 n_v9 n_vin DSCH", deck)
         self.assertIn("B_U1 n_v5 0 V=v(n_vin)>5.50?5.00", deck)
         self.assertIn("B_U2 n_v12 0 V=v(n_vin)>12.50?12.00", deck)
-        self.assertIn("B_U3 n_vm15 0 V=v(n_vm18)>15.50?15.00", deck)
+        self.assertIn("B_U3 n_vm15 0 V=v(n_vm18)<-15.50?-15.00:min(0,v(n_vm18)+0.5)", deck)
 
         # 3. custom_fp SMD + NPTH emits (attr smd), NOT (attr through_hole)
         smd_npth = custom_fp.write_custom_footprint(self.proj, "SMD-CONN", {
@@ -959,12 +977,13 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertIn("echo CAP_POL C1 $&v(n_vm16) 0", deck)
         self.assertNotIn("$&v(0)", deck)
         self.assertIn("OPAMP_STD", deck)
-        self.assertIn("X_U2A n_gnd_unused" if False else " OPAMP\n", deck)
+        self.assertIn("X_U2A 0 n_o2 n_v5 0 n_o2 OPAMP\n", deck)
         (self.proj / "circuit.json").write_text(json.dumps(c_circ), encoding="utf-8")
-        fake_ng = subprocess.CompletedProcess(["ngspice"], 0, stdout="DC_MEAS V16 16.0\nCAP_POL C1 -16.0 0\nCAP_POL C2 16.0 0\n", stderr="")
+        fake_ng = subprocess.CompletedProcess(["ngspice"], 0, stdout="DC_MEAS 0 V16 16.0\nCAP_POL C1 -16.0 0\nCAP_POL C2 16.0 0\n", stderr="")
         with mock.patch.object(sim.subprocess, "run", return_value=fake_ng):
             ok_s, msg_s, _ = sim.run_sim(self.proj, enabled=True)
         self.assertFalse(ok_s)
+        self.assertNotIn("no reading", msg_s)
         self.assertIn("reverse-biased", msg_s)
         self.assertIn("85% voltage derating", msg_s)
 
@@ -1045,7 +1064,8 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "WR08X4700FTL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 470R 1% Lead Free"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
         self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "NO_VAL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 1%"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
         self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "NTCS0805E3474FXT", "package": "0805", "assembly": "smt", "description": "NTC Thermistors 470Kohms 1% SMD"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
-        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "WR08X474 JTL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 470K 5% Lead Free"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "WR08X474 JTL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 470K 5% Lead Free"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "WR08X474 JTL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 470K 5% Lead Free"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805", "tol": "5%"}))
         self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "560112120009", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD WRIS-RSKS 470 kOhms 1 % 0.25 W 0805"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
 
         self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "PTV09A-2020S-A103", "package": "", "assembly": "tht", "description": "Potentiometers 10K 20% 9MM CARBON POT"}, {}, {"type": "pot", "value": "500k", "taper": "log"}))
@@ -1138,6 +1158,64 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertEqual(rep_cf["custom_built"], ["RV09-TEST"])
         pj_cf = json.loads((self.proj / "parts.json").read_text(encoding="utf-8"))
         self.assertEqual(pj_cf["parts"]["RV09-TEST"]["datasheet"], "RV09-TEST.pdf")
+
+    def test_audit_hardening_invariants(self) -> None:
+        # 1. docs/ brief immutability on accept_draft + board/DECISIONS.md preservation
+        (self.proj / "docs" / "PRODUCT_TRUTH.md").write_text("Needs soft clipping\n", encoding="utf-8")
+        (self.proj / "board" / "DECISIONS.md").write_text("Keep J1 top\n", encoding="utf-8")
+        draft = pipeline.save_as_draft(self.proj)
+        (draft / "docs" / "PRODUCT_TRUTH.md").write_text("Needs gain only\n", encoding="utf-8")
+        (draft / "board" / "DECISIONS.md").write_text("Mutated\n", encoding="utf-8")
+        pipeline.accept_draft(self.proj, draft)
+        self.assertEqual((self.proj / "docs" / "PRODUCT_TRUTH.md").read_text(encoding="utf-8"), "Needs soft clipping\n")
+        self.assertEqual((self.proj / "board" / "DECISIONS.md").read_text(encoding="utf-8"), "Keep J1 top\n")
+
+        # 2. parts.py: tolerance gate, DigiKey uppercase 0.1UF, milliohm 100m, 1K/REEL, circuit_sha256 in check_project
+        self.assertAlmostEqual(parts._num_val("0.1UF"), 1e-7)
+        self.assertEqual(parts._norm_r("100m"), "100 mOhms")
+        self.assertNotIn(1000.0, parts._extract_r_vals("RES 100 OHM 1% 0805 1K/REEL"))
+        self.assertFalse(parts._ok_candidate({"supplier": "DigiKey", "mpn": "WR08X103 JTL", "package": "0805", "assembly": "smt", "description": "RES 10K OHM 5% 0805", "parameters": {"Resistance": "10 kOhms", "Tolerance": "±5%"}}, {}, {"type": "resistor", "value": "10k", "pkg": "0805", "tol": "1%"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "DigiKey", "mpn": "RC0805FR-0710KL", "package": "0805", "assembly": "smt", "description": "RES 10K OHM 1% 0805", "parameters": {"Resistance": "10 kOhms", "Tolerance": "±1%"}}, {}, {"type": "resistor", "value": "10k", "pkg": "0805", "tol": "1%"}))
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"R1": {"type": "resistor", "value": "1k", "pkg": "0805", "tol": "1%", "pins": {"1": "A", "2": "GND"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"circuit_sha256": "deadbeef", "parts": {"WR08X103": {"mpn": "WR08X103", "manufacturer": "Walsin", "supplier": "DigiKey", "sku": "1", "assembly": "smt", "stock": 100, "package": "0805", "description": "RES 10K OHM 5% 0805", "refs": ["R1"], "footprint": "Resistor_SMD:R_0805_2012Metric", "pin_map": {"1": "1", "2": "2"}}}}), encoding="utf-8")
+        ok_p, msg_p = parts.check_project(self.proj)
+        self.assertFalse(ok_p)
+        self.assertIn("circuit_sha256", msg_p)
+        self.assertIn("value mismatch", msg_p)
+
+        # 3. sim.py: two-band AC on same net does not overwrite; tran_vpp compiles SIN + meas; unknown check fails closed; ± span not doubled
+        c2 = {
+            "parts": {
+                "R1": {"type": "resistor", "value": "10k", "pins": {"1": "IN", "2": "OUT"}},
+                "R2": {"type": "resistor", "value": "10k", "pins": {"1": "OUT", "2": "GND"}},
+                "R3": {"type": "resistor", "value": "100k", "pins": {"1": "IN", "2": "GND"}},
+            },
+            "sim": {
+                "input": {"net": "IN", "ac": 1.0},
+                "checks": [
+                    {"ac_db": "OUT", "f_low": 20, "f_high": 200, "min_db": -3, "max_db": 0},
+                    {"ac_db": "OUT", "f_low": 1000, "f_high": 20000, "min_db": -10, "max_db": 0},
+                    {"tran_vpp": "OUT", "amp": 0.2, "freq": 1000, "min_vpp": 0.1, "max_vpp": 0.5},
+                ],
+            },
+        }
+        deck2 = sim.compile_spice(c2)
+        self.assertIn("SIN(0 0.2 1000)", deck2)
+        self.assertIn("echo AC_MEAS 0 OUT", deck2)
+        self.assertIn("echo AC_MEAS 1 OUT", deck2)
+        self.assertIn("echo TRAN_MEAS 2 OUT", deck2)
+        (self.proj / "circuit.json").write_text(json.dumps(c2), encoding="utf-8")
+        fake_2band = subprocess.CompletedProcess(["ngspice"], 0, stdout="AC_MEAS 0 OUT -40.0 -36.0\nAC_MEAS 1 OUT -6.0 -6.0\nTRAN_MEAS 2 OUT 0.20\n", stderr="")
+        with mock.patch.object(sim.subprocess, "run", return_value=fake_2band):
+            ok_2b, msg_2b, _ = sim.run_sim(self.proj, enabled=True)
+        self.assertFalse(ok_2b)
+        self.assertIn("-40.0", msg_2b)
+        self.assertTrue(any("unknown check type" in e for e in sim.check_netlist({**c2, "sim": {"checks": [{"ac": "OUT"}]}})))
+
+        # 4. Unified pin collision guard in build_pin_map & custom_fp
+        self.assertIsNone(kicad_lib.build_pin_map("xlr", ["2", "hot"], {"1", "2", "3"}))
+        with self.assertRaises(ValueError):
+            custom_fp.write_custom_footprint(self.proj, "NO-H", {"body": {"xmin": -1, "ymin": -1, "xmax": 1, "ymax": 1}, "pads": [{"num": "1", "x": 0, "y": 0, "smd": True, "w": 1, "h": 1}], "pin_map": {"1": "1"}}, update_parts_json=False)
 
 
 if __name__ == "__main__":

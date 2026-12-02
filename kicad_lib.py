@@ -195,12 +195,31 @@ def select_pcb(project_dir: pathlib.Path) -> pathlib.Path:
     raise RuntimeError(f"ambiguous .kicad_pcb files in {board_dir}: {[p.name for p in pcbs]}")
 
 
+def is_virtual_part(part: dict) -> bool:
+    return (
+        str(part.get("supplier") or "").lower() in ("module", "pcb_feature")
+        or str(part.get("assembly") or "").lower() in ("module", "pcb_feature")
+    )
+
+
+def is_valid_pdf(path: pathlib.Path | None) -> bool:
+    if not path or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as f:
+            return f.read(5) == b"%PDF-"
+    except OSError:
+        return False
+
+
 def resolve_datasheet_path(project_dir: pathlib.Path, ds_name: str | None) -> pathlib.Path | None:
     raw = str(ds_name or "").strip()
     if not raw:
         return None
-    name = pathlib.Path(raw).name
-    return (project_dir / "datasheets" / name) if name else None
+    name = pathlib.PurePosixPath(raw.replace("\\", "/")).name
+    if name in ("", ".", ".."):
+        return None
+    return project_dir / "datasheets" / name
 
 
 def is_buildable(part: dict, project_dir: pathlib.Path | None = None, part_type: str | None = None) -> tuple[bool, str]:
@@ -219,12 +238,8 @@ def is_buildable(part: dict, project_dir: pathlib.Path | None = None, part_type:
         if project_dir is None:
             return True, "custom_pdf"
         ds_path = resolve_datasheet_path(project_dir, ds_name)
-        if ds_path and ds_path.is_file():
-            try:
-                if ds_path.read_bytes()[:5] == b"%PDF-":
-                    return True, "custom_pdf"
-            except OSError:
-                pass
+        if is_valid_pdf(ds_path):
+            return True, "custom_pdf"
     if part_type and PART_TYPES.get(part_type.lower(), {}).get("allow_custom_pdf") and part.get("mpn") and part.get("manufacturer"):
         return True, "custom_fetch"
     return False, "missing stock footprint and no local datasheet PDF"
@@ -367,7 +382,7 @@ def render_views(pcb_path: pathlib.Path, out_dir: pathlib.Path, *, prefix: str =
     out_dir.mkdir(parents=True, exist_ok=True)
     cli = kicad_cli()
     m_dir = index().model_dir
-    dvar = ["-D", f"KICAD10_3DMODEL_DIR={m_dir}"] if m_dir else []
+    dvar = ["-D", f"KICAD10_3DMODEL_DIR={m_dir}", "-D", f"KICAD11_3DMODEL_DIR={m_dir}"] if m_dir else []
     jobs = [
         (f"{prefix}3d_top.png", [cli, "pcb", "render", "--side", "top", "--quality", "basic", "--background", "opaque", *dvar, "-o", str(out_dir / f"{prefix}3d_top.png"), str(pcb_path)]),
         (f"{prefix}3d_bottom.png", [cli, "pcb", "render", "--side", "bottom", "--quality", "basic", "--background", "opaque", *dvar, "-o", str(out_dir / f"{prefix}3d_bottom.png"), str(pcb_path)]),
@@ -409,6 +424,78 @@ def _first_dir(env_var: str, defaults: tuple[str, ...]) -> pathlib.Path | None:
     return None
 
 
+def extract_ast_pads(ast: list) -> set[str]:
+    """Extract all non-empty electrical pad numbers from a parsed footprint S-expr AST (skipping NPTH)."""
+    pads: set[str] = set()
+    def _walk(node: list) -> None:
+        for c in node:
+            if isinstance(c, list) and c:
+                if c[0] == "pad" and len(c) >= 2 and isinstance(c[1], str):
+                    if len(c) >= 3 and c[2] == "np_thru_hole":
+                        continue
+                    num = _unquote(c[1])
+                    if num:
+                        pads.add(num)
+                else:
+                    _walk(c)
+    _walk(ast)
+    return pads
+
+
+def validate_pin_map(
+    pin_map: object,
+    fp_pads: set[str],
+    expected_pins: list[str] | set[str] | None = None,
+    *,
+    label: str = "",
+) -> dict[str, str]:
+    """Single source of truth for 1-to-1 circuit-pin -> electrical-pad binding."""
+    pfx = f"{label}: " if label else ""
+    if not isinstance(pin_map, dict) or not pin_map:
+        raise ValueError(f"{pfx}pin_map must be a non-empty dict")
+    norm: dict[str, str] = {str(k): str(v) for k, v in pin_map.items()}
+    missing_targets = [f"{k}->{v}" for k, v in norm.items() if not v or v not in fp_pads]
+    if missing_targets:
+        raise ValueError(f"{pfx}pin_map targets not in electrical pads: {missing_targets}")
+    by_pad: dict[str, list[str]] = {}
+    for k, v in norm.items():
+        by_pad.setdefault(v, []).append(k)
+    dups = {pad: ks for pad, ks in by_pad.items() if len(ks) > 1}
+    if dups:
+        raise ValueError(f"{pfx}pin_map maps multiple pins to the same pad: {dups}")
+    if expected_pins:
+        unmapped = [str(p) for p in expected_pins if str(p) not in norm]
+        if unmapped:
+            raise ValueError(f"{pfx}pin_map missing circuit pins: {unmapped}")
+    return norm
+
+
+def parse_ldo_spec(text: str) -> tuple[float, bool] | None:
+    """Parse linear regulator output voltage & fixed-vs-ADJ flag -> (signed_vout, is_fixed) or None."""
+    u = str(text or "").upper()
+    if not u:
+        return None
+    if re.search(r"(?<![A-Z0-9])ADJ(?:USTABLE)?(?![A-Z0-9])", u):
+        return (0.0, False)
+    m78 = re.search(r"(?<![A-Z0-9])(?:L?M?C?|UA|MC|KA|NJ?M)?(78|79)[LM]?(\d{2})(?![0-9])", u)
+    if m78:
+        v = float(int(m78.group(2)))
+        if 3.0 <= v <= 24.0:
+            return (-v if m78.group(1) == "79" else v, True)
+    m_suf = re.search(r"(?:1117|MCP1700|AP2112|LP2950|LP2985|XC6206|MIC5205)[A-Z0-9]*?[-_V](1\.2|1\.5|1\.8|2\.5|2\.8|3\.0|3\.3|5\.0|5|12|15|18|25|28|30|33|50)(?:[A-Z]|$)", u)
+    if m_suf:
+        tok = m_suf.group(1)
+        code_v = {"18": 1.8, "25": 2.5, "28": 2.8, "30": 3.0, "33": 3.3, "50": 5.0}
+        return (code_v[tok] if tok in code_v else float(tok), True)
+    m_v = re.search(r"(?<![0-9.])(1\.2|1\.5|1\.8|2\.5|2\.8|3\.0|3\.3|5\.0|5|9\.0|9|12|15)\s*V\b", u)
+    if m_v:
+        return (float(m_v.group(1)), True)
+    m_d = re.search(r"[-_ ](1\.2|1\.5|1\.8|2\.5|2\.8|3\.0|3\.3|5\.0)(?:[^0-9.]|$)", u)
+    if m_d:
+        return (float(m_d.group(1)), True)
+    return None
+
+
 class KiCadIndex:
     def __init__(self, fp_dir: pathlib.Path | None = None, model_dir: pathlib.Path | None = None):
         self.fp_dir = fp_dir
@@ -417,6 +504,7 @@ class KiCadIndex:
         self.by_lib: dict[str, list[str]] = {}
         self.steps: dict[str, pathlib.Path] = {}
         self._pads: dict[str, set[str]] = {}
+        self._models: dict[str, str | None] = {}
         if fp_dir and fp_dir.is_dir():
             for p in fp_dir.glob("*.pretty/*.kicad_mod"):
                 lib, name = p.parent.stem, p.stem
@@ -438,22 +526,35 @@ class KiCadIndex:
         pads: set[str] = set()
         if txt.strip():
             try:
-                ast = parse_sexp(f"(root {txt})")
-                def _walk(node: list) -> None:
-                    for c in node:
-                        if isinstance(c, list) and c:
-                            if c[0] == "pad" and len(c) >= 2 and isinstance(c[1], str):
-                                num = _unquote(c[1])
-                                if num:
-                                    pads.add(num)
-                            else:
-                                _walk(c)
-                _walk(ast)
+                pads = extract_ast_pads(parse_sexp(f"(root {txt})"))
             except ValueError:
                 pads = set(re.findall(r'\(pad\s+"([^"]+)"', txt))
         with _LOCK:
             self._pads[fp_ref] = pads
         return pads
+
+    def resolve_model(self, fp_ref: str) -> str | None:
+        with _LOCK:
+            if fp_ref in self._models:
+                return self._models[fp_ref]
+        res: str | None = None
+        if step := self.steps.get(fp_ref):
+            res = f"${{KICAD10_3DMODEL_DIR}}/{step.parent.name}/{step.name}"
+        elif self.model_dir and (fp_path := self.fps.get(fp_ref)):
+            txt = fp_path.read_text(encoding="utf-8", errors="ignore")
+            for m in re.finditer(r'\(model\s+"([^"]+)"', txt):
+                rel = re.sub(r"^\$\{KICAD\d*_3DMODEL_DIR\}/", "", m.group(1).replace("\\", "/")).lstrip("/")
+                cand = self.model_dir / rel
+                if cand.is_file():
+                    res = f"${{KICAD10_3DMODEL_DIR}}/{rel}"
+                    break
+                if cand.suffix.lower() == ".wrl" and cand.with_suffix(".step").is_file():
+                    rel_step = str(pathlib.PurePosixPath(rel).with_suffix(".step"))
+                    res = f"${{KICAD10_3DMODEL_DIR}}/{rel_step}"
+                    break
+        with _LOCK:
+            self._models[fp_ref] = res
+        return res
 
 
 def index() -> KiCadIndex:
@@ -475,8 +576,6 @@ def _mm_val(text: str) -> float | None:
 def build_pin_map(part_type: str, circuit_pins: list[str], fp_pads: set[str]) -> dict[str, str] | None:
     if not circuit_pins or not fp_pads:
         return None
-    if all(p in fp_pads for p in circuit_pins):
-        return {p: p for p in circuit_pins}
     aliases = _PIN_ALIASES.get(part_type.lower(), {})
     out = {}
     for pin in circuit_pins:
@@ -486,7 +585,10 @@ def build_pin_map(part_type: str, circuit_pins: list[str], fp_pads: set[str]) ->
             out[pin] = target
         else:
             return None
-    return out
+    try:
+        return validate_pin_map(out, fp_pads, circuit_pins)
+    except ValueError:
+        return None
 
 
 def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | None:
@@ -653,13 +755,13 @@ def hydrate_part(part: dict, cspec: dict | None = None, idx: KiCadIndex | None =
             "matched_fp": fp_ref,
             "hydration_error": f"pins {pins} do not match stock {fp_ref} pads {sorted(fp_pads)} (expected {hint})",
         }
-    step = idx.steps.get(fp_ref)
+    step_ref = idx.resolve_model(fp_ref)
     return {
         "footprint": fp_ref,
-        "model_3d": str(step) if step else None,
+        "model_3d": step_ref,
         "pin_map": pm,
-        "hydration": "stock_full" if step else "stock_fp",
-        "tier": 3 if step else 2,
+        "hydration": "stock_full" if step_ref else "stock_fp",
+        "tier": 3 if step_ref else 2,
     }
 
 
@@ -672,7 +774,7 @@ def hydrate_project(project_dir: pathlib.Path) -> dict:
     cparts = circuit.get("parts") or {}
     counts: dict = {"stock_full": 0, "stock_fp": 0, "custom": 0}
     for mpn, info in (data.get("parts") or {}).items():
-        if str(info.get("supplier") or "").lower() in ("module", "pcb_feature"):
+        if is_virtual_part(info):
             continue
         if info.get("hydration") == "custom_ready" and info.get("footprint") and info.get("pin_map"):
             counts["custom"] += 1

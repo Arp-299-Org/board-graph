@@ -58,15 +58,17 @@ _PKG_PATS = (
     (r"(?<![A-Z0-9])SOT[-_]?23[-_]?5(?![A-Z0-9])", "SOT-23-5"),
     (r"(?<![A-Z0-9])SOT[-_]?23(?![A-Z0-9-])", "SOT-23"),
     (r"(?<![A-Z0-9])TO[-_]?252(?![A-Z0-9-])", "TO-252"),
-    (r"(?<![A-Z0-9])TO[-_]?220[-_]?3(?![A-Z0-9])", "TO-220-3"),
+    (r"(?<![A-Z0-9])TO[-_]?220[-_]?3(?![A-Z0-9])", "TO-220"),
     (r"(?<![A-Z0-9])TO[-_]?220(?![A-Z0-9-])", "TO-220"),
     (r"(?<![A-Z0-9])TO[-_]?92(?![A-Z0-9-])", "TO-92"),
-    (r"(?<![A-Z0-9])DO[-_]?214AC(?![A-Z0-9-])", "DO-214AC"),
-    (r"(?<![A-Z0-9])(SMA|SMB)(?![A-Z0-9-])", None),
+    (r"(?<![A-Z0-9])DO[-_]?214AC(?![A-Z0-9-])", "SMA"),
+    (r"(?<![A-Z0-9])DO[-_]?214AA(?![A-Z0-9-])", "SMB"),
+    (r"(?<![A-Z0-9])DO[-_]?214AB(?![A-Z0-9-])", "SMC"),
+    (r"(?<![A-Z0-9])(SMA|SMB|SMC)(?![A-Z0-9-])", None),
     (r"(?<![A-Z0-9])SOD[-_]?123(?![A-Z0-9-])", "SOD-123"),
     (r"(?<![A-Z0-9])SOD[-_]?323(?![A-Z0-9-])", "SOD-323"),
-    (r"(?<![A-Z0-9])DO[-_]?35(?![A-Z0-9-])", "DO-35"),
-    (r"(?<![A-Z0-9])DO[-_]?41(?![A-Z0-9-])", "DO-41"),
+    (r"(?<![A-Z0-9])(?:DO[-_]?35|DO[-_]?204AH)(?![A-Z0-9-])", "DO-35"),
+    (r"(?<![A-Z0-9])(?:DO[-_]?41|DO[-_]?204AL)(?![A-Z0-9-])", "DO-41"),
     (r"(?<![A-Z0-9])(0402|0603|0805|1206|1210)(?![A-Z0-9])", None),
 )
 _load_dotenv = kicad_lib.load_dotenv
@@ -121,7 +123,7 @@ def _http_json(url: str, *, data: bytes | None = None, headers: dict[str, str] |
             with urllib.request.urlopen(urllib.request.Request(url, data=data, headers={**UA, **(headers or {})}), timeout=20) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            if e.code == 401 and "digikey.com" in url and attempt == 0:
+            if e.code == 401 and "digikey.com" in url and "/oauth2/token" not in url and attempt == 0:
                 with _TOKEN_LOCK:
                     _TOKEN = None
                 headers = _dk_headers()
@@ -275,10 +277,14 @@ def mouser_batch_partnumbers(mpns: list[str], *, min_stock: int = 1) -> dict[str
 
 def _num_val(text: str) -> float | None:
     s = str(text).replace(",", "").replace(" ", "").replace("µ", "u").replace("μ", "u")
-    m = re.match(r"^([-+]?\d+(?:\.\d+)?)([pnumkMG]?)[a-zA-ZΩ]*", s)
+    m = re.match(r"^([-+]?\d+(?:\.\d+)?)([pPnNuUmMkKgG]?)[a-zA-ZΩ]*", s)
     if not m:
         return None
-    scale = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "": 1.0, "k": 1e3, "M": 1e6, "G": 1e9}[m.group(2)]
+    u = m.group(2)
+    scale = {
+        "p": 1e-12, "P": 1e-12, "n": 1e-9, "N": 1e-9, "u": 1e-6, "U": 1e-6,
+        "m": 1e-3, "": 1.0, "k": 1e3, "K": 1e3, "M": 1e6, "g": 1e9, "G": 1e9,
+    }[u]
     return float(m.group(1)) * scale
 
 
@@ -295,11 +301,11 @@ def match_parametric_filters(avail: list[dict], want: dict[str, str]) -> list[di
             pairs.sort(key=lambda x: x[0], reverse=(op == "<="))
             ids = [{"Id": vid} for _, vid in pairs[:12]]
         else:
-            norm = v.replace(" ", "").lstrip("±").lower()
+            norm = v.replace(" ", "").replace("µ", "u").replace("μ", "u").lstrip("±").lower()
             if norm[:1].isdigit():
-                ids = [{"Id": str(fv["ValueId"])} for fv in fvs if str(fv.get("ValueName") or "").replace(" ", "").lstrip("±").lower() == norm][:12]
+                ids = [{"Id": str(fv["ValueId"])} for fv in fvs if str(fv.get("ValueName") or "").replace(" ", "").replace("µ", "u").replace("μ", "u").lstrip("±").lower() == norm][:12]
             else:
-                ids = [{"Id": str(fv["ValueId"])} for fv in fvs if norm in str(fv.get("ValueName") or "").replace(" ", "").lower()][:12]
+                ids = [{"Id": str(fv["ValueId"])} for fv in fvs if norm in str(fv.get("ValueName") or "").replace(" ", "").replace("µ", "u").replace("μ", "u").lower()][:12]
         if not ids:
             raise ValueError(f"param {pf['ParameterName']}={v!r} matched none of {[fv.get('ValueName') for fv in fvs[:10]]}")
         out.append({"ParameterId": int(pf["ParameterId"]), "FilterValues": ids})
@@ -396,15 +402,17 @@ def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
 def _norm_r(val: str) -> str:
     s = str(val).strip().replace("Ω", "").replace("Ohms", "").replace("Ohm", "").replace(" ", "")
     if m := re.match(r"^(\d+)([rRkKmM])(\d+)$", s):
-        n = float(f"{m.group(1)}.{m.group(3)}") * {"r": 1.0, "k": 1e3, "m": 1e6}[m.group(2).lower()]
+        n = float(f"{m.group(1)}.{m.group(3)}") * _R_UNIT_SCALE[m.group(2)]
     elif m := re.match(r"^([0-9.]+)([rRkKmM]?)$", s):
-        n = float(m.group(1)) * {"": 1.0, "r": 1.0, "k": 1e3, "m": 1e6}[m.group(2).lower()]
+        n = float(m.group(1)) * _R_UNIT_SCALE.get(m.group(2), 1.0)
     else:
         return str(val)
     if n >= 1e6:
         return f"{n / 1e6:g} MOhms"
     if n >= 1e3:
         return f"{n / 1e3:g} kOhms"
+    if 0 < n < 1.0:
+        return f"{n * 1e3:g} mOhms"
     return f"{n:g} Ohms"
 
 
@@ -427,7 +435,7 @@ def _extract_r_vals(desc: str, mpn: str = "", *, is_pot: bool = False) -> list[f
         vals.append(float(m.group(1).replace(",", "")) * _R_UNIT_SCALE.get(m.group(2) or "", 1.0))
     for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+)([rRkKmM])(\d+)(?![A-Za-z0-9.])", desc):
         vals.append(float(f"{m.group(1)}.{m.group(3)}") * _R_UNIT_SCALE.get(m.group(2), 1.0))
-    for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(R|r|K|k|M)(?![A-Za-z0-9.])", desc):
+    for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(R|r|K|k|M)(?![A-Za-z0-9./])", desc):
         vals.append(float(m.group(1)) * _R_UNIT_SCALE[m.group(2)])
     if is_pot and mpn:
         for m in re.finditer(r"-[ABC](\d{3})(?:[^0-9]|$)", mpn.upper()):
@@ -475,7 +483,31 @@ def _norm_mount(val: object, default: str = "tht") -> str:
     return s
 
 
-def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
+def _row_v_vals(row: dict) -> list[float]:
+    params = row.get("parameters") or {}
+    for k in ("Voltage - Rated", "Voltage Rating - DC", "Voltage - Rated (DC)"):
+        if pv := params.get(k):
+            vs = _extract_v_vals(str(pv))
+            if vs:
+                return vs
+    return _extract_v_vals(str(row.get("description") or ""))
+
+
+def _row_tol_pct(row: dict) -> float | None:
+    params = row.get("parameters") or {}
+    for src in (params.get("Tolerance"), row.get("description")):
+        if not src:
+            continue
+        for m in re.finditer(r"±?\s*(\d+(?:\.\d+)?)\s*%", str(src)):
+            val = float(m.group(1))
+            if 0.0 < val <= 25.0:
+                return val
+    return None
+
+
+def _candidate_error(row: dict, cspec: dict | None, spec: dict | None = None) -> str | None:
+    """Single supplier-agnostic electrical & mechanical eligibility validator."""
+    spec = spec or {}
     params = row.get("parameters") or {}
     desc = str(row.get("description") or "")
     pkg = str(row.get("package") or "")
@@ -484,88 +516,142 @@ def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
     t = str((cspec or {}).get("type") or "").lower()
     desc_l = f"{row.get('mounting', '')} {desc}".lower()
 
-    if spec.get("single_led"):
+    asm = str(row.get("assembly") or "").lower()
+    if asm and not kicad_lib.is_virtual_part(row) and asm not in ("smt", "tht"):
+        return f"non-board assembly {asm!r}"
+
+    if spec.get("single_led") or t == "led":
         color = str(params.get("Color") or "")
         txt = f"{params.get('Configuration', '')} {pkg} {desc}".lower()
         if "," in color or any(k in txt for k in ("3 lead", "4 lead", "tri-lead", "bi-color", "bicolor", "rgb", "common cathode", "common anode", "independent")):
-            return False
+            return "multi-color/multi-die LED"
 
     if t == "resistor" and any(k in desc_l for k in ("thermistor", "ntc", "ptc", "varistor", "array", "network", "potentiometer", "trimmer")):
-        return False
+        return "not a standard fixed resistor"
 
     if t == "pot":
         if any(k in desc_l for k in ("dual gang", "dual-gang", "double", "stereo", "slide", "trimmer", "trimpot", "multiturn", "multi-turn", "solder lug", "3600 degree", "precision")):
-            return False
+            return "unsupported pot style"
         if re.match(r"^(?:P09[2-6]|PTD90[2-8])", mpn_u):
-            return False
+            return "multi-gang pot MPN"
         want_horiz = str((cspec or {}).get("orientation") or "").lower() == "horizontal" or "horizontal" in str((cspec or {}).get("mount") or "").lower()
         if not want_horiz and (re.match(r"^(?:PTV09A-[2378]|P091[NSMBPCT])", mpn_u) or mpn_u.startswith(("RV09AF-20", "RD901F-20")) or any(w in desc_l for w in ("right angle", "horizontal"))):
-            return False
+            return "horizontal/right-angle pot for vertical spec"
         if cspec and cspec.get("taper"):
-            want_t = "A" if any(w in str(cspec["taper"]).lower() for w in ("log", "audio")) else "B"
-            got_t = _extract_pot_taper(mpn, desc)
+            tl = str(cspec["taper"]).lower()
+            want_t = "C" if any(w in tl for w in ("reverse", "anti")) else ("A" if any(w in tl for w in ("log", "audio")) else "B")
+            got_t = _extract_pot_taper(mpn, f"{params.get('Taper', '')} {desc}")
             if got_t and got_t != want_t:
-                return False
+                return f"pot taper {got_t} != {want_t}"
 
     if cspec and cspec.get("pkg"):
-        want_pkg = _extract_pkg(str(cspec["pkg"])) or str(cspec["pkg"]).upper()
-        got_pkg = _extract_pkg(pkg)
+        raw_want_pkg = str(cspec["pkg"])
+        want_std = _extract_pkg(raw_want_pkg)
+        want_pkg = want_std or raw_want_pkg.upper()
+        got_pkg = _extract_pkg(pkg) or _extract_pkg(str(params.get("Package / Case") or ""))
         if got_pkg and want_pkg and got_pkg != want_pkg:
-            return False
-        if row.get("supplier") == "Mouser" and want_pkg in kicad_lib._SMD_METRIC and got_pkg != want_pkg:
-            return False
+            return f"package {got_pkg} != {want_pkg}"
+        if want_std and got_pkg != want_std:
+            return f"missing/unrecognized package for {want_std}"
 
-    if cspec and cspec.get("mount") and row.get("assembly") in ("smt", "tht"):
+    if cspec and cspec.get("mount") and asm in ("smt", "tht"):
         want_m = _norm_mount(cspec["mount"], "")
-        if want_m in ("smt", "tht") and row["assembly"] != want_m:
-            return False
+        if want_m in ("smt", "tht") and asm != want_m:
+            return f"mount {asm} != {want_m}"
 
     if t == "rj45" and any(k in f"{mpn} {desc}".lower() for k in ("magnetic", "transformer", "poe", "10/100", "1000base", "led")):
-        return False
+        return "RJ45 has magnetics/LED"
 
-    if spec.get("cat") == "header" and spec.get("params"):
-        for k in ("Number of Rows", "Number of Positions"):
-            want, got = spec["params"].get(k), params.get(k)
-            if want and got and str(got).strip() != str(want).strip():
-                return False
-        if spec["params"].get("Number of Rows") == "1" and (any(w in desc.lower() for w in ("dual row", "double row", "2x")) or re.search(r"\bdr\b", desc, re.I)):
-            return False
+    if spec.get("cat") == "header" or t == "header":
+        want_rows = str((spec.get("params") or {}).get("Number of Rows") or (cspec or {}).get("rows") or "1").strip()
+        want_pos = str((spec.get("params") or {}).get("Number of Positions") or (cspec or {}).get("positions") or "").strip()
+        got_rows = str(params.get("Number of Rows") or "").strip()
+        got_pos = str(params.get("Number of Positions") or "").strip()
+        if want_rows and got_rows and got_rows != want_rows:
+            return f"header rows {got_rows} != {want_rows}"
+        if want_pos and got_pos and got_pos != want_pos:
+            return f"header positions {got_pos} != {want_pos}"
+        if want_rows == "1" and (any(w in desc.lower() for w in ("dual row", "double row", "2x")) or re.search(r"\bdr\b", desc, re.I)):
+            return "dual-row header for 1-row spec"
+        if want_pos and not got_pos:
+            pm = re.search(r"(?<![A-Za-z0-9])(\d+)\s*(?:pos(?:ition)?s?|pins?|p\b|way)", desc, re.I)
+            if pm and pm.group(1) != want_pos:
+                return f"header positions {pm.group(1)} != {want_pos}"
 
-    if row.get("supplier") == "Mouser" and cspec:
+    if cspec:
         if t == "cap_elec":
             mnt = _norm_mount(cspec.get("mount"), "tht")
             if mnt != "axial" and "axial" in desc_l:
-                return False
+                return "axial electrolytic for radial/SMT spec"
             if mnt != "smt" and any(w in desc_l for w in ("mlcc", "ceramic", "tantalum", "film", "smd", "surface mount")):
-                return False
+                return "non-electrolytic/SMD cap for THT cap_elec"
         if t == "cap_film" and "film" not in desc_l:
-            return False
+            return "non-film cap for cap_film"
+        if t == "cap_cer" and cspec.get("dielectric"):
+            wd = str(cspec["dielectric"]).upper().replace("0", "0")
+            dtxt = f"{params.get('Temperature Coefficient', '')} {desc}".upper()
+            if wd in ("C0G", "COG", "NP0", "NPO"):
+                if not any(k in dtxt for k in ("C0G", "COG", "NP0", "NPO")):
+                    return f"dielectric mismatch (need C0G/NP0)"
+            elif wd == "X7R":
+                if "X7R" not in dtxt:
+                    return "dielectric mismatch (need X7R)"
+            elif wd == "X5R":
+                if not any(k in dtxt for k in ("X5R", "X7R")):
+                    return "dielectric mismatch (need X5R/X7R)"
         if t in ("cap_cer", "cap_elec", "cap_film") and cspec.get("v"):
-            vs = _extract_v_vals(desc)
+            vs = _row_v_vals(row)
             want_v = float(cspec["v"])
             if not vs or max(vs) < want_v:
-                return False
+                return f"voltage rating {vs} < {want_v:g}V"
             if t == "cap_elec" and want_v <= 50.0 and min(vs) > max(want_v * 4.0, 63.0):
-                return False
+                return f"oversized electrolytic voltage {min(vs):g}V for {want_v:g}V spec"
         if t in ("resistor", "pot", "cap_cer", "cap_elec", "cap_film") and cspec.get("value"):
             want_v = _num_val(_norm_r(cspec["value"]) if t in ("resistor", "pot") else _norm_c(cspec["value"]))
-            if want_v is not None and want_v > 0:
-                found = _extract_r_vals(desc, mpn, is_pot=(t == "pot")) if t in ("resistor", "pot") else _extract_c_vals(desc)
-                if not found or not any(abs(v - want_v) / want_v <= 0.02 for v in found):
-                    return False
+            if want_v is not None:
+                if t in ("resistor", "pot"):
+                    pv = params.get("Resistance")
+                    found = [_num_val(str(pv))] if (pv and _num_val(str(pv)) is not None) else []
+                    if not found:
+                        found = _extract_r_vals(desc, mpn, is_pot=(t == "pot"))
+                else:
+                    pv = params.get("Capacitance")
+                    found = [_num_val(str(pv))] if (pv and _num_val(str(pv)) is not None) else []
+                    if not found:
+                        found = _extract_c_vals(desc)
+                if want_v == 0.0:
+                    if not any(v == 0.0 for v in found):
+                        return f"value mismatch (need 0R, got {found})"
+                elif want_v > 0:
+                    if not found or not any(abs(v - want_v) / want_v <= 0.02 for v in found):
+                        return f"value mismatch (need {cspec['value']}, got {found})"
+                if t == "resistor" and want_v > 0.0:
+                    tm = re.search(r"(\d+(?:\.\d+)?)", str(cspec.get("tol") or "1%"))
+                    want_tol = float(tm.group(1)) if tm else 1.0
+                    got_tol = _row_tol_pct(row)
+                    if got_tol is None or got_tol > want_tol + 1e-6:
+                        return f"tolerance {got_tol}% exceeds required {want_tol:g}%"
         if t == "ldo" and cspec.get("part"):
-            want_p = str(cspec["part"]).upper()
-            mpn_u = f"{row.get('mpn', '')} {desc}".upper()
-            vm = re.search(r"[-_ ]?(1\.8|2\.5|3\.3|5\.0|5|9|12|15)(?:V|\b)", want_p)
-            if vm and "ADJ" not in want_p:
-                if "ADJ" in mpn_u:
-                    return False
-                wv = float(vm.group(1))
-                code_map = {1.8: ("1.8", "18"), 2.5: ("2.5", "25"), 3.3: ("3.3", "33"), 5.0: ("5.0", "50", "5V"), 9.0: ("9.0", "09", "9V"), 12.0: ("12", "12V"), 15.0: ("15", "15V")}
-                for ov, toks in code_map.items():
-                    if abs(ov - wv) > 0.05 and any(re.search(rf"[-_]{re.escape(tk)}(?:[^0-9]|$)", mpn_u) for tk in toks):
-                        return False
-    return True
+            want_ldo = kicad_lib.parse_ldo_spec(str(cspec["part"]))
+            if want_ldo is not None:
+                wv, wfixed = want_ldo
+                oc = str(params.get("Output Configuration") or "").lower()
+                if wfixed:
+                    if "adjustable" in oc or "ADJ" in f"{mpn} {desc}".upper():
+                        return f"adjustable LDO for fixed {wv:g}V spec"
+                    p_vout = params.get("Voltage - Output (Min/Fixed)")
+                    if p_vout and (gv := _num_val(str(p_vout))) is not None:
+                        if abs(abs(gv) - abs(wv)) > 0.15:
+                            return f"LDO output {gv:g}V != {wv:g}V"
+                    else:
+                        got_ldo = kicad_lib.parse_ldo_spec(f"{mpn} {desc}")
+                        if got_ldo is not None and got_ldo[1] and abs(got_ldo[0] - wv) > 0.15:
+                            return f"LDO output {got_ldo[0]:g}V != {wv:g}V"
+    return None
+
+
+def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
+    return _candidate_error(row, cspec, spec) is None
 
 
 def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str | None = None, reset_parts: bool = False) -> tuple[list[dict], list[str], float]:
@@ -578,7 +664,7 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str
         if prefixes:
             try:
                 pn_cache = mouser_batch_partnumbers(prefixes, min_stock=1)
-            except Exception:
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
                 pn_cache = {}
 
     def one(spec: dict) -> dict:
@@ -596,7 +682,7 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str
                 rows = mouser_search(str(spec.get("mpn") or spec.get("q") or ""), part_number=bool(spec.get("mpn")), min_stock=int(spec.get("min_stock", 1)), limit=50)
                 rows = [r for r in rows if _ok_candidate(r, spec, cspec)]
         else:
-            rows = dk_search(str(spec.get("mpn") or spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10 if not spec.get("mpn") else 1)), sort=str(spec.get("sort") or "stock"), limit=20)
+            rows = dk_search(str(spec.get("mpn") or spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10 if not spec.get("mpn") else 1)), sort=str(spec.get("sort") or "stock"), limit=30)
             rows = [r for r in rows if _ok_candidate(r, spec, cspec)]
         if not rows:
             raise ValueError(f"0 matching in-stock {sup} hits for {spec}")
@@ -608,12 +694,8 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str
             v_pref = 0.0
             if cspec and cspec.get("v") and str(cspec.get("type") or "").lower() in ("cap_cer", "cap_elec", "cap_film"):
                 wv = float(cspec["v"])
-                v_pref = -min((v - wv for v in _extract_v_vals(str(r.get("description") or "")) if v >= wv), default=0.0)
-            tol_ok = False
-            if cspec and str(cspec.get("type") or "").lower() == "resistor":
-                want_tol = str(cspec.get("tol") or "1%")
-                tol_ok = bool(re.search(rf"(?<!\d){re.escape(want_tol)}", str(r.get("description") or "")))
-            return (h["tier"], not bool(h.get("hydration_error")), v_pref, tol_ok, non_mouser_url, bool(u), r["stock"], -r["unit_price_usd"])
+                v_pref = -min((v - wv for v in _row_v_vals(r) if v >= wv), default=0.0)
+            return (h["tier"], not bool(h.get("hydration_error")), v_pref, non_mouser_url, bool(u), r["stock"], -r["unit_price_usd"])
         scored.sort(key=_rank, reverse=True)
         hyd, pick = scored[0]
         t = str((cspec or {}).get("type") or "").lower()
@@ -669,7 +751,11 @@ def spec_to_digikey(spec: dict) -> dict:
     pkg, mnt = str(spec.get("pkg") or "0805"), _norm_mount(spec.get("mount"), "tht")
     mnt_dk = "Surface Mount" if mnt == "smt" else "Through Hole"
     if t == "resistor":
-        return {"cat": "resistor", "q": pkg, "params": {"Resistance": _norm_r(spec["value"]), "Tolerance": str(spec.get("tol") or "1%")}}
+        r_str = _norm_r(spec["value"])
+        pm = {"Resistance": r_str}
+        if (_num_val(r_str) or 0.0) > 0.0:
+            pm["Tolerance"] = str(spec.get("tol") or "1%")
+        return {"cat": "resistor", "q": pkg, "params": pm}
     if t == "cap_cer":
         pm = {"Voltage - Rated": f">={spec.get('v', 25)}V"}
         if spec.get("dielectric"):
@@ -680,7 +766,8 @@ def spec_to_digikey(spec: dict) -> dict:
     if t == "cap_film":
         return {"cat": "film", "q": _norm_c(spec["value"]), "params": {"Voltage Rating - DC": f">={spec.get('v', 50)}V", "Mounting Type": "Through Hole"}}
     if t == "pot":
-        taper = "Logarithmic" if "log" in str(spec.get("taper") or "").lower() else "Linear"
+        tl = str(spec.get("taper") or "").lower()
+        taper = "Logarithmic" if any(w in tl for w in ("log", "audio")) else "Linear"
         return {"cat": "pot", "q": f"{spec.get('size', '9mm')} {spec['value']}", "params": {"Taper": taper, "Mounting Type": "Through Hole"}}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "")
@@ -782,24 +869,46 @@ def resolve_circuit(project_dir: pathlib.Path, *, supplier: str | None = None) -
     sup = (supplier or os.environ.get("PARTS_SUPPLIER") or "digikey").lower()
     cj = project_dir / "circuit.json"
     circuit = json.loads(cj.read_text(encoding="utf-8"))
+    pj = project_dir / "parts.json"
+    prior_custom: dict[str, dict] = {}
+    if pj.is_file():
+        try:
+            for p_mpn, p_info in (json.loads(pj.read_text(encoding="utf-8")).get("parts") or {}).items():
+                if p_info.get("hydration") == "custom_ready" and p_info.get("footprint") and p_info.get("pin_map"):
+                    prior_custom[p_mpn] = p_info
+        except Exception:
+            pass
+
     groups: dict[str, tuple[dict, dict, list[str]]] = {}
     for ref, spec in (circuit.get("parts") or {}).items():
         q = spec_to_mouser(spec) if sup == "mouser" else spec_to_digikey(spec)
-        key = json.dumps(q, sort_keys=True)
+        canon = {k: v for k, v in spec.items() if k != "pins"}
+        key = json.dumps(canon, sort_keys=True)
         if key not in groups:
             groups[key] = (q, {**spec, "pins": dict(spec.get("pins") or {})}, [ref])
         else:
             groups[key][1]["pins"].update(spec.get("pins") or {})
             groups[key][2].append(ref)
-    unique = [{**q, "_cspec": cspec} for q, cspec, _ in groups.values()]
+    group_list = list(groups.values())
+    unique = [{**q, "_cspec": cspec} for q, cspec, _ in group_list]
     added, errors, dt = resolve_specs(project_dir, unique, supplier=sup, reset_parts=True)
-    pj = project_dir / "parts.json"
     data = json.loads(pj.read_text(encoding="utf-8"))
     data["circuit_sha256"] = kicad_lib.file_sha256(cj)
-    if len(added) == len(groups):
+    if added:
         merged: dict[str, dict] = {}
-        for item, (_, _, refs) in zip(added, groups.values()):
+        pair_iter = zip(added, group_list) if len(added) == len(group_list) else ((it, (None, None, [])) for it in added)
+        for item, (_, cspec_g, refs) in pair_iter:
             mpn = item["mpn"]
+            if mpn in prior_custom and not item.get("footprint"):
+                prev = prior_custom[mpn]
+                fp_ref = str(prev.get("footprint") or "")
+                if fp_ref.startswith("local:") and (project_dir / "board" / "local.pretty" / f"{fp_ref.split(':', 1)[1]}.kicad_mod").is_file():
+                    need_pins = list((cspec_g or {}).get("pins") or {})
+                    if all(p in (prev.get("pin_map") or {}) for p in need_pins):
+                        for k in ("footprint", "model_3d", "pin_map", "datasheet", "hydration"):
+                            if prev.get(k) is not None:
+                                item[k] = prev[k]
+                        item.pop("hydration_error", None)
             if mpn in merged:
                 merged[mpn]["refs"] = sorted(set(merged[mpn]["refs"]) | set(refs))
                 merged[mpn]["qty"] = len(merged[mpn]["refs"])
@@ -824,7 +933,12 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
         return False, "parts.json has no parts"
     cj = project_dir / "circuit.json"
     cparts = (json.loads(cj.read_text(encoding="utf-8")).get("parts") or {}) if cj.is_file() else {}
-    errors, covered = [], set()
+    errors: list[str] = []
+    if cj.is_file():
+        want_sha = kicad_lib.file_sha256(cj)
+        if data.get("circuit_sha256") != want_sha:
+            errors.append("parts.json circuit_sha256 does not match circuit.json (stale parts selection)")
+    covered: set[str] = set()
     for mpn, p in parts.items():
         for k in ("manufacturer", "supplier", "sku", "assembly"):
             if p.get(k) in (None, ""):
@@ -833,15 +947,28 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
             errors.append(f"{mpn}: invalid assembly {p.get('assembly')!r} (need smt, tht, module, or pcb_feature)")
         if p.get("footprint") and not p.get("pin_map"):
             errors.append(f"{mpn}: has footprint {p['footprint']} but missing pin_map")
-        if p.get("supplier") not in ("module", "pcb_feature"):
+        if p.get("pin_map"):
+            pm = p["pin_map"]
+            if isinstance(pm, dict):
+                targets = [str(v) for v in pm.values()]
+                if len(targets) != len(set(targets)):
+                    errors.append(f"{mpn}: pin_map maps multiple pins to the same pad: {pm}")
+        refs = p.get("refs") or []
+        dup_refs = sorted(set(refs) & covered)
+        if dup_refs:
+            errors.append(f"{mpn}: duplicate ref ownership {dup_refs}")
+        if not kicad_lib.is_virtual_part(p):
             if int(p.get("stock") or 0) <= 0:
                 errors.append(f"{mpn}: stock <= 0")
-            refs = p.get("refs") or []
             ptype = str((cparts.get(refs[0]) or {}).get("type") or "").lower() if refs else None
             ok_b, msg_b = kicad_lib.is_buildable(p, project_dir, part_type=ptype)
             if not ok_b:
                 errors.append(f"{mpn}: {msg_b}")
-        covered.update(p.get("refs") or [])
+            for ref in refs:
+                if ref in cparts:
+                    if cerr := _candidate_error(p, cparts[ref]):
+                        errors.append(f"{mpn} ({ref}): {cerr}")
+        covered.update(refs)
     if cj.is_file():
         missing_refs = sorted(set(cparts.keys()) - covered)
         if missing_refs:

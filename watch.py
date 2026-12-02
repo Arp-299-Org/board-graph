@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import datetime
-import hashlib
 import http.server
 import json
 import mimetypes
@@ -15,12 +13,12 @@ import re
 import sys
 import time
 import urllib.parse
-import zipfile
 
 REPO = pathlib.Path(__file__).resolve().parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 import kicad_lib
+import package
 
 
 def _pid_alive(pid: int) -> bool:
@@ -49,12 +47,10 @@ def _read_json(p: pathlib.Path) -> dict | None:
         return None
 
 
-def _read_csv_rows(p: pathlib.Path) -> tuple[list[str], list[list[str]]]:
-    if not p.is_file():
-        return [], []
-    with p.open("r", encoding="utf-8", newline="") as f:
-        rows = list(csv.reader(f))
-    return (rows[0], rows[1:]) if rows else ([], [])
+def _is_stale(stored_sha: str | None, cur_sha: str | None, out_mt: float, in_mt: float) -> bool:
+    if stored_sha and cur_sha:
+        return stored_sha != cur_sha
+    return out_mt + 0.05 < in_mt
 
 
 def _drc_summary(p: pathlib.Path) -> dict | None:
@@ -121,6 +117,12 @@ def _parse_run_timing(lines_chrono: list[str], proc_state: str, started_at: floa
             end_ts = ts
             if end_ts is not None and log_start_ts is not None:
                 duration_sec = round(max(0.0, end_ts - log_start_ts), 1)
+            ml = _LLM_TOT_RE.search(msg)
+            if ml:
+                llm_sec = float(ml.group(1))
+            mt = _DET_TOT_RE.search(msg)
+            if mt:
+                det_sec = float(mt.group(1))
             break
 
     if outcome == "crashed":
@@ -167,18 +169,23 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     pj_p = root / "parts.json"
     sr_p = root / "sim_report.json"
     board_dir = root / "board"
+    pcb_ambiguous = False
     try:
         pcb_p: pathlib.Path | None = kicad_lib.select_pcb(root)
-    except Exception:
+    except RuntimeError:
+        pcb_p = None
+        pcb_ambiguous = True
+    except FileNotFoundError:
         pcb_p = None
     drc_pre_p = board_dir / "renders" / "drc.json"
     drc_rt_p = board_dir / "renders" / "drc_routed.json"
-    fab_dir = board_dir / "fab"
-    sums_p = fab_dir / "SHA256SUMS.txt"
 
     mt_cj, mt_pj, mt_sr, mt_pcb = _mtime(cj_p), _mtime(pj_p), _mtime(sr_p), _mtime(pcb_p)
-    cj_sha = kicad_lib.file_sha256(cj_p) if cj_p.is_file() else None
-    pj_sha = kicad_lib.file_sha256(pj_p) if pj_p.is_file() else None
+    try:
+        cj_sha = kicad_lib.file_sha256(cj_p) if cj_p.is_file() else None
+        pj_sha = kicad_lib.file_sha256(pj_p) if pj_p.is_file() else None
+    except OSError:
+        cj_sha = pj_sha = None
     cj = _read_json(cj_p)
     pj = _read_json(pj_p)
     sr = _read_json(sr_p)
@@ -193,7 +200,7 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
         st_circuit = {"state": "verified", "detail": f"{len(cj['parts'])} parts"}
 
     # Parts node (prefer circuit_sha256 match, fallback to mtime for legacy files)
-    pj_stale = (bool(cj_sha and pj and pj.get("circuit_sha256")) and pj.get("circuit_sha256") != cj_sha) or (not (pj or {}).get("circuit_sha256") and mt_pj + 0.05 < mt_cj)
+    pj_stale = _is_stale((pj or {}).get("circuit_sha256"), cj_sha, mt_pj, mt_cj)
     if not pj_p.is_file() or not pj:
         st_parts = {"state": "missing", "detail": "no parts.json"}
     elif pj_stale:
@@ -201,14 +208,16 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     else:
         unres = pj.get("unresolved") or []
         pmap = pj.get("parts") or {}
-        unhyd = [m for m, i in pmap.items() if str(i.get("supplier") or "").lower() not in ("module", "pcb_feature") and (not i.get("footprint") or not i.get("pin_map"))]
-        if unres or unhyd:
+        unhyd = [m for m, i in pmap.items() if not kicad_lib.is_virtual_part(i) and (not i.get("footprint") or not i.get("pin_map"))]
+        if not pmap:
+            st_parts = {"state": "fail", "detail": "0 parts in parts.json"}
+        elif unres or unhyd:
             st_parts = {"state": "fail", "detail": f"{len(unres)} unresolved, {len(unhyd)} unhydrated"}
         else:
             st_parts = {"state": "verified", "detail": f"{len(pmap)} MPNs hydrated"}
 
     # Sim node (prefer circuit_sha256 match, fallback to mtime for legacy files)
-    sr_stale = (bool(cj_sha and sr and sr.get("circuit_sha256")) and sr.get("circuit_sha256") != cj_sha) or (not (sr or {}).get("circuit_sha256") and mt_sr + 0.05 < mt_cj)
+    sr_stale = _is_stale((sr or {}).get("circuit_sha256"), cj_sha, mt_sr, mt_cj)
     if not sr_p.is_file() or not sr:
         st_sim = {"state": "missing", "detail": "no sim_report.json"}
     elif sr_stale:
@@ -223,17 +232,21 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     # PCB & Route nodes (prefer SHA-256 lineage match against .kicad_pcb, fallback to mtime)
     drc_pre = _drc_summary(drc_pre_p)
     drc_rt = _drc_summary(drc_rt_p)
-    pcb_sha = kicad_lib.file_sha256(pcb_p) if pcb_p and pcb_p.is_file() else None
+    try:
+        pcb_sha = kicad_lib.file_sha256(pcb_p) if pcb_p and pcb_p.is_file() else None
+    except OSError:
+        pcb_sha = None
     rt_raw = _read_json(drc_rt_p)
-    rt_fresh = bool(drc_rt and ((pcb_sha and rt_raw and rt_raw.get("pcb_sha256") == pcb_sha) or (not (rt_raw or {}).get("pcb_sha256") and _mtime(drc_rt_p) + 0.05 >= mt_pcb)))
+    rt_fresh = bool(drc_rt and not _is_stale((rt_raw or {}).get("pcb_sha256"), pcb_sha, _mtime(drc_rt_p), mt_pcb))
     pre_raw = _read_json(drc_pre_p)
-    pre_fresh = bool(drc_pre and ((pcb_sha and pre_raw and pre_raw.get("pcb_sha256") == pcb_sha) or (not (pre_raw or {}).get("pcb_sha256") and _mtime(drc_pre_p) + 0.05 >= mt_pcb)))
+    pre_fresh = bool(drc_pre and not _is_stale((pre_raw or {}).get("pcb_sha256"), pcb_sha, _mtime(drc_pre_p), mt_pcb))
     pcb_inputs_stale = (
-        (bool(pl and pl.get("circuit_sha256") and cj_sha) and pl.get("circuit_sha256") != cj_sha)
-        or (bool(pl and pl.get("parts_sha256") and pj_sha) and pl.get("parts_sha256") != pj_sha)
-        or (not (pl or {}).get("circuit_sha256") and mt_pcb + 0.05 < max(mt_cj, mt_pj))
+        _is_stale((pl or {}).get("circuit_sha256"), cj_sha, mt_pcb, mt_cj)
+        or _is_stale((pl or {}).get("parts_sha256"), pj_sha, mt_pcb, mt_pj)
     )
-    if not pcb_p:
+    if pcb_ambiguous:
+        st_pcb = {"state": "fail", "detail": "ambiguous .kicad_pcb files"}
+    elif not pcb_p:
         st_pcb = {"state": "missing", "detail": "no .kicad_pcb"}
     elif pcb_inputs_stale:
         st_pcb = {"state": "stale", "detail": "older than circuit/parts"}
@@ -250,54 +263,23 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
 
     if not drc_rt:
         st_route = {"state": "missing", "detail": "not routed"}
-    elif not rt_fresh:
-        st_route = {"state": "stale", "detail": "older than .kicad_pcb"}
+    elif pcb_inputs_stale or not rt_fresh:
+        st_route = {"state": "stale", "detail": "older than pcb/parts/circuit"}
     elif drc_rt["unconnected"] > 0 or drc_rt["errors"]:
         st_route = {"state": "fail", "detail": f"unconn={drc_rt['unconnected']} err={len(drc_rt['errors'])}"}
     else:
         st_route = {"state": "verified", "detail": "0 unconn, 0 err"}
 
-    # Fab / Order Truth node (cryptographically verified against live disk bytes!)
-    bom_hdr, bom_rows, cpl_hdr, cpl_rows, zip_members, sha_lines = [], [], [], [], [], []
-    fab_source = "NONE"
-    if not sums_p.is_file():
-        st_fab = {"state": "missing", "detail": "not packaged"}
-    else:
-        mt_fab = _mtime(sums_p)
-        hash_errs = []
-        for ln in sums_p.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts_ln = ln.strip().split(None, 1)
-            if len(parts_ln) != 2:
-                continue
-            want_sha, fname = parts_ln[0], parts_ln[1].strip()
-            fpath = fab_dir / fname
-            if not fpath.is_file():
-                hash_errs.append(f"missing {fname}")
-            else:
-                got_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
-                if got_sha != want_sha:
-                    hash_errs.append(f"sha mismatch {fname}")
-                sha_lines.append({"file": fname, "sha256": want_sha[:12], "ok": got_sha == want_sha})
-        boms = sorted(fab_dir.glob("*_BOM.csv"))
-        cpls = sorted(fab_dir.glob("*_CPL.csv"))
-        zips = sorted(fab_dir.glob("*_gerbers.zip"))
-        if boms:
-            bom_hdr, bom_rows = _read_csv_rows(boms[0])
-            fab_source = f"{rel_prefix}board/fab/{boms[0].name}"
-        if cpls:
-            cpl_hdr, cpl_rows = _read_csv_rows(cpls[0])
-        if zips:
-            try:
-                with zipfile.ZipFile(zips[0], "r") as zf:
-                    zip_members = sorted(zf.namelist())
-            except Exception:
-                hash_errs.append("corrupt gerbers.zip")
-        if hash_errs:
-            st_fab = {"state": "fail", "detail": "; ".join(hash_errs)[:80]}
-        elif mt_fab + 0.05 < max(mt_cj, mt_pj, mt_pcb):
-            st_fab = {"state": "stale", "detail": "older than pcb/parts/circuit"}
-        else:
-            st_fab = {"state": "verified", "detail": f"BOM={len(bom_rows)} CPL={len(cpl_rows)} SHA256 OK"}
+    # Fab / Order Truth node (owned by package.verify_fab)
+    try:
+        fab = package.verify_fab(root, check_freshness=True)
+    except OSError:
+        fab = {"state": "missing", "detail": "not packaged", "bom_file": None, "bom_hdr": [], "bom_rows": [], "cpl_hdr": [], "cpl_rows": [], "gerbers": [], "sha": []}
+    st_fab = {"state": fab["state"], "detail": fab["detail"]}
+    bom_hdr, bom_rows = fab["bom_hdr"], fab["bom_rows"]
+    cpl_hdr, cpl_rows = fab["cpl_hdr"], fab["cpl_rows"]
+    zip_members, sha_lines = fab["gerbers"], fab["sha"]
+    fab_source = f"{rel_prefix}board/fab/{fab['bom_file']}" if fab["bom_file"] else "NONE"
 
     # Pre-fab fallback view (explicitly labeled PRE-FAB, never disguised as Order Truth)
     if not bom_rows and pj and (pj.get("parts") or {}):
@@ -359,7 +341,7 @@ def discover_boards(paths: list[pathlib.Path]) -> list[pathlib.Path]:
                 seen.add(p)
         else:
             for child in sorted(p.iterdir()):
-                if child.is_dir() and not child.name.startswith(".") and any((child / f).exists() for f in ("circuit.json", "pipeline.log", "docs/PRODUCT_TRUTH.md", "parts.json")):
+                if child.is_dir() and not child.name.startswith((".", "_")) and any((child / f).exists() for f in ("circuit.json", "pipeline.log", "docs/PRODUCT_TRUTH.md", "parts.json")):
                     if child not in seen:
                         found.append(child)
                         seen.add(child)
