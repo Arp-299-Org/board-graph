@@ -29,19 +29,18 @@ for _p in (REPO_ROOT, SCRIPTS):
 # 1. The stages (the state variable simply increments 0 -> 1 -> 2 -> 3 -> 4 -> 5)
 # ---------------------------------------------------------------------------
 STAGES = [
-    "parts",      # 0: pick in-stock parts, download datasheets + EasyEDA symbols/footprints/STEP
-    "schematic",  # 1: draw schematic, sync PCB + BOM
-    "placement",  # 2: board outline, place parts + mounting holes, silkscreen, 3D/2D renders
-    "routing",    # 3: route copper over headless KiCad 11 IPC
-    "package",    # 4: generate JLCPCB Gerbers, drill ZIP, IPC netlist, SMT BOM/CPL
-    "done",       # 5: finished
+    "design",     # 0: circuit.json (engineering netlist + specs) -> DigiKey parts.json + optional ngspice sim
+    "placement",  # 1: board outline, place parts + mounting holes, silkscreen, 3D/2D renders
+    "routing",    # 2: route copper over headless KiCad 11 IPC
+    "package",    # 3: generate PCBWay Gerbers, drill ZIP, IPC netlist, BOM/CPL
+    "done",       # 4: finished
 ]
 
 STATE_FILE = "state.txt"
 LOG_FILE = "pipeline.log"
 DRAFT_DIR = "_draft"
 SAVED_FOLDERS = ("board", "hardware", "docs", "datasheets")
-SAVED_FILES = ("parts.json",)
+SAVED_FILES = ("circuit.json", "parts.json", "sim_report.json")
 
 # Named files inside a project folder (all paths relative to the project or draft root).
 def project_files(root: pathlib.Path, board_name: str = "rj45_breakout") -> dict[str, pathlib.Path]:
@@ -304,6 +303,7 @@ def do_stage(
     last_error: str,
     *,
     doer: AgentSession | None = None,
+    use_sim: bool = True,
 ) -> None:
     f = project_files(draft, board_name)
     py = sys.executable
@@ -334,28 +334,21 @@ def do_stage(
             session.say(followup)
         return
 
-    if stage == "parts":
-        prompt = (
-            f"Stage 1 (parts) in {draft}.\n"
-            "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
-            f"In ONE shell call, pipe a JSON array of all needed parts into `{py} {REPO_ROOT / 'parts.py'} resolve {draft} --stdin`.\n"
-            "Each item in the JSON array is one of:\n"
-            '  - Exact MPN: `{"mpn": "TL072IDR"}`\n'
-            '  - Parametric DigiKey search: `{"cat": "<cat>", "q": "<keywords>", "params": {"Voltage - Rated": ">=25V"}}`\n'
-            '  - Module/board feature: `{"module": "Daisy_Seed", "role": "DSP module"}`\n'
-            "Valid `cat` names: resistor, mlcc, electrolytic, film, pot, opamp, ldo, dac, diode, led, ferrite, opto, audio_jack, dc_jack, xlr, header, encoder, tactile, pushbutton, toggle.\n"
-            "DigiKey rules: use `0.1uF` (not `100nF`), `6.35mm` (not `1/4 inch`), `cat: pot` for 9mm panel pots, exact `\"Resistance\": \"220 Ohms\"` / `\"10 kOhms\"` on resistors (never bare numbers like `220`), and `\"Mounting Type\": \"Through Hole\"` on PCB-mount pots/switches/jacks/XLRs (never panel-mount solder-lug). Every part MUST resolve with exit 0; if any item errors, fix ONLY those failed items with a follow-up `resolve` call. Do not run git commands."
+    if stage == "design":
+        sim_flag = "" if use_sim else " --no-sim"
+        sim_hint = (
+            'For analog audio circuits, include a `"sim"` block with `"supplies"`, `"input"`, `"loads"`, and `"checks"` (e.g. DC bias `{"dc": "VREF", "min": 4.2, "max": 4.8}` and AC passband `{"ac_db": "OUT", "f_low": 20, "f_high": 20000, "min_db": -2.0, "max_db": 2.0}`).\n'
+            if use_sim else ""
         )
-        session.say(prompt)
-
-    elif stage == "schematic":
         prompt = (
-            f"Stage 2 (schematic) in {draft}.\n"
-            "Read docs/PRODUCT_TRUTH.md, board/DECISIONS.md, and hardware/reference/parts.json.\n"
-            f"1. Author {f['schematic']} wiring all parts + 4x M3 mounting holes with Manufacturer, Manufacturer Part, Supplier, Supplier Part fields.\n"
-            f"2. Run `{py} {SCRIPTS / 'board_sync_pcb.py'} --localize-stock --export-bom` to build {f['pcb']} and {f['bom']}.\n"
-            f"3. Run `kicad-cli-nightly sch erc --format json --severity-all -o /tmp/erc.json {f['schematic']}` and fix any errors/warnings.\n"
-            "Do not run git commands."
+            f"Stage 0 (design) in {draft}.\n"
+            "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
+            f"1. Write `{draft / 'circuit.json'}` in pure electrical-engineering terms (no supplier SKUs, no KiCad syntax):\n"
+            '   - `"parts"`: map of ref (`U1`, `R1`, `C1`, `RV1`, `J1`, ...) -> `{"type": ..., "pins": {...}, ...}`.\n'
+            "   - Valid types: resistor (value, tol, pkg), cap_cer (value, v, dielectric, pkg), cap_elec (value, v, mount), cap_film (value, v), pot (value, taper: linear|log, size), opamp/ldo/dac/opto/diode (part, pkg), led (color, mount), ferrite (value, pkg), jack_1_4/jack_3_5 (poles: mono|stereo), dc_jack (size), xlr (gender: female|male), midi_din, toggle (poles), tactile (mount), footswitch, encoder (part), header (positions), module (part, role).\n"
+            "   - Use standard pin numbers for ICs (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+) and semantic pin names for electromechanicals (CW/Wiper/CCW, Tip/Sleeve, A/K, IN/OUT/GND).\n"
+            f"   {sim_hint}"
+            f"2. Run `{py} {REPO_ROOT / 'sim.py'} build {draft}{sim_flag}` (runs electrical sim + part sourcing in parallel). If anything fails, fix ONLY the failing part/net in `circuit.json` and re-run until exit 0. Do not run git commands."
         )
         session.say(prompt)
 
@@ -394,39 +387,18 @@ def check_stage(
     board_name: str,
     *,
     reviewer: AgentSession | None = None,
+    use_sim: bool = True,
 ) -> tuple[bool, str]:
     f = project_files(draft, board_name)
     py = sys.executable
 
-    if stage == "parts":
-        import parts
-        return parts.check_project(draft)
-
-    elif stage == "schematic":
-        if not f["schematic"].is_file() or not f["pcb"].is_file() or not f["bom"].is_file():
-            return False, "missing schematic, synced PCB, or exported BOM CSV"
-        erc_out = draft / "_erc.json"
-        done = run_kicad_cli(draft, "sch", "erc", "--format", "json", "--severity-all", "--output", str(erc_out), str(f["schematic"]))
-        if done.returncode != 0 or not erc_out.is_file():
-            return False, f"ERC failed to run: {done.stderr[-200:]}"
-        erc = json.loads(erc_out.read_text(encoding="utf-8"))
-        erc_v = [v for s in erc.get("sheets", []) for v in s.get("violations", [])]
-        if erc_v:
-            return False, f"ERC has {len(erc_v)} violation(s): {erc_v[0].get('type')} - {erc_v[0].get('description')}"
-        drc_out = draft / "_parity_drc.json"
-        run_kicad_cli(draft, "pcb", "drc", "--format", "json", "--severity-all", "--schematic-parity", "--output", str(drc_out), str(f["pcb"]))
-        parity = json.loads(drc_out.read_text(encoding="utf-8")).get("schematic_parity", []) if drc_out.is_file() else []
-        if parity:
-            return False, f"schematic/PCB parity mismatch: {parity[0].get('description')}"
-        import board_space
-        parts = json.loads(f["parts_json"].read_text(encoding="utf-8")).get("parts", {})
-        for row in board_space.report(f["pcb"]):
-            if not row.get("model") or "body_top_mm" not in row:
-                continue
-            for spec in parts.values():
-                if spec.get("height_mm") is not None and row["model"] and abs(row["body_top_mm"] - spec["height_mm"]) <= 0.3:
-                    break
-        return True, "ERC 0 violations, schematic/PCB parity clean, BOM exported"
+    if stage == "design":
+        import parts, sim
+        p_ok, p_msg = parts.check_project(draft)
+        s_ok, s_msg, _ = sim.run_sim(draft, enabled=use_sim)
+        if not p_ok or not s_ok:
+            return False, "; ".join(m for ok, m in ((p_ok, p_msg), (s_ok, s_msg)) if not ok)
+        return True, f"{p_msg}; {s_msg}"
 
     elif stage == "placement":
         drc_out = draft / "_placement_drc.json"
@@ -488,6 +460,7 @@ def run_pipeline(
     *,
     max_retries: int = 3,
     stop_after: str | None = None,
+    use_sim: bool = True,
     do_fn=do_stage,
     check_fn=check_stage,
 ) -> int:
@@ -512,7 +485,7 @@ def run_pipeline(
             t0 = time.monotonic()
             try:
                 if do_fn is do_stage:
-                    do_stage(stage, draft, board_name, attempt, last_error, doer=doer)
+                    do_stage(stage, draft, board_name, attempt, last_error, doer=doer, use_sim=use_sim)
                 else:
                     do_fn(stage, draft, board_name, attempt, last_error)
             except Exception as exc:
@@ -520,17 +493,20 @@ def run_pipeline(
                 log_event(project_dir, f"STAGE {state}:{stage} DO ERROR ({time.monotonic() - t0:.1f}s): {last_error}")
                 continue
             do_sec = time.monotonic() - t0
-            det_sec = 0.0
-            if stage == "parts" and (draft / "parts.json").is_file():
-                try:
-                    det_sec = float(json.loads((draft / "parts.json").read_text(encoding="utf-8")).get("det_sec") or 0.0)
-                except Exception:
-                    det_sec = 0.0
-            timing = f"do={do_sec:.1f}s llm={max(0.0, do_sec - det_sec):.1f}s det={det_sec:.2f}s" if stage == "parts" else f"do={do_sec:.1f}s"
+            det_parts = det_sim = 0.0
+            if stage == "design":
+                if (draft / "parts.json").is_file():
+                    try: det_parts = float(json.loads((draft / "parts.json").read_text(encoding="utf-8")).get("det_sec") or 0.0)
+                    except Exception: pass
+                if (draft / "sim_report.json").is_file():
+                    try: det_sim = float(json.loads((draft / "sim_report.json").read_text(encoding="utf-8")).get("det_sim_sec") or 0.0)
+                    except Exception: pass
+            det_wall = max(det_parts, det_sim)
+            timing = f"do={do_sec:.1f}s llm={max(0.0, do_sec - det_wall):.1f}s det_parts={det_parts:.2f}s det_sim={det_sim:.2f}s" if stage == "design" else f"do={do_sec:.1f}s"
 
             t1 = time.monotonic()
             if check_fn is check_stage:
-                passed, reason = check_stage(stage, draft, board_name, reviewer=reviewer)
+                passed, reason = check_stage(stage, draft, board_name, reviewer=reviewer, use_sim=use_sim)
             else:
                 passed, reason = check_fn(stage, draft, board_name)
             chk_sec = time.monotonic() - t1
@@ -562,8 +538,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("project", type=pathlib.Path, help="Project directory")
     parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries per stage")
     parser.add_argument("--stop-after", choices=STAGES[:-1], default=None, help="Stop after saving this stage")
+    parser.add_argument("--no-sim", action="store_true", help="Skip ngspice electrical simulation in design stage")
     args = parser.parse_args(argv)
-    return run_pipeline(args.project, max_retries=args.max_retries, stop_after=args.stop_after)
+    return run_pipeline(args.project, max_retries=args.max_retries, stop_after=args.stop_after, use_sim=not args.no_sim)
 
 
 if __name__ == "__main__":

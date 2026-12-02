@@ -172,6 +172,95 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict]) -> tuple[list[di
     return added, errors, dt
 
 
+def _norm_r(val: str) -> str:
+    m = re.match(r"^\s*([0-9.]+)\s*([kKmMrR]?)", str(val).strip())
+    if not m:
+        return str(val)
+    u = {"k": "kOhms", "K": "kOhms", "m": "MOhms", "M": "MOhms", "r": "Ohms", "R": "Ohms", "": "Ohms"}[m.group(2)]
+    return f"{m.group(1)} {u}"
+
+
+def _norm_c(val: str) -> str:
+    m = re.match(r"^\s*([0-9.]+)\s*([pPnNuUµ]?)[fF]?$", str(val).strip())
+    if not m:
+        return str(val)
+    n, u = float(m.group(1)), m.group(2).lower()
+    if u == "n":
+        return f"{n * 1000:g}pF" if n < 10 else f"{n / 1000:g}uF"
+    return f"{n:g}{'u' if u == 'µ' else u}F"
+
+
+def spec_to_digikey(spec: dict) -> dict:
+    """Translate a supplier-agnostic engineering part spec into an exact DigiKey v4 query."""
+    t = str(spec.get("type") or "").lower()
+    if t == "module":
+        return {"module": str(spec.get("part") or spec.get("name") or "Module"), "role": str(spec.get("role") or "")}
+    pkg, mnt = str(spec.get("pkg") or "0805"), str(spec.get("mount") or "tht").lower()
+    mnt_dk = "Surface Mount" if mnt == "smt" else "Through Hole"
+    if t == "resistor":
+        return {"cat": "resistor", "q": pkg, "params": {"Resistance": _norm_r(spec["value"]), "Tolerance": str(spec.get("tol") or "1%")}}
+    if t == "cap_cer":
+        pm = {"Voltage - Rated": f">={spec.get('v', 25)}V"}
+        if spec.get("dielectric"):
+            pm["Temperature Coefficient"] = str(spec["dielectric"])
+        return {"cat": "mlcc", "q": f"{_norm_c(spec['value'])} {pkg}", "params": pm}
+    if t == "cap_elec":
+        return {"cat": "electrolytic", "q": _norm_c(spec["value"]), "params": {"Voltage - Rated": f">={spec.get('v', 25)}V", "Mounting Type": mnt_dk}}
+    if t == "cap_film":
+        return {"cat": "film", "q": _norm_c(spec["value"]), "params": {"Voltage Rating - DC": f">={spec.get('v', 50)}V", "Mounting Type": "Through Hole"}}
+    if t == "pot":
+        taper = "Logarithmic" if "log" in str(spec.get("taper") or "").lower() else "Linear"
+        return {"cat": "pot", "q": f"{spec.get('size', '9mm')} {spec['value']}", "params": {"Taper": taper, "Mounting Type": "Through Hole"}}
+    if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
+        part = str(spec.get("part") or "")
+        return {"mpn": part} if len(part) >= 5 and any(c.isdigit() for c in part) else {"cat": t if t in CATS else "opamp", "q": f"{part} {spec.get('pkg', '')}".strip()}
+    if t == "led":
+        return {"cat": "led", "q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')}", "params": {"Mounting Type": mnt_dk}}
+    if t == "ferrite":
+        return {"cat": "ferrite", "q": f"{spec.get('value', '600')} {pkg}"}
+    if t == "jack_1_4":
+        return {"cat": "audio_jack", "q": f"6.35mm {spec.get('poles', 'mono')}", "params": {"Mounting Type": "Through Hole"}}
+    if t == "jack_3_5":
+        return {"cat": "audio_jack", "q": f"3.5mm {spec.get('poles', 'stereo')}", "params": {"Mounting Type": "Through Hole"}}
+    if t == "dc_jack":
+        return {"cat": "dc_jack", "q": f"{spec.get('size', '2.1mm')} barrel", "params": {"Mounting Type": "Through Hole"}}
+    if t == "xlr":
+        return {"cat": "xlr", "q": f"Neutrik XLR {spec.get('gender', 'female')} 3", "params": {"Mounting Type": "Through Hole"}}
+    if t == "midi_din":
+        return {"cat": "xlr", "q": "DIN 5 pin", "params": {"Mounting Type": "Through Hole"}}
+    if t == "toggle":
+        return {"cat": "toggle", "q": str(spec.get("poles") or "SPDT"), "params": {"Mounting Type": "Through Hole"}}
+    if t == "tactile":
+        return {"cat": "tactile", "q": "tactile", "params": {"Mounting Type": mnt_dk}}
+    if t == "footswitch":
+        return {"cat": "pushbutton", "q": "3PDT", "params": {"Mounting Type": "Through Hole"}}
+    if t == "encoder":
+        return {"cat": "encoder", "q": str(spec.get("part") or "EC11"), "params": {"Mounting Type": "Through Hole"}}
+    if t == "header":
+        return {"cat": "header", "q": f"{spec.get('positions', 10)} pos 2.54mm", "params": {"Mounting Type": "Through Hole"}}
+    raise ValueError(f"unknown part type {t!r}")
+
+
+def resolve_circuit(project_dir: pathlib.Path) -> tuple[list[dict], list[str], float]:
+    circuit = json.loads((project_dir / "circuit.json").read_text(encoding="utf-8"))
+    groups: dict[str, tuple[dict, list[str]]] = {}
+    for ref, spec in (circuit.get("parts") or {}).items():
+        dk = spec_to_digikey(spec)
+        key = json.dumps(dk, sort_keys=True)
+        groups.setdefault(key, (dk, []))[1].append(ref)
+    unique = [dk for dk, _ in groups.values()]
+    added, errors, dt = resolve_specs(project_dir, unique)
+    pj = project_dir / "parts.json"
+    data = json.loads(pj.read_text(encoding="utf-8"))
+    if not errors and len(added) == len(groups):
+        for item, (_, refs) in zip(added, groups.values()):
+            if item["mpn"] in data["parts"]:
+                data["parts"][item["mpn"]]["refs"] = sorted(refs)
+                data["parts"][item["mpn"]]["qty"] = len(refs)
+        pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return added, errors, dt
+
+
 def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
     pj = project_dir / "parts.json"
     if not pj.is_file():
@@ -205,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("cats")
     s = sub.add_parser("search"); s.add_argument("query"); s.add_argument("--cat"); s.add_argument("--param", action="append", default=[]); s.add_argument("--sort", choices=("stock", "price"), default="stock"); s.add_argument("--limit", type=int, default=5); s.add_argument("--json", action="store_true")
     r = sub.add_parser("resolve"); r.add_argument("project", type=pathlib.Path); r.add_argument("--stdin", action="store_true")
+    sub.add_parser("resolve-circuit").add_argument("project", type=pathlib.Path)
     sub.add_parser("check").add_argument("project", type=pathlib.Path)
     args = ap.parse_args(argv)
 
@@ -216,9 +306,8 @@ def main(argv: list[str] | None = None) -> int:
         rows = dk_search(args.query, cat=args.cat, params=pm or None, sort=args.sort, limit=args.limit)
         print(json.dumps(rows, indent=2) if args.json else "\n".join(f"{x['sku']} | {x['mpn']} | {x['manufacturer']} | {x['assembly']} | stock={x['stock']} | ${x['unit_price_usd']:.4f} | {x['package']} | {x['description'][:60]}" for x in rows))
         return 0
-    if args.cmd == "resolve":
-        specs = json.loads(sys.stdin.read())
-        added, errors, dt = resolve_specs(args.project, specs)
+    if args.cmd in ("resolve", "resolve-circuit"):
+        added, errors, dt = resolve_circuit(args.project) if args.cmd == "resolve-circuit" else resolve_specs(args.project, json.loads(sys.stdin.read()))
         for item in added:
             print(f"OK  {item['mpn']} ({item['supplier']} {item['sku']}, {item['assembly']}, stk={item['stock']}, ${item['unit_price_usd']:.2f})")
         for err in errors:
