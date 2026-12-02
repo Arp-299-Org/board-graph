@@ -180,18 +180,23 @@ def _pad_gap(a: dict, b: dict) -> float:
     return math.hypot(dx, dy) - cr
 
 
-def validate_pads(pads: list[dict], min_gap_mm: float = 0.22) -> list[str]:
+MIN_PAD_GAP_MM = 0.22
+MIN_NPTH_GAP_MM = 0.254
+MIN_ANNULAR_MM = 0.30
+
+
+def validate_pads(pads: list[dict], min_gap_mm: float = MIN_PAD_GAP_MM) -> list[str]:
     try:
         norm = normalize_pads(pads)
     except ValueError as exc:
         return [str(exc)]
     errs = []
     for p in norm:
-        if p["kind"] == "thru_hole" and p["w"] < p["drill"] + 0.30:
-            errs.append(f"pad {p['num']}: size {p['w']:.2f}mm too small for drill {p['drill']:.2f}mm (need >= {p['drill'] + 0.30:.2f}mm)")
+        if p["kind"] == "thru_hole" and p["w"] < p["drill"] + MIN_ANNULAR_MM:
+            errs.append(f"pad {p['num']}: size {p['w']:.2f}mm too small for drill {p['drill']:.2f}mm (need >= {p['drill'] + MIN_ANNULAR_MM:.2f}mm)")
     for i, a in enumerate(norm):
         for b in norm[i + 1 :]:
-            req = 0.254 if (a["kind"] == "npth" or b["kind"] == "npth") else min_gap_mm
+            req = MIN_NPTH_GAP_MM if (a["kind"] == "npth" or b["kind"] == "npth") else min_gap_mm
             gap = _pad_gap(a, b)
             if gap < req:
                 la = a["num"] or "npth"
@@ -205,6 +210,8 @@ def write_custom_footprint(
     mpn: str,
     spec: dict,
     expected_pins: list[str] | None = None,
+    *,
+    update_parts_json: bool = True,
 ) -> dict:
     body = spec["body"]
     xmin, ymin, xmax, ymax = float(body["xmin"]), float(body["ymin"]), float(body["xmax"]), float(body["ymax"])
@@ -237,7 +244,8 @@ def write_custom_footprint(
     xs = [xmin, xmax] + [p["x"] - p["w"] / 2.0 for p in norm_pads] + [p["x"] + p["w"] / 2.0 for p in norm_pads]
     ys = [ymin, ymax] + [p["y"] - p["h"] / 2.0 for p in norm_pads] + [p["y"] + p["h"] / 2.0 for p in norm_pads]
     cx0, cy0, cx1, cy1 = min(xs) - 0.5, min(ys) - 0.5, max(xs) + 0.5, max(ys) + 0.5
-    is_smd = all(p["kind"] == "smd" for p in norm_pads)
+    elec_pads = [p for p in norm_pads if p["kind"] != "npth"]
+    is_smd = bool(elec_pads) and all(p["kind"] == "smd" for p in elec_pads)
 
     pad_blocks = []
     for p in norm_pads:
@@ -271,7 +279,7 @@ def write_custom_footprint(
     mod_path.write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
 
     pj = project_dir / "parts.json"
-    if pj.is_file():
+    if update_parts_json and pj.is_file():
         data = json.loads(pj.read_text(encoding="utf-8"))
         if mpn in (data.get("parts") or {}):
             data["parts"][mpn].update({"footprint": f"local:{safe}", "model_3d": step_rel, "pin_map": pin_map, "hydration": "custom_ready"})
@@ -318,8 +326,11 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
     data = json.loads(pj.read_text(encoding="utf-8"))
     cparts = circuit.get("parts") or {}
 
+    log_dir = project_dir.parent if project_dir.name == "_draft" else project_dir
     todo: list[tuple[str, dict, list[str], pathlib.Path]] = []
     for mpn, info in (data.get("parts") or {}).items():
+        if str(info.get("supplier") or "").lower() == "module":
+            continue
         if info.get("footprint") and info.get("pin_map"):
             continue
         pins: list[str] = []
@@ -339,58 +350,65 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
             raise RuntimeError(f"{mpn}: no local datasheet PDF available (refusing to hallucinate footprint without datasheet)")
         todo.append((mpn, info, pins, ds))
 
-    llm_s = 0.0
-
-    def _hydrate_one(item: tuple[str, dict, list[str], pathlib.Path]) -> tuple[str, dict, float]:
+    def _hydrate_one(item: tuple[str, dict, list[str], pathlib.Path]) -> tuple[str, dict]:
         mpn, info, pins, ds = item
-        sess = pipeline.AgentSession(f"CUSTOM_FP:{mpn}", project_dir, transcript=project_dir / f"chat_custom_fp_{kicad_lib.safe_name(mpn)}.txt")
+        sess = pipeline.AgentSession(f"CUSTOM_FP:{mpn}", project_dir, transcript=log_dir / f"chat_custom_fp_{kicad_lib.safe_name(mpn)}.txt")
+        refs = info.get("refs") or []
+        ctype = str((cparts.get(refs[0]) or {}).get("type") or "").lower() if refs else ""
+        is_conn = bool(kicad_lib.PART_TYPES.get(ctype, {}).get("connector"))
+        conn_hint = (
+            "For edge connectors, orient the mating face of `body` (`F.Fab`) so it overhangs the electrical pads by > 1.0mm on the outward mating side.\n"
+            if is_conn else ""
+        )
         prompt = (
             f"Extract the exact PCB footprint geometry for {mpn} ({info.get('manufacturer', '')} - {info.get('description', '')}).\n"
             f"Read the datasheet PDF at {ds} with read_file.\n"
             f"Circuit pins to map: {pins}\n"
-            "Use KiCad 2D coordinates in mm (+X right, +Y down) centered near (0,0).\n"
+            "Use KiCad 2D Top View coordinates (component side looking down through PCB: +X right, +Y down) centered near (0,0). "
+            "If the datasheet drawing is a Bottom View, mirror X coordinates to Top View.\n"
+            f"{conn_hint}"
             "Return ONLY a single JSON block:\n"
             '```json\n{"body": {"xmin": -7.0, "ymin": -7.0, "xmax": 7.0, "ymax": 7.0, "height_mm": 14.0}, '
             '"pads": [{"num": "1", "x": 0.0, "y": 0.0, "drill": 1.0, "size": 1.8}], '
             '"pin_map": {"pin_name": "pad_num"}}\n```\n'
-            "Ensure >= 0.25mm copper clearance between all adjacent pads and size >= drill + 0.35mm. "
+            f"Ensure >= {MIN_PAD_GAP_MM + 0.03:.2f}mm copper clearance between all adjacent pads (>= {MIN_NPTH_GAP_MM:.3f}mm to NPTH) and size >= drill + {MIN_ANNULAR_MM + 0.05:.2f}mm. "
+            'Note: THT pad "1" is square (rect), so leave extra diagonal clearance around pad 1. '
             'For SMD pads set "smd": true, "w", "h" instead of "drill". '
             'For non-plated locating/mounting holes set "npth": true, "drill" (no "num").'
         )
-        t_llm = 0.0
         last_err = ""
         for _attempt in range(3):
             msg = prompt if not last_err else f"Your footprint JSON failed validation:\n{last_err}\nFix the pad coordinates/sizes from the datasheet and return ONLY the corrected ```json ... ``` block."
-            ts = time.monotonic()
             rc, out = sess.say(msg)
-            t_llm += time.monotonic() - ts
             spec = kicad_lib.extract_json_block(out) if rc == 0 else None
             if not spec:
                 last_err = f"no JSON block returned ({out[-150:].strip()})"
                 continue
             try:
-                res = write_custom_footprint(project_dir, mpn, spec, expected_pins=pins)
-                return mpn, res, t_llm
+                res = write_custom_footprint(project_dir, mpn, spec, expected_pins=pins, update_parts_json=False)
+                return mpn, res
             except Exception as exc:
                 last_err = str(exc)
         raise RuntimeError(f"failed to build valid custom footprint for {mpn}: {last_err}")
 
     built = []
+    llm_wall = 0.0
     if todo:
+        t_pool0 = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
             results = list(pool.map(_hydrate_one, todo))
-        # Reload & merge results cleanly so concurrent writes to parts.json never clobber each other
+        llm_wall = time.monotonic() - t_pool0
         data = json.loads(pj.read_text(encoding="utf-8"))
-        for mpn, res, t_l in results:
-            llm_s += t_l
+        for mpn, res in results:
             built.append(mpn)
             if mpn in (data.get("parts") or {}):
                 data["parts"][mpn].update({**res, "hydration": "custom_ready"})
+                data["parts"][mpn].pop("hydration_error", None)
         pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
     filled = fill_missing_steps(project_dir)
-    det_s = max(0.0, (time.monotonic() - t0) - llm_s)
-    return {"custom_built": built, "steps_filled": filled, "llm_s": round(llm_s, 2), "det_s": round(det_s, 2)}
+    det_s = max(0.0, (time.monotonic() - t0) - llm_wall)
+    return {"custom_built": built, "steps_filled": filled, "llm_s": round(llm_wall, 2), "det_s": round(det_s, 2)}
 
 
 def main(argv: list[str] | None = None) -> int:

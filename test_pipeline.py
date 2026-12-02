@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -24,6 +25,8 @@ import watch
 
 class SimplePipelineTests(unittest.TestCase):
     def setUp(self) -> None:
+        self._old_no_cache = os.environ.get("PARTS_NO_CACHE")
+        os.environ["PARTS_NO_CACHE"] = "1"
         self._td = tempfile.TemporaryDirectory()
         self.proj = pathlib.Path(self._td.name) / "proj"
         (self.proj / "board").mkdir(parents=True)
@@ -31,6 +34,10 @@ class SimplePipelineTests(unittest.TestCase):
         (self.proj / "board" / "saved.txt").write_text("original", encoding="utf-8")
 
     def tearDown(self) -> None:
+        if self._old_no_cache is None:
+            os.environ.pop("PARTS_NO_CACHE", None)
+        else:
+            os.environ["PARTS_NO_CACHE"] = self._old_no_cache
         self._td.cleanup()
 
     def test_save_as_accept_and_discard(self) -> None:
@@ -119,7 +126,8 @@ class SimplePipelineTests(unittest.TestCase):
         )
         self.assertEqual(pfs, [{"ParameterId": 14, "FilterValues": [{"Id": "2"}, {"Id": "3"}]}, {"ParameterId": 1, "FilterValues": [{"Id": "10"}]}])
 
-        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": dk}}), encoding="utf-8")
+        dk_ready = {**dk, "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm", "pin_map": {"1": "1"}}
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": dk_ready}}), encoding="utf-8")
         ok, msg = parts.check_project(self.proj)
         self.assertTrue(ok, msg)
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"TL072IDR": dk}, "unresolved": ["PCM5102A: 500"]}), encoding="utf-8")
@@ -454,6 +462,7 @@ class SimplePipelineTests(unittest.TestCase):
         idx = kicad_lib.KiCadIndex(fp_dir, None)
         ldo_h = kicad_lib.hydrate_part({"mpn": "AMS1117", "package": "SOT-223", "assembly": "smt"}, {"type": "ldo", "pins": {"IN": "V9", "OUT": "V3", "GND": "GND"}}, idx)
         self.assertEqual((ldo_h["tier"], ldo_h["footprint"], ldo_h["hydration"]), (0, None, "custom"))
+        self.assertIn("do not match stock", ldo_h.get("hydration_error", ""))
         no_pkg = kicad_lib.hydrate_part({"mpn": "R_UNKNOWN", "package": "", "assembly": "smt"}, {"type": "resistor", "pkg": "0805", "pins": {"1": "A", "2": "B"}}, idx)
         self.assertIsNone(no_pkg["footprint"])
         sock = kicad_lib.hydrate_part({"mpn": "S2X8", "package": "", "assembly": "smt", "description": "Female Socket", "parameters": {"Pitch - Mating": "2.54mm", "Number of Positions": "16", "Number of Rows": "2"}}, {"type": "header", "positions": 16, "rows": 2, "pins": {"1": "A"}}, idx)
@@ -648,11 +657,17 @@ class SimplePipelineTests(unittest.TestCase):
             elif "ipcd356" in cmd:
                 out.write_text("P  JOB", encoding="utf-8")
             elif "pos" in cmd:
-                out.write_text("Ref,Val,Package,PosX,PosY,Rot,Side\nR1,10k,0805,10.0,20.0,-90.0,top\nH1,HALL,SOT23,15.0,15.0,0.0,top\nJ1,JACK,THT,5.0,5.0,0.0,top\n", encoding="utf-8")
+                out.write_text("Ref,Val,Package,PosX,PosY,Rot,Side\nR1,10k,0805,10.0,20.0,-90.0,top\nR2,10k,0805,12.0,20.0,0.0,top\nH1,HALL,SOT23,15.0,15.0,0.0,top\nJ1,JACK,THT,5.0,5.0,0.0,top\n", encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         with mock.patch.object(package.subprocess, "run", side_effect=fake_pkg_run):
             rep = package.package_project(self.proj, skip_drc=True)
-        self.assertEqual(rep["cpl_rows"], 2)  # R1 + SMT Hall sensor H1; THT J1 excluded
+        self.assertEqual(rep["cpl_rows"], 3)  # R1, R2 + SMT Hall sensor H1; THT J1 excluded
+        # Missing SMT ref in _raw_pos.csv must fail loudly!
+        bad_pos = self.proj / "_bad_pos.csv"
+        bad_pos.write_text("Ref,Val,Package,PosX,PosY,Rot,Side\nR1,10k,0805,10.0,20.0,0.0,top\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as cpl_ctx:
+            package._normalize_cpl(bad_pos, self.proj / "_bad_cpl.csv", {"R1", "R2"})
+        self.assertIn("R2", str(cpl_ctx.exception))
         bom_txt = (self.proj / "board" / "fab" / rep["bom"]).read_text(encoding="utf-8")
         self.assertIn('"R1, R2"', bom_txt)
         cpl_txt = (self.proj / "board" / "fab" / rep["cpl"]).read_text(encoding="utf-8")
@@ -730,6 +745,127 @@ class SimplePipelineTests(unittest.TestCase):
         self.assertTrue(hit["ok"])
         pcb_p.write_text("(kicad_pcb )\n", encoding="utf-8")
         self.assertIsNone(kicad_lib.drc_matches_pcb(drc_p, pcb_p))
+
+    def test_single_source_contracts(self) -> None:
+        # 1. Every type in kicad_lib.PART_TYPES is handled by DigiKey, Mouser, and DOER prompt
+        contract_txt = kicad_lib.format_doer_contract()
+        sample_specs = {
+            "resistor": {"type": "resistor", "value": "10k"}, "cap_cer": {"type": "cap_cer", "value": "100nF"},
+            "cap_elec": {"type": "cap_elec", "value": "100uF"}, "cap_film": {"type": "cap_film", "value": "100nF"},
+            "pot": {"type": "pot", "value": "10k"}, "opamp": {"type": "opamp", "part": "TL072"},
+            "ldo": {"type": "ldo", "part": "LM1117-5.0"}, "dac": {"type": "dac", "part": "PCM5102A"},
+            "opto": {"type": "opto", "part": "6N138"}, "diode": {"type": "diode", "part": "1N4148"},
+            "ic": {"type": "ic", "part": "THAT1646"}, "led": {"type": "led", "color": "red"},
+            "ferrite": {"type": "ferrite", "value": "600"}, "jack_1_4": {"type": "jack_1_4"},
+            "jack_3_5": {"type": "jack_3_5"}, "dc_jack": {"type": "dc_jack"}, "xlr": {"type": "xlr"},
+            "midi_din": {"type": "midi_din"}, "rj45": {"type": "rj45"}, "toggle": {"type": "toggle"},
+            "tactile": {"type": "tactile"}, "footswitch": {"type": "footswitch"},
+            "encoder": {"type": "encoder", "part": "PEC11R"}, "header": {"type": "header", "positions": 8, "rows": 1},
+            "module": {"type": "module", "part": "DaisySeed"},
+        }
+        self.assertEqual(set(sample_specs.keys()), set(kicad_lib.PART_TYPES.keys()))
+        for t, sp in sample_specs.items():
+            self.assertIn(t, contract_txt)
+            dk_q = parts.spec_to_digikey(sp)
+            m_q = parts.spec_to_mouser(sp)
+            self.assertIsInstance(dk_q, dict)
+            self.assertIsInstance(m_q, dict)
+        self.assertIsNone(parts.spec_to_digikey({"type": "ic", "part": "THAT1646"})["cat"])
+        for t, aliases in kicad_lib._PIN_ALIASES.items():
+            for ak in aliases:
+                self.assertIn(ak, contract_txt, f"missing alias {t}.{ak} in DOER contract")
+
+        # 2. sim.check_netlist rejects unknown type & numeric 1/2 diode/led pins; compile_spice handles LDO numeric pins
+        bad_t = sim.check_netlist({"parts": {"X1": {"type": "bogus_ic", "pins": {"1": "A", "2": "GND"}}}})
+        self.assertTrue(any("unknown part type" in e for e in bad_t))
+        bad_d = sim.check_netlist({"parts": {"D1": {"type": "diode", "part": "1N5819", "pins": {"1": "V9", "2": "VIN"}}}})
+        self.assertTrue(any("semantic pins A/K" in e for e in bad_d))
+        deck = sim.compile_spice({
+            "parts": {
+                "D1": {"type": "diode", "part": "1N5819", "pins": {"A": "V9", "K": "VIN"}},
+                "U1": {"type": "ldo", "part": "LM1117-5.0", "pins": {"1": "GND", "2": "V5", "3": "VIN"}},
+                "U2": {"type": "ldo", "part": "LM7812", "pins": {"1": "VIN", "2": "GND", "3": "V12"}},
+                "U3": {"type": "ldo", "part": "LM7915", "pins": {"1": "GND", "2": "VM18", "3": "VM15"}},
+            },
+        })
+        self.assertIn("D_D1 n_v9 n_vin DSCH", deck)
+        self.assertIn("B_U1 n_v5 0 V=v(n_vin)>5.50?5.00", deck)
+        self.assertIn("B_U2 n_v12 0 V=v(n_vin)>12.50?12.00", deck)
+        self.assertIn("B_U3 n_vm15 0 V=v(n_vm18)>15.50?15.00", deck)
+
+        # 3. custom_fp SMD + NPTH emits (attr smd), NOT (attr through_hole)
+        smd_npth = custom_fp.write_custom_footprint(self.proj, "SMD-CONN", {
+            "body": {"xmin": -5.0, "ymin": -5.0, "xmax": 5.0, "ymax": 5.0, "height_mm": 6.0},
+            "pads": [{"num": "1", "x": -1.0, "y": 0.0, "smd": True, "w": 1.0, "h": 1.5}, {"npth": True, "x": 3.0, "y": 0.0, "drill": 1.6}],
+            "pin_map": {"1": "1"},
+        }, expected_pins=["1"], update_parts_json=False)
+        self.assertEqual(smd_npth["footprint"], "local:SMD-CONN")
+        self.assertIn("(attr smd)", (self.proj / "board" / "local.pretty" / "SMD-CONN.kicad_mod").read_text(encoding="utf-8"))
+
+        # 4. supplier=="module" passes is_buildable, hydrate_custom_parts, pcb.load_design, watch.inspect_board
+        self.assertTrue(kicad_lib.is_buildable({"supplier": "module", "assembly": "module"})[0])
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"M1": {"type": "module", "part": "DaisySeed", "pins": {"1": "GND"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"DaisySeed": {"mpn": "DaisySeed", "manufacturer": "DaisySeed", "supplier": "module", "sku": "DaisySeed", "assembly": "module", "stock": 1, "refs": ["M1"], "footprint": None, "pin_map": None}}}), encoding="utf-8")
+        self.assertEqual(custom_fp.hydrate_custom_parts(self.proj)["custom_built"], [])
+        _, pcb_items = pcb.load_design(self.proj, kicad_lib.KiCadIndex(None, None))
+        self.assertEqual(pcb_items, [])
+        self.assertEqual(watch.inspect_board(self.proj)["chain"]["parts"]["state"], "verified")
+
+        # 5. parts.check_project rejects tier=0 with datasheet=None even when datasheet_url is set
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"C1": {"type": "cap_elec", "value": "100uF", "pins": {"+": "V9", "-": "GND"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {"ESK107": {"manufacturer": "KEMET", "supplier": "Mouser", "sku": "80-ESK", "assembly": "tht", "stock": 100, "refs": ["C1"], "footprint": None, "pin_map": None, "datasheet": None, "datasheet_url": "https://www.mouser.com/datasheet/fake.pdf"}}}), encoding="utf-8")
+        ok_p, msg_p = parts.check_project(self.proj)
+        self.assertFalse(ok_p)
+        self.assertIn("no local datasheet PDF", msg_p)
+
+        # 6. Mouser _extract_pkg, _ok_candidate (LDO variant, film vs MLCC, axial vs radial, passive value), and kicad_lib cap_elec/cap_film/PJ-102AH
+        self.assertEqual(parts._extract_pkg("ITP_TI_SOT-223-4_DCY_t.jpg"), "SOT-223")
+        self.assertEqual(parts._extract_pkg("LM ANA SOT223 800MA LDO"), "SOT-223")
+        self.assertEqual(parts._extract_pkg("DIP8"), "8-DIP")
+        self.assertEqual(parts._extract_pkg("SOIC8"), "8-SOIC")
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "LM1117IMPX-ADJNOPB", "package": "SOT-223", "assembly": "smt", "description": "800mA LDO"}, {}, {"type": "ldo", "part": "LM1117-5.0"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "LM1117MPX-25NOPB", "package": "SOT-223", "assembly": "smt", "description": "800mA LDO"}, {}, {"type": "ldo", "part": "LM1117-5.0"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "LM1117MP-5.0/NOPB", "package": "SOT-223", "assembly": "smt", "description": "800mA LDO"}, {}, {"type": "ldo", "part": "LM1117-5.0"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mounting": "MLCC", "package": "", "assembly": "tht", "description": "MLCC X7R 0.1uF 50V"}, {}, {"type": "cap_film", "value": "100nF", "v": 50}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "package": "", "assembly": "tht", "description": "Axial Leaded 100uF 25V"}, {}, {"type": "cap_elec", "value": "100uF", "v": 25}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "package": "0805", "assembly": "smt", "description": "100kOhms 1% 0805"}, {}, {"type": "resistor", "value": "10k", "pkg": "0805"}))
+
+        fp_dir = self.proj / "_kicad_fp_c"
+        for rel, body in (
+            ("Capacitor_THT.pretty/CP_Radial_D6.3mm_P2.50mm.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole)'),
+            ("Capacitor_THT.pretty/C_Rect_L7.2mm_W3.5mm_P5.00mm_FKS2_FKP2_MKS2_MKP2.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole)'),
+            ("Connector_BarrelJack.pretty/BarrelJack_CUI_PJ-102AH_Horizontal.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole) (pad "3" thru_hole)'),
+        ):
+            p = fp_dir / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        idx = kicad_lib.KiCadIndex(fp_dir, None)
+        ce = parts.parse_mouser_product({"ManufacturerPartNumber": "RGA101M1EBK-0611G", "AvailabilityInStock": "5000", "Category": "Aluminum Electrolytic Capacitors - Radial Leaded", "Description": "25V 100uF 105C 6.3x11mm", "ProductAttributes": [], "PriceBreaks": []})
+        self.assertEqual(kicad_lib.find_footprint(ce, {"type": "cap_elec", "pins": {"+": "V9", "-": "GND"}}, idx), "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm")
+        cf = parts.parse_mouser_product({"ManufacturerPartNumber": "MMK5104M50J01", "AvailabilityInStock": "500", "Category": "Film Capacitors", "Description": "Film Capacitors 50volts 0.1uF 20% LS 5mm", "ProductAttributes": [], "PriceBreaks": []})
+        self.assertEqual(kicad_lib.find_footprint(cf, {"type": "cap_film", "pins": {"1": "A", "2": "B"}}, idx), "Capacitor_THT:C_Rect_L7.2mm_W3.5mm_P5.00mm_FKS2_FKP2_MKS2_MKP2")
+        bad_jack = kicad_lib.hydrate_part({"mpn": "PJ-102AH", "package": "", "assembly": "tht"}, {"type": "dc_jack", "pins": {"POS": "V9", "NEG": "GND"}}, idx)
+        self.assertIn("BarrelJack_CUI_PJ-102AH_Horizontal", bad_jack.get("hydration_error", ""))
+
+        # 7. TI gotoUrl= unwrap + unmocked custom_fp -> parts.try_download_pdf boundary + concurrent 2-part hydration
+        self.assertEqual(parts._unwrap_pdf_url("https://www.ti.com/general/docs/suppproductinfo.tsp?distId=10&gotoUrl=https://www.ti.com/lit/ds/symlink/pcm5102a.pdf"), "https://www.ti.com/lit/ds/symlink/pcm5102a.pdf")
+        (self.proj / "circuit.json").write_text(json.dumps({"parts": {"J1": {"type": "rj45", "pins": {"1": "A"}}, "J2": {"type": "midi_din", "pins": {"1": "B"}}}}), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {
+            "P1": {"mpn": "P1", "refs": ["J1"], "footprint": None, "pin_map": None, "datasheet": None, "datasheet_url": "https://example.com/p1.pdf"},
+            "P2": {"mpn": "P2", "refs": ["J2"], "footprint": None, "pin_map": None, "datasheet": None, "datasheet_url": "https://example.com/p2.pdf"},
+        }}), encoding="utf-8")
+        class _FakeResp:
+            headers = {"Content-Type": "application/pdf"}
+            def read(self): return b"%PDF-1.4\nbody"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        fake_fp = '```json\n{"body": {"xmin": -4, "ymin": -4, "xmax": 4, "ymax": 4, "height_mm": 5}, "pads": [{"num": "1", "x": 0, "y": 0, "drill": 1.0, "size": 1.8}], "pin_map": {"1": "1"}}\n```'
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()), mock.patch("pipeline.AgentSession.say", return_value=(0, fake_fp)):
+            rep = custom_fp.hydrate_custom_parts(self.proj)
+        self.assertEqual(sorted(rep["custom_built"]), ["P1", "P2"])
+        pj_after = json.loads((self.proj / "parts.json").read_text(encoding="utf-8"))
+        self.assertEqual(pj_after["parts"]["P1"]["hydration"], "custom_ready")
+        self.assertEqual(pj_after["parts"]["P2"]["hydration"], "custom_ready")
 
 
 if __name__ == "__main__":

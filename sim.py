@@ -17,9 +17,9 @@ if str(REPO) not in sys.path:
 import kicad_lib
 import parts as parts_mod
 
-PORT_TYPES = frozenset({"module", "header", "jack_1_4", "jack_3_5", "dc_jack", "xlr", "midi_din", "encoder", "rj45"})
-_VALUE_TYPES = frozenset({"resistor", "cap_cer", "cap_elec", "cap_film", "pot"})
-_TWO_PIN_TYPES = frozenset({"resistor", "cap_cer", "cap_elec", "cap_film", "ferrite", "diode", "led"})
+PORT_TYPES = frozenset(t for t, m in kicad_lib.PART_TYPES.items() if m.get("port"))
+_VALUE_TYPES = frozenset(t for t, m in kicad_lib.PART_TYPES.items() if m.get("needs_value"))
+_TWO_PIN_TYPES = frozenset(t for t, m in kicad_lib.PART_TYPES.items() if m.get("two_pin"))
 
 
 def _spice_val(val: str) -> str:
@@ -63,6 +63,8 @@ def _pin(pins_ci: dict[str, str], *names: str) -> str | None:
 
 def _ldo_vout(part: str) -> float:
     s = str(part or "")
+    if m := re.search(r"7[89]L?(05|09|12|15)\b", s, re.I):
+        return float(int(m.group(1)))
     if re.search(r"3[._-]?3|3v3|33\b", s, re.I):
         return 3.3
     if re.search(r"(?:\b|[^0-9])15(?:v|\b)", s, re.I):
@@ -85,6 +87,11 @@ def check_netlist(circuit: dict) -> list[str]:
         if not t or not isinstance(pins, dict) or not pins:
             errs.append(f"{ref}: missing type or pins")
             continue
+        if t not in kicad_lib.PART_TYPES:
+            errs.append(f"{ref}: unknown part type {t!r}")
+            continue
+        if t in ("diode", "led") and any(str(k).strip() in ("1", "2") for k in pins):
+            errs.append(f"{ref}: {t} must use semantic pins A/K, never numeric 1/2 (KiCad vs SPICE polarity mismatch)")
         if t in _VALUE_TYPES and not spec.get("value"):
             errs.append(f"{ref}: missing value for {t}")
         if t in _TWO_PIN_TYPES and len(pins) < 2:
@@ -150,12 +157,12 @@ def compile_spice(circuit: dict) -> str:
             elif wip and (cw or ccw):
                 lines.append(f"R_{ref} {wip} {cw or ccw} {{{half}}}")
         elif t == "diode" and len(vals) >= 2:
-            a, k = _pin(pins_ci, "a", "1"), _pin(pins_ci, "k", "2")
+            a, k = _pin(pins_ci, "a", "anode"), _pin(pins_ci, "k", "cathode")
             if a and k:
                 mdl = "DSCH" if any(x in str(spec.get("part") or "").upper() for x in ("SS", "5819", "B140")) else "D1N4148"
                 lines.append(f"D_{ref} {a} {k} {mdl}")
         elif t == "led" and len(vals) >= 2:
-            a, k = _pin(pins_ci, "a", "1"), _pin(pins_ci, "k", "2")
+            a, k = _pin(pins_ci, "a", "anode"), _pin(pins_ci, "k", "cathode")
             if a and k:
                 lines.append(f"D_{ref} {a} {k} DLED")
         elif t == "opamp":
@@ -172,10 +179,20 @@ def compile_spice(circuit: dict) -> str:
                 if ip in pins_ci and im in pins_ci and outp in pins_ci:
                     lines.append(f"X_{ref}{ch} {pins_ci[ip]} {pins_ci[im]} {vp} {vm} {pins_ci[outp]} OPAMP")
         elif t == "ldo":
-            inp = _pin(pins_ci, "in", "vin", "1", "3")
-            outp = _pin(pins_ci, "out", "vout", "2")
+            part_u = str(spec.get("part") or "").upper()
+            inp = _pin(pins_ci, "in", "vin")
+            outp = _pin(pins_ci, "out", "vout")
+            if not (inp and outp):
+                if "1117" in part_u:
+                    inp, outp = inp or pins_ci.get("3"), outp or pins_ci.get("2")
+                elif re.search(r"79\d\d|79L", part_u):
+                    inp, outp = inp or pins_ci.get("2"), outp or pins_ci.get("3")
+                elif "5" in pins_ci:
+                    inp, outp = inp or pins_ci.get("1"), outp or pins_ci.get("5")
+                else:
+                    inp, outp = inp or pins_ci.get("1"), outp or pins_ci.get("3")
             if inp and outp and inp != outp:
-                vout = _ldo_vout(str(spec.get("part") or ""))
+                vout = _ldo_vout(part_u)
                 lines.append(f"B_{ref} {outp} 0 V=v({inp})>{vout + 0.5:.2f}?{vout:.2f}:max(0,v({inp})-0.5)")
 
     for i, sup in enumerate(sim.get("supplies") or []):
@@ -215,13 +232,14 @@ def run_sim(project_dir: pathlib.Path, *, enabled: bool = True) -> tuple[bool, s
     if not cj.is_file():
         return False, "missing circuit.json", round(time.monotonic() - t0, 2)
     circuit = json.loads(cj.read_text(encoding="utf-8"))
+    cj_sha = kicad_lib.file_sha256(cj)
     errs = check_netlist(circuit)
     if errs:
         return False, "; ".join(errs), round(time.monotonic() - t0, 2)
     sim = circuit.get("sim")
     if not enabled or not sim or not sim.get("checks"):
         dt = round(time.monotonic() - t0, 2)
-        (project_dir / "sim_report.json").write_text(json.dumps({"ok": True, "skipped": True, "det_sim_sec": dt}, indent=2) + "\n", encoding="utf-8")
+        (project_dir / "sim_report.json").write_text(json.dumps({"ok": True, "skipped": True, "det_sim_sec": dt, "circuit_sha256": cj_sha}, indent=2) + "\n", encoding="utf-8")
         return True, "netlist ok (sim skipped)", dt
     cir = project_dir / "sim.cir"
     cir.write_text(compile_spice(circuit), encoding="utf-8")
@@ -256,7 +274,7 @@ def run_sim(project_dir: pathlib.Path, *, enabled: bool = True) -> tuple[bool, s
                 if lo < float(chk["min_db"]) or hi > float(chk["max_db"]):
                     fails.append(f"AC {net} [{lo:.1f}, {hi:.1f}]dB outside [{chk['min_db']}, {chk['max_db']}]dB")
     dt = round(time.monotonic() - t0, 2)
-    rep = {"ok": not fails, "det_sim_sec": dt, "dc": dc_vals, "ac_db": ac_vals, "fails": fails}
+    rep = {"ok": not fails, "det_sim_sec": dt, "dc": dc_vals, "ac_db": ac_vals, "fails": fails, "circuit_sha256": cj_sha}
     (project_dir / "sim_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     return (False, "; ".join(fails), dt) if fails else (True, "sim ok: " + ", ".join(notes), dt)
 

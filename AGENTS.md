@@ -1,7 +1,7 @@
 # Agent Instructions (`exp/simple-graph`)
 
-## Mission
-Build the leanest possible KiCad 11 + PCBWay hardware flow, validated across 6 real audio circuits:
+## Mission & Ground Truth
+Build the leanest KiCad 11 + PCBWay hardware flow, validated on 6 real audio circuits:
 1. `01_pedal_power` (9V guitar pedal power & buffer)
 2. `02_overdrive` (1590B analog overdrive pedal)
 3. `03_balanced_xlr` (rackmount balanced XLR line I/O)
@@ -9,19 +9,25 @@ Build the leanest possible KiCad 11 + PCBWay hardware flow, validated across 6 r
 5. `05_daisy_seed` (Daisy Seed pedal carrier)
 6. `06_teensy_audio` (Teensy 4.1 audio & MIDI board)
 
-The 6 real circuits are the test. Do not treat mocked unit tests as proof of real behavior.
+The 6 real circuits are the truth. Mocked unit tests prove code invariants only, never real CAD, API, or fabrication behavior.
 
 ## Architecture
-- **Dependency-driven parallel flow (no rigid waterfall stages):** `circuit.json` is pure electrical engineering intent (no supplier SKUs, no KiCad syntax). Once `circuit.json` exists, independent translators run in parallel:
-  - `parts.py`: live supplier sourcing + datasheet fetch + immediate footprint, 3D model, and pin-map hydration whenever available.
-  - `sim.py`: optional `ngspice` DC/AC electrical verification (`0.02s`).
-  - Human-readable `.kicad_sch` is non-blocking and lives off the critical path.
-- **Speculative execution:** Move downstream work forward when its inputs are ready; if an upstream check fails, cancel or discard speculative work and repair only what failed.
+`circuit.json` (pure EE intent: no supplier SKUs, no KiCad syntax) -> parallel `parts.py` + `sim.py` -> `custom_fp.py` -> `pcb.py` -> speculative `GAZE` || `route.py` -> `package.py` -> `watch.py`.
 
-## Rules
-- **Aggressively lean, zero fallbacks:** Keep every file as small as possible. Fail loudly on missing parts, bad parameters, or invalid states instead of adding silent fallback chains.
+## Pre-Edit Cognitive Gates
+1. **Primary-Source First:** Before editing code for DigiKey, Mouser, KiCad 11, STEP, ngspice, or PCBWay, inspect 1 real payload, CLI `--help`, or failing artifact. Never guess schemas, flags, or coordinate signs.
+2. **Subtractive Root-Cause First (Anti-Patch):** Name the broken invariant, sibling files with the same flaw, and what brittle branch or loophole can be deleted or unified. "Surgical" means minimal edits at the structural cause, never layering regexes or exceptions. Never cut working code without reading it and proving the invariant still holds.
+3. **2nd/3rd-Order Trace:** Check concurrent workers (`speculate`, threads), live observers (`watch.py`), `_draft/` atomicity, and downstream consumers before committing.
+4. **Single Source of Truth, Zero Fallbacks:** Part types, pin aliases, buildability predicates, and geometry rules live ONCE in `kicad_lib.py` and generate runtime prompts (`DOER`/`GAZE`/`CUSTOM_FP`). Fail loudly; never silently demote or fabricate physical data.
+
+## 4-Rung Verification Ladder
+- **Rung 0 (`<1s`):** `python3 -m unittest test_pipeline.py` (contract sync + parser/boundary invariants). Always required.
+- **Rung 1 (`~10s`, 0 API/LLM):** `python3 pipeline.py verify <saved_project>` (disposable real-circuit replay: `sim -> hydrate -> pcb -> route -> package -> watch` on live KiCad 11 + `ngspice`). Mandatory for CAD, router, sim, packager, or watch edits.
+- **Rung 2 (1 live canary board):** Mandatory before any 6-board run and for sourcing or prompt edits.
+- **Rung 3 (All 6 circuits):** Required before claiming a pipeline milestone done.
+
+## Operational Rules
+- **Honest receipts:** Report exact rung passed, measured `llm` vs `det` seconds, and what was NOT tested.
 - **Fix every error before advancing:** Never ignore dropped parts, wrong values, wrong packages, or silent passes.
-- **Always measure `llm` vs `det` time:** Log both LLM turn time and deterministic tool time on every run so optimizations are measured, not guessed.
-- **Surgical repairs:** Fix only what failed and leave working parts and files untouched.
-- **Owner authority:** A question or brainstorm is not permission to edit. Keep replies direct, plain, and honest.
+- **Owner authority:** A question or audit is not permission to edit. Keep replies direct, plain, and honest.
 - **Git & secrets:** Work only on `exp/simple-graph`; never touch `main`. No co-author or attribution footers in commits. Never read or print `.env` secrets.

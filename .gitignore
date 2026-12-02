@@ -10,3 +10,5 @@ logs/
 *-backups/
 fp-info-cache
 .dk_filters_cache.json
+.parts_search_cache.json
+.parts_pdf_cache/

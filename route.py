@@ -624,14 +624,16 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
 
         # Determine exact board bounds strictly from Edge.Cuts shapes (normalized to origin 0,0)
         all_shapes = list(board.get_shapes())
-        edge_shapes = [s for s in all_shapes if getattr(s, "layer", None) == BoardLayer.BL_Edge_Cuts] or all_shapes
+        edge_shapes = [s for s in all_shapes if getattr(s, "layer", None) == BoardLayer.BL_Edge_Cuts]
+        if not edge_shapes:
+            raise RuntimeError(f"missing Edge.Cuts outline in {pcb_path}")
         xs, ys = [], []
         for s in edge_shapes:
             bb = board.get_item_bounding_box(s)
             xs += [to_mm(bb.pos.x), to_mm(bb.pos.x + bb.size.x)]
             ys += [to_mm(bb.pos.y), to_mm(bb.pos.y + bb.size.y)]
-        ox, oy = (min(xs), min(ys)) if xs else (0.0, 0.0)
-        W, H = (max(xs) - ox, max(ys) - oy) if xs else (100.0, 80.0)
+        ox, oy = min(xs), min(ys)
+        W, H = max(xs) - ox, max(ys) - oy
 
         net_objs = {n.name: n for n in board.get_nets()}
         pads: list[Pad] = []
@@ -730,11 +732,12 @@ def route_pcb(pcb_path: pathlib.Path, *, render: bool = False, cancel: threading
     if render:
         _, r_errs, det_render = kicad_lib.render_views(pcb_path, stage_dir, prefix="", include_iso=True, svg_layers="F.Cu,B.Cu,Edge.Cuts")
         errs += r_errs
-    if not stage_renders:
+    ok = drc["unconnected"] == 0 and len(errs) == 0
+    if not stage_renders and ok:
         kicad_lib.atomic_swap_dir(stage_dir, pcb_path.parent / "renders")
 
     return {
-        "ok": drc["unconnected"] == 0 and len(errs) == 0,
+        "ok": ok,
         "failed_nets": [],
         "unconnected": drc["unconnected"],
         "errors": errs,
@@ -759,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("target", type=pathlib.Path, help=".kicad_pcb file or project directory")
     ap.add_argument("--render", action="store_true", help="Render routed 3D + 2D copper views")
     args = ap.parse_args(argv)
-    pcb_path = args.target if args.target.suffix == ".kicad_pcb" else next((args.target / "board").glob("*.kicad_pcb"))
+    pcb_path = args.target if args.target.suffix == ".kicad_pcb" else kicad_lib.select_pcb(args.target)
     rep = route_pcb(pcb_path, render=args.render)
     print(f"ROUTE ok={rep['ok']} tracks={rep['tracks']} vias={rep['vias']} unconnected={rep['unconnected']} errors={len(rep['errors'])} DET_ROUTE={rep['det_route_sec']:.3f}s DET_DRC={rep['det_drc_sec']:.3f}s DET_RENDER={rep['det_render_sec']:.3f}s")
     for e in rep["errors"]:

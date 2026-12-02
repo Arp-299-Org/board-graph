@@ -54,6 +54,7 @@ def _write_bom(project_dir: pathlib.Path, bom_path: pathlib.Path) -> tuple[int, 
 
 def _normalize_cpl(raw_pos: pathlib.Path, cpl_path: pathlib.Path, smt_refs: set[str]) -> int:
     rows = []
+    emitted: set[str] = set()
     with raw_pos.open("r", encoding="utf-8", newline="") as f:
         for r in csv.DictReader(f):
             ref = (r.get("Ref") or r.get("Designator") or "").strip()
@@ -68,6 +69,9 @@ def _normalize_cpl(raw_pos: pathlib.Path, cpl_path: pathlib.Path, smt_refs: set[
             layer = "Bottom" if "bot" in side or side == "b" else "Top"
             rot = float(raw_rot) % 360.0
             rows.append([ref, f"{float(raw_x):.3f}mm", f"{float(raw_y):.3f}mm", layer, f"{rot:.1f}"])
+            emitted.add(ref)
+    if missing_smt := sorted(smt_refs - emitted):
+        raise RuntimeError(f"CPL missing SMT designators from BOM: {missing_smt}")
     with cpl_path.open("w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
@@ -75,24 +79,10 @@ def _normalize_cpl(raw_pos: pathlib.Path, cpl_path: pathlib.Path, smt_refs: set[
     return len(rows)
 
 
-def _select_pcb(project_dir: pathlib.Path) -> pathlib.Path:
-    board_dir = project_dir / "board"
-    slug = kicad_lib.board_slug(project_dir)
-    preferred = board_dir / f"{slug}.kicad_pcb"
-    if preferred.is_file():
-        return preferred
-    pcbs = sorted(board_dir.glob("*.kicad_pcb"))
-    if len(pcbs) == 1:
-        return pcbs[0]
-    if not pcbs:
-        raise FileNotFoundError(f"no .kicad_pcb found in {board_dir}")
-    raise RuntimeError(f"ambiguous .kicad_pcb files in {board_dir}: {[p.name for p in pcbs]}")
-
-
 def package_project(project_dir: pathlib.Path, *, skip_drc: bool = False) -> dict:
     t0 = time.monotonic()
     project_dir = project_dir.resolve()
-    pcb_path = _select_pcb(project_dir)
+    pcb_path = kicad_lib.select_pcb(project_dir)
     name = pcb_path.stem
     cli = kicad_lib.kicad_cli()
 

@@ -53,70 +53,16 @@ _PCB_HEADER = """(kicad_pcb
 \t\t)
 \t)
 """
-_EDGE_TYPES = {
-    "dc_jack": "top", "jack_1_4": "left", "jack_3_5": "right", "xlr": "top",
-    "midi_din": "top", "rj45": "top", "pot": "bottom", "encoder": "bottom",
-    "toggle": "bottom", "led": "bottom",
-}
-_CONNECTOR_TYPES = frozenset({"dc_jack", "jack_1_4", "jack_3_5", "xlr", "midi_din", "rj45"})
-_ACTIVE_TYPES = frozenset({"opamp", "dac", "opto", "ldo", "ic", "mcu", "rj45", "footswitch", "header"})
+_EDGE_TYPES = {t: m["edge"] for t, m in kicad_lib.PART_TYPES.items() if m.get("edge")}
+_CONNECTOR_TYPES = frozenset(t for t, m in kicad_lib.PART_TYPES.items() if m.get("connector"))
+_ACTIVE_TYPES = frozenset(t for t, m in kicad_lib.PART_TYPES.items() if m.get("active"))
 _AXIS_ANGLE = {"+X": 0.0, "-Y": 90.0, "-X": 180.0, "+Y": 270.0}
 _EDGE_ANGLE = {"right": 0.0, "top": 90.0, "left": 180.0, "bottom": 270.0}
-_HOLE_SPECS = {
-    "4xM3": ("MountingHole:MountingHole_3.2mm_M3", 4.0, (-3.45, -3.45, 3.45, 3.45)),
-    "4xM2.5": ("MountingHole:MountingHole_2.7mm_M2.5", 3.5, (-2.95, -2.95, 2.95, 2.95)),
-    "4xM2": ("MountingHole:MountingHole_2.2mm_M2", 3.0, (-2.45, -2.45, 2.45, 2.45)),
-}
-_SEXP_RE = re.compile(r'\(|\)|"(?:\\.|[^"\\])*"|[^\s()"]+')
-
-
-# ---------------------------------------------------------------------------
-# S-expression AST
-# ---------------------------------------------------------------------------
-def _quote(s: str) -> str:
-    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def _unquote(tok: str) -> str:
-    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
-        return tok[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    return tok
-
-
-def parse_sexp(text: str) -> list:
-    stack: list[list] = [[]]
-    for tok in _SEXP_RE.findall(text):
-        if tok == "(":
-            node: list = []
-            stack[-1].append(node)
-            stack.append(node)
-        elif tok == ")":
-            if len(stack) == 1:
-                raise ValueError("unbalanced S-expression: unexpected ')'")
-            stack.pop()
-        else:
-            stack[-1].append(tok)
-    if len(stack) != 1 or not stack[0]:
-        raise ValueError("unbalanced S-expression")
-    return stack[0][0]
-
-
-def dump_sexp(node, indent: int = 0) -> str:
-    if not isinstance(node, list):
-        return str(node)
-    if not any(isinstance(c, list) for c in node):
-        return "(" + " ".join(str(c) for c in node) + ")"
-    pad = "\t" * indent
-    cpad = "\t" * (indent + 1)
-    head = []
-    idx = 0
-    while idx < len(node) and not isinstance(node[idx], list):
-        head.append(str(node[idx]))
-        idx += 1
-    out = ["(" + " ".join(head)]
-    for child in node[idx:]:
-        out.append(cpad + dump_sexp(child, indent + 1))
-    return "\n".join(out) + f"\n{pad})"
+_HOLE_SPECS = kicad_lib.HOLE_SPECS
+_quote = kicad_lib._quote
+_unquote = kicad_lib._unquote
+parse_sexp = kicad_lib.parse_sexp
+dump_sexp = kicad_lib.dump_sexp
 
 
 def _child(node: list, tag: str) -> list | None:
@@ -270,6 +216,8 @@ def load_design(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = No
         pinfo = ref_to_part.get(ref)
         if not pinfo:
             errs.append(f"{ref}: missing from parts.json")
+            continue
+        if str(pinfo.get("supplier") or "").lower() == "module":
             continue
         fp_ref, pmap = pinfo.get("footprint"), pinfo.get("pin_map")
         if not fp_ref:
@@ -498,12 +446,18 @@ def auto_place(
         placed = {}
         boxes = _hole_boxes(W, H, holes, hole_bbox)
         by_ref = {it["ref"]: it for it in items}
-        # Seed locked overrides
+        # Seed locked overrides (supporting partial-field patches against prior placement)
+        prev_parts = (overrides or {}).get("parts") or {}
         for ref, ov in locked.items():
             if ref not in by_ref:
                 continue
             it = by_ref[ref]
-            x, y, rot = float(ov["x"]), float(ov["y"]), float(ov.get("rot", 0.0))
+            prev = prev_parts.get(ref) if isinstance(prev_parts.get(ref), dict) else {}
+            if "x" not in ov and "x" not in prev or "y" not in ov and "y" not in prev:
+                continue
+            x = float(ov["x"] if "x" in ov else prev["x"])
+            y = float(ov["y"] if "y" in ov else prev["y"])
+            rot = float(ov["rot"] if "rot" in ov else prev.get("rot", 0.0))
             rb = rot_bbox(it["bbox"], rot)
             placed[ref] = {"x": round(x, 2), "y": round(y, 2), "rot": rot, "w": round(rb[2] - rb[0], 2), "h": round(rb[3] - rb[1], 2), "fp": it["fp_ref"]}
             boxes.append((ref, x + rb[0], y + rb[1], x + rb[2], y + rb[3]))
@@ -666,7 +620,15 @@ def emit_pcb(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None)
     hole_bbox = _fp_bbox(mh_ast) if mh_ast else None
 
     board_meta, placed = auto_place(items, board_cfg, overrides, hole_bbox=hole_bbox)
-    pl_path.write_text(json.dumps({"board": board_meta, "parts": placed}, indent=2) + "\n", encoding="utf-8")
+    pl_out: dict = {
+        "board": board_meta,
+        "parts": placed,
+        "circuit_sha256": kicad_lib.file_sha256(project_dir / "circuit.json"),
+        "parts_sha256": kicad_lib.file_sha256(project_dir / "parts.json"),
+    }
+    if overrides.get("overrides"):
+        pl_out["overrides"] = overrides["overrides"]
+    pl_path.write_text(json.dumps(pl_out, indent=2) + "\n", encoding="utf-8")
 
     W, H = board_meta["width_mm"], board_meta["height_mm"]
     chunks = [_PCB_HEADER]

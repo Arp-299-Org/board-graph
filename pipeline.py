@@ -8,10 +8,12 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -52,14 +54,12 @@ def save_as_draft(project_dir: pathlib.Path) -> pathlib.Path:
 
 
 def accept_draft(project_dir: pathlib.Path, draft: pathlib.Path) -> None:
-    """Draft passed verification: overwrite saved files with the draft and delete the draft."""
+    """Draft passed verification: atomically swap folders and overwrite saved files, then delete draft."""
     for folder in SAVED_FOLDERS:
         src = draft / folder
         dst = project_dir / folder
         if src.is_dir():
-            if dst.exists():
-                shutil.rmtree(dst)
-            shutil.copytree(src, dst)
+            kicad_lib.atomic_swap_dir(src, dst)
     for fname in SAVED_FILES:
         src = draft / fname
         dst = project_dir / fname
@@ -197,9 +197,7 @@ def do_design(
         "Read docs/PRODUCT_TRUTH.md (and board/DECISIONS.md if present).\n"
         f"1. Write `{draft / 'circuit.json'}` in pure electrical-engineering terms (no supplier SKUs, no KiCad syntax):\n"
         '   - `"parts"`: map of ref (`U1`, `R1`, `C1`, `RV1`, `J1`, ...) -> `{"type": ..., "pins": {...}, ...}`.\n'
-        "   - Valid types: resistor (value, tol, pkg), cap_cer (value, v, dielectric, pkg), cap_elec (value, v, mount), cap_film (value, v), pot (value, taper: linear|log, size), opamp/ldo/dac/opto/diode (part, pkg), led (color, mount), ferrite (value, pkg), jack_1_4/jack_3_5 (poles: mono|stereo), dc_jack (size), xlr (gender: female|male), midi_din, rj45 (mount), toggle (poles), tactile (mount), footswitch, encoder (part), header (positions, rows, mount), module (part, role).\n"
-        "   - Use standard pin numbers for ICs (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+) and semantic pin names for electromechanicals (CW/Wiper/CCW, Tip/Sleeve, A/K, IN/OUT/GND).\n"
-        '   - Optional `"board"`: `{"width_mm": ..., "height_mm": ..., "holes": "4xM3", "edges": {"top": [...], "bottom": [...]}}`.\n'
+        f"{kicad_lib.format_doer_contract()}"
         f"   {sim_hint}"
         f"2. Run `{py} {REPO_ROOT / 'sim.py'} build {draft}{sim_flag}{sup_flag}` (runs electrical sim + part sourcing in parallel). "
         "If anything fails, fix ONLY the failing part/net in `circuit.json` and re-run until exit 0. Do not run git commands."
@@ -248,42 +246,57 @@ def speculate(gate_fn, downstream_fn):
 
 
 def gaze_placement(draft: pathlib.Path, renders_dir: pathlib.Path, session: AgentSession | None = None) -> tuple[bool, str, dict | None]:
-    """Common-sense visual LLM gaze over rendered 3D PNGs + placement.json."""
-    pngs = [renders_dir / n for n in ("3d_top.png", "3d_iso.png", "3d_bottom.png") if (renders_dir / n).is_file()]
-    if not pngs:
+    """Common-sense visual LLM gaze over rendered 3D PNGs + 2D SVG + placement.json."""
+    views = [renders_dir / n for n in ("3d_top.png", "3d_iso.png", "3d_bottom.png", "2d_top.svg") if (renders_dir / n).is_file()]
+    if not any(p.suffix == ".png" for p in views):
         return False, f"no rendered PNGs in {renders_dir}", None
     gazer = session or AgentSession("GAZE", draft)
-    listing = "\n".join(f"- {p}" for p in pngs)
+    listing = "\n".join(f"- {p}" for p in views)
+    geom_note = ""
+    pl_path = draft / "placement.json"
+    if pl_path.is_file():
+        try:
+            pl = json.loads(pl_path.read_text(encoding="utf-8"))
+            b = pl.get("board") or {}
+            W, H, holes = b.get("width_mm"), b.get("height_mm"), b.get("holes", "4xM3")
+            if W and H:
+                geom_note = f"Board bounds: {W}x{H}mm (KiCad coordinates: (0,0) top-left, +X right, +Y down, CCW rotation; x/y is footprint origin). Corner mounting holes: {holes}.\n"
+        except Exception:
+            pass
     prompt = (
         f"Inspect the PCB placement in {draft}.\n"
-        f"Read docs/PRODUCT_TRUTH.md, {draft / 'placement.json'}, and view EVERY PNG below with read_file:\n{listing}\n\n"
+        f"{geom_note}"
+        f"Read docs/PRODUCT_TRUTH.md, {pl_path}, and view EVERY file below with read_file:\n{listing}\n\n"
         "Check physical common sense: connectors facing outward off board edges, knob/jack clearance, "
         "3D model orientation, clean audio signal flow, and readable silkscreen.\n"
         "If everything makes physical sense, end with:\nVERDICT: PASS\n"
         "Otherwise end with:\nVERDICT: ADJUST - <short reason>\n"
-        'followed by a JSON block with only the coordinate overrides to apply, e.g.:\n```json\n{"parts": {"J1": {"x": 25.0, "y": 4.0, "rot": 180}}}\n```'
+        'followed by a JSON block with only the coordinate overrides to apply (keep all parts inside board bounds and clear of H1..H4), e.g.:\n```json\n{"parts": {"J1": {"x": 25.0, "y": 4.0, "rot": 180}}}\n```'
     )
     for turn in range(2):
         rc, output = gazer.say(prompt if turn == 0 else "Please end with an explicit `VERDICT: PASS` or `VERDICT: ADJUST - <reason>` followed by valid JSON.")
         if rc != 0:
             return False, f"gaze exited {rc}: {output[-200:].strip()}", None
         for line in reversed(output.splitlines()):
-            clean = line.strip().strip("*` ")
-            if clean.startswith("VERDICT: PASS"):
-                return True, "gaze passed", None
-            if clean.startswith("VERDICT: ADJUST"):
+            clean = line.strip().strip("#*` ")
+            if m := re.search(r"VERDICT\s*:\s*(PASS|ADJUST)", clean):
+                if m.group(1) == "PASS":
+                    return True, "gaze passed", None
                 patch = kicad_lib.extract_json_block(output)
                 return False, clean, patch
     return False, f"gaze did not emit VERDICT: PASS/ADJUST ({output[-180:].strip()})", None
 
 
-def _run_downstream(project_dir: pathlib.Path, draft: pathlib.Path, *, speculative: bool) -> None:
+def _run_downstream(project_dir: pathlib.Path, draft: pathlib.Path, *, speculative: bool) -> tuple[float, float]:
     import custom_fp
     import package
     import pcb
     import route
 
+    llm_total, det_total = 0.0, 0.0
     hyd = custom_fp.hydrate_custom_parts(draft)
+    llm_total += float(hyd["llm_s"])
+    det_total += float(hyd["det_s"])
     log_event(project_dir, f"HYDRATE custom={hyd['custom_built']} steps={hyd['steps_filled']} llm={hyd['llm_s']}s det={hyd['det_s']}s")
 
     gazer = AgentSession("GAZE", draft, transcript=project_dir / "chat_gaze.txt")
@@ -291,13 +304,17 @@ def _run_downstream(project_dir: pathlib.Path, draft: pathlib.Path, *, speculati
     for g_attempt in range(1, 3):
         pcb_path, meta, dt_emit = pcb.emit_pcb(draft)
         rep_pcb = pcb.check_and_render(pcb_path, renders_dir)
+        det_total += dt_emit + float(rep_pcb["det_drc_sec"]) + float(rep_pcb["det_render_sec"])
         log_event(project_dir, f"PCB ({meta['width_mm']}x{meta['height_mm']}mm) ok={rep_pcb['ok']} det_emit={dt_emit}s det_drc={rep_pcb['det_drc_sec']}s det_render={rep_pcb['det_render_sec']}s")
         if not rep_pcb["ok"]:
             raise RuntimeError(f"PCB DRC/render failed: {'; '.join(rep_pcb['errors'][:3])}")
 
         patch_holder: list[dict | None] = [None]
+        gaze_sec = [0.0]
         def _gaze_gate() -> tuple[bool, str]:
+            tg = time.monotonic()
             ok, msg, patch = gaze_placement(draft, renders_dir, session=gazer)
+            gaze_sec[0] = round(time.monotonic() - tg, 2)
             patch_holder[0] = patch
             return ok, msg
 
@@ -306,28 +323,56 @@ def _run_downstream(project_dir: pathlib.Path, draft: pathlib.Path, *, speculati
         else:
             g_ok, g_msg = _gaze_gate()
             r_rep = route.route_pcb(pcb_path, render=True, stage_renders=False) if g_ok else None
+        llm_total += gaze_sec[0]
 
         if g_ok:
             if not r_rep or not r_rep["ok"]:
                 raise RuntimeError(f"Routing failed: {r_rep}")
             if r_rep.get("renders_stage") and pathlib.Path(r_rep["renders_stage"]).is_dir():
                 kicad_lib.atomic_swap_dir(pathlib.Path(r_rep["renders_stage"]), renders_dir)
-            log_event(project_dir, f"ROUTE ok=True tracks={r_rep['tracks']} vias={r_rep['vias']} det_route={r_rep['det_route_sec']}s det_drc={r_rep['det_drc_sec']}s")
+            det_total += float(r_rep["det_route_sec"]) + float(r_rep["det_drc_sec"]) + float(r_rep.get("det_render_sec") or 0.0)
+            log_event(project_dir, f"ROUTE ok=True tracks={r_rep['tracks']} vias={r_rep['vias']} det_route={r_rep['det_route_sec']}s det_drc={r_rep['det_drc_sec']}s det_render={r_rep.get('det_render_sec', 0.0)}s llm_gaze={gaze_sec[0]}s")
             break
         shutil.rmtree(draft / "board" / "_renders_routed", ignore_errors=True)
-        log_event(project_dir, f"GAZE attempt {g_attempt}: {g_msg}")
+        log_event(project_dir, f"GAZE attempt {g_attempt} (llm_gaze={gaze_sec[0]}s): {g_msg}")
         if g_attempt == 2 or not patch_holder[0]:
             raise RuntimeError(f"GAZE rejected placement: {g_msg}")
         pl_path = draft / "placement.json"
         pl = json.loads(pl_path.read_text(encoding="utf-8"))
-        ov = pl.setdefault("overrides", {})
-        for ref, coords in (patch_holder[0].get("parts") or patch_holder[0]).items():
-            if isinstance(coords, dict):
-                ov[ref] = coords
-        pl_path.write_text(json.dumps(pl, indent=2) + "\n", encoding="utf-8")
+        cand_pl = json.loads(json.dumps(pl))
+        ov = cand_pl.setdefault("overrides", {})
+        if isinstance(patch_holder[0].get("board"), dict):
+            ov["board"] = {**(ov.get("board") or {}), **patch_holder[0]["board"]}
+        p_patch = patch_holder[0].get("parts") if isinstance(patch_holder[0].get("parts"), dict) else patch_holder[0]
+        for ref, coords in p_patch.items():
+            if ref != "board" and isinstance(coords, dict):
+                ov[ref] = {**(ov.get(ref) or {}), **coords}
+        # Dry-run validate override before committing to placement.json
+        try:
+            idx = kicad_lib.index()
+            circuit, items = pcb.load_design(draft, idx)
+            board_cfg = {**(circuit.get("board") or {}), **(ov.get("board") or {})}
+            pcb.auto_place(items, board_cfg, cand_pl)
+            pl_path.write_text(json.dumps(cand_pl, indent=2) + "\n", encoding="utf-8")
+        except ValueError as exc:
+            log_event(project_dir, f"GAZE override invalid: {exc}")
+            rc_fix, out_fix = gazer.say(f"Your coordinate override failed placement validation:\n{exc}\nProvide a corrected JSON block that stays inside board bounds and avoids courtyard/hole overlaps.")
+            fix_patch = kicad_lib.extract_json_block(out_fix) if rc_fix == 0 else None
+            if not fix_patch:
+                raise RuntimeError(f"GAZE invalid override: {exc}") from None
+            ov2 = pl.setdefault("overrides", {})
+            if isinstance(fix_patch.get("board"), dict):
+                ov2["board"] = {**(ov2.get("board") or {}), **fix_patch["board"]}
+            p2 = fix_patch.get("parts") if isinstance(fix_patch.get("parts"), dict) else fix_patch
+            for ref, coords in p2.items():
+                if ref != "board" and isinstance(coords, dict):
+                    ov2[ref] = {**(ov2.get(ref) or {}), **coords}
+            pl_path.write_text(json.dumps(pl, indent=2) + "\n", encoding="utf-8")
 
     pkg = package.package_project(draft)
+    det_total += float(pkg["det_pkg_sec"])
     log_event(project_dir, f"PACKAGE zip={pkg['gerbers_zip']} bom={pkg['bom_rows']} cpl={pkg['cpl_rows']} det_pkg={pkg['det_pkg_sec']}s")
+    return round(llm_total, 2), round(det_total, 2)
 
 
 def run_pipeline(
@@ -372,6 +417,7 @@ def _run_pipeline_body(
     last_error = ""
     passed = False
 
+    llm_design_total, det_design_total = 0.0, 0.0
     for attempt in range(1, max_retries + 1):
         log_event(project_dir, f"DO (attempt {attempt}/{max_retries})")
         t0 = time.monotonic()
@@ -397,7 +443,10 @@ def _run_pipeline_body(
             except Exception:
                 pass
         det_wall = max(det_parts, det_sim)
-        timing = f"do={do_sec:.1f}s llm={max(0.0, do_sec - det_wall):.1f}s det_parts={det_parts:.2f}s det_sim={det_sim:.2f}s"
+        llm_turn = max(0.0, do_sec - det_wall)
+        llm_design_total += llm_turn
+        det_design_total += det_wall
+        timing = f"do={do_sec:.1f}s llm={llm_turn:.1f}s det_parts={det_parts:.2f}s det_sim={det_sim:.2f}s"
 
         t1 = time.monotonic()
         try:
@@ -405,6 +454,7 @@ def _run_pipeline_body(
         except Exception as exc:
             passed, reason = False, f"CHECK crashed: {exc}"
         chk_sec = time.monotonic() - t1
+        det_design_total += chk_sec
         if passed:
             log_event(project_dir, f"PASS ({timing} check={chk_sec:.1f}s): {reason}")
             break
@@ -416,21 +466,82 @@ def _run_pipeline_body(
         log_event(project_dir, f"STOP failed after {max_retries} attempts; deleted _draft/ and kept saved files.")
         return 1
 
+    llm_down, det_down = 0.0, 0.0
     if run_full:
         try:
-            _run_downstream(project_dir, draft, speculative=speculative)
+            llm_down, det_down = _run_downstream(project_dir, draft, speculative=speculative)
         except Exception as exc:
             discard_draft(draft)
             log_event(project_dir, f"STOP downstream failed: {exc}")
             return 1
 
     accept_draft(project_dir, draft)
-    log_event(project_dir, f"DONE saved in {time.monotonic() - t_start:.1f}s")
+    log_event(project_dir, f"DONE saved in {time.monotonic() - t_start:.1f}s (llm_total={llm_design_total + llm_down:.1f}s det_total={det_design_total + det_down:.1f}s)")
     return 0
+
+
+def verify_project(saved_project: pathlib.Path, *, use_sim: bool = True) -> int:
+    """Rung 1 deterministic real-circuit replay (0 API calls, 0 LLM calls) on a disposable copy."""
+    import package
+    import pcb
+    import route
+    import sim
+    import watch
+
+    src = saved_project.resolve()
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="bg_verify_") as td:
+        work = pathlib.Path(td) / src.name
+        work.mkdir(parents=True)
+        for fn in ("circuit.json", "parts.json"):
+            p = src / fn
+            if not p.is_file():
+                print(f"VERIFY FAIL: missing {p}", file=sys.stderr)
+                return 1
+            shutil.copy2(p, work / fn)
+        for rel in ("datasheets", "board/local.pretty", "board/models"):
+            sp = src / rel
+            if sp.is_dir():
+                shutil.copytree(sp, work / rel)
+        s_ok, s_msg, s_dt = sim.run_sim(work, enabled=use_sim)
+        if not s_ok:
+            print(f"VERIFY FAIL (sim {s_dt:.2f}s): {s_msg}", file=sys.stderr)
+            return 1
+        hyd = kicad_lib.hydrate_project(work)
+        pcb_path, meta, dt_emit = pcb.emit_pcb(work)
+        rep_pcb = pcb.check_and_render(pcb_path, work / "board" / "renders")
+        if not rep_pcb["ok"]:
+            print(f"VERIFY FAIL (pcb DRC): {rep_pcb['errors'][:3]}", file=sys.stderr)
+            return 1
+        r_rep = route.route_pcb(pcb_path, render=True, stage_renders=False)
+        if not r_rep["ok"]:
+            print(f"VERIFY FAIL (route): unconn={r_rep['unconnected']} errors={r_rep['errors'][:3]}", file=sys.stderr)
+            return 1
+        pkg = package.package_project(work)
+        w = watch.inspect_board(work)
+        fab_state = w["chain"]["fab"]["state"]
+        if fab_state != "verified":
+            print(f"VERIFY FAIL (watch fab={fab_state}): {w['chain']['fab']['detail']}", file=sys.stderr)
+            return 1
+        total_det = round(time.monotonic() - t0, 2)
+        print(
+            f"VERIFY PASS {src.name} ({meta['width_mm']}x{meta['height_mm']}mm): "
+            f"sim={s_dt:.2f}s hyd={hyd['det_sec']}s emit={dt_emit}s route={r_rep['det_route_sec']}s "
+            f"drc={r_rep['det_drc_sec']}s pkg={pkg['det_pkg_sec']}s total_det={total_det}s "
+            f"bom={pkg['bom_rows']} cpl={pkg['cpl_rows']} tracks={r_rep['tracks']} vias={r_rep['vias']} fab=verified"
+        )
+        return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     kicad_lib.load_dotenv()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] == "verify":
+        vp = argparse.ArgumentParser(prog="pipeline.py verify", description="Rung 1 deterministic real-circuit replay")
+        vp.add_argument("project", type=pathlib.Path, help="Saved project directory with circuit.json and parts.json")
+        vp.add_argument("--no-sim", action="store_true", help="Skip ngspice simulation")
+        vargs = vp.parse_args(raw[1:])
+        return verify_project(vargs.project, use_sim=not vargs.no_sim)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=pathlib.Path, help="Project directory")
     parser.add_argument("--max-retries", type=int, default=3, help="Max DO->CHECK retries")
@@ -438,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--supplier", choices=("digikey", "mouser"), default=None, help="Part supplier")
     parser.add_argument("--no-speculative", action="store_true", help="Wait for gates instead of charging ahead speculatively")
     parser.add_argument("--design-only", action="store_true", help="Stop after design, parts sourcing, and simulation")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
     return run_pipeline(
         args.project,
         max_retries=args.max_retries,

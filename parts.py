@@ -32,31 +32,92 @@ CATS = {
 }
 _TOKEN_LOCK, _TOKEN = threading.Lock(), None
 _CACHE_FILE = REPO / ".dk_filters_cache.json"
+_SEARCH_CACHE_FILE = REPO / ".parts_search_cache.json"
+_PDF_CACHE_DIR = REPO / ".parts_pdf_cache"
+_SEARCH_CACHE_TTL = 12 * 3600
+_SEARCH_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE: dict[str, dict] | None = None
+_MOUSER_PACE_LOCK = threading.Lock()
+_MOUSER_LAST_TS = 0.0
 _CAT_CACHE: dict[str, list[dict]] | None = None
-_SMT_RE = re.compile(r"(?:surface\s+mount|edge\s+mount|\bsmd\b|\bsmt\b|\bsoic\b|\btssop\b|\bssop\b|\bmsop\b|\bqfn\b|\blqfp\b|\bdfn\b|\bsot-\d+\b|\bsod-\d+\b|\bsma\b|\bsmb\b|\bto-252\b|\bdpak\b|\b0402\b|\b0603\b|\b0805\b|\b1206\b|\b1210\b)", re.I)
-_THT_RE = re.compile(r"(?:through[\s-]+hole|\btht\b|\bradial\b|\baxial\b|\bdip\b|\bpc\s+pin\b|\bdo-35\b|\bdo-41\b|\bto-92\b|\bto-220\b)", re.I)
+_SMT_RE = re.compile(r"(?:surface\s+mount|edge\s+mount|\bsmd\b|\bsmt\b|\bsoic\b|\btssop\b|\bssop\b|\bmsop\b|\bqfn\b|\blqfp\b|\bdfn\b|\bsot[-_]?\d+\b|\bsod[-_]?\d+\b|\bsma\b|\bsmb\b|\bto[-_]?252\b|\bdpak\b|\b0402\b|\b0603\b|\b0805\b|\b1206\b|\b1210\b)", re.I)
+_THT_RE = re.compile(r"(?:through[\s-]+hole|\btht\b|\bradial\b|\baxial\b|\bdip\b|\bpc\s+pin\b|\bdo[-_]?35\b|\bdo[-_]?41\b|\bto[-_]?92\b|\bto[-_]?220\b)", re.I)
 _PKG_PATS = (
-    (r"(?<![A-Z0-9])(?:28[-_]TSSOP|TSSOP[-_]28)(?![A-Z0-9])", "28-TSSOP"),
-    (r"(?<![A-Z0-9])(?:20[-_]TSSOP|TSSOP[-_]20)(?![A-Z0-9])", "20-TSSOP"),
-    (r"(?<![A-Z0-9])(?:16[-_]TSSOP|TSSOP[-_]16)(?![A-Z0-9])", "16-TSSOP"),
-    (r"(?<![A-Z0-9])(?:20[-_]SSOP|SSOP[-_]20)(?![A-Z0-9])", "20-SSOP"),
-    (r"(?<![A-Z0-9])(?:16[-_]SOIC|SOIC[-_]16|SO[-_]16)(?![A-Z0-9])", "16-SOIC"),
-    (r"(?<![A-Z0-9])(?:14[-_]SOIC|SOIC[-_]14|SO[-_]14)(?![A-Z0-9])", "14-SOIC"),
-    (r"(?<![A-Z0-9])(?:8[-_]SOIC|SOIC[-_]8|SO[-_]8)(?![A-Z0-9])", "8-SOIC"),
-    (r"(?<![A-Z0-9])MSOP[-_]8(?![A-Z0-9])", "MSOP-8"),
-    (r"(?<![A-Z0-9])(?:16[-_]DIP|DIP[-_]16)(?![A-Z0-9])", "16-DIP"),
-    (r"(?<![A-Z0-9])(?:14[-_]DIP|DIP[-_]14)(?![A-Z0-9])", "14-DIP"),
-    (r"(?<![A-Z0-9])(?:8[-_]DIP|DIP[-_]8|PDIP[-_]8)(?![A-Z0-9])", "8-DIP"),
-    (r"(?<![A-Z0-9])(SOT[-_]223|SOT[-_]23[-_]5|SOT[-_]23|TO[-_]252|TO[-_]220[-_]3|TO[-_]220|TO[-_]92|DO[-_]214AC|SMA|SMB|SOD[-_]123|SOD[-_]323|DO[-_]35|DO[-_]41)(?![A-Z0-9-])", None),
+    (r"(?<![A-Z0-9])(?:28[-_]?TSSOP|TSSOP[-_]?28)(?![A-Z0-9])", "28-TSSOP"),
+    (r"(?<![A-Z0-9])(?:20[-_]?TSSOP|TSSOP[-_]?20)(?![A-Z0-9])", "20-TSSOP"),
+    (r"(?<![A-Z0-9])(?:16[-_]?TSSOP|TSSOP[-_]?16)(?![A-Z0-9])", "16-TSSOP"),
+    (r"(?<![A-Z0-9])(?:20[-_]?SSOP|SSOP[-_]?20)(?![A-Z0-9])", "20-SSOP"),
+    (r"(?<![A-Z0-9])(?:16[-_]?SOIC|SOIC[-_]?16|SO[-_]?16)(?![A-Z0-9])", "16-SOIC"),
+    (r"(?<![A-Z0-9])(?:14[-_]?SOIC|SOIC[-_]?14|SO[-_]?14)(?![A-Z0-9])", "14-SOIC"),
+    (r"(?<![A-Z0-9])(?:8[-_]?SOIC|SOIC[-_]?8|SO[-_]?8)(?![A-Z0-9])", "8-SOIC"),
+    (r"(?<![A-Z0-9])MSOP[-_]?8(?![A-Z0-9])", "MSOP-8"),
+    (r"(?<![A-Z0-9])(?:16[-_]?DIP|DIP[-_]?16)(?![A-Z0-9])", "16-DIP"),
+    (r"(?<![A-Z0-9])(?:14[-_]?DIP|DIP[-_]?14)(?![A-Z0-9])", "14-DIP"),
+    (r"(?<![A-Z0-9])(?:8[-_]?DIP|DIP[-_]?8|PDIP[-_]?8)(?![A-Z0-9])", "8-DIP"),
+    (r"(?<![A-Z0-9])SOT[-_]?223(?:[-_][34])?(?![A-Z0-9])", "SOT-223"),
+    (r"(?<![A-Z0-9])SOT[-_]?23[-_]?5(?![A-Z0-9])", "SOT-23-5"),
+    (r"(?<![A-Z0-9])SOT[-_]?23(?![A-Z0-9-])", "SOT-23"),
+    (r"(?<![A-Z0-9])TO[-_]?252(?![A-Z0-9-])", "TO-252"),
+    (r"(?<![A-Z0-9])TO[-_]?220[-_]?3(?![A-Z0-9])", "TO-220-3"),
+    (r"(?<![A-Z0-9])TO[-_]?220(?![A-Z0-9-])", "TO-220"),
+    (r"(?<![A-Z0-9])TO[-_]?92(?![A-Z0-9-])", "TO-92"),
+    (r"(?<![A-Z0-9])DO[-_]?214AC(?![A-Z0-9-])", "DO-214AC"),
+    (r"(?<![A-Z0-9])(SMA|SMB)(?![A-Z0-9-])", None),
+    (r"(?<![A-Z0-9])SOD[-_]?123(?![A-Z0-9-])", "SOD-123"),
+    (r"(?<![A-Z0-9])SOD[-_]?323(?![A-Z0-9-])", "SOD-323"),
+    (r"(?<![A-Z0-9])DO[-_]?35(?![A-Z0-9-])", "DO-35"),
+    (r"(?<![A-Z0-9])DO[-_]?41(?![A-Z0-9-])", "DO-41"),
     (r"(?<![A-Z0-9])(0402|0603|0805|1206|1210)(?![A-Z0-9])", None),
 )
 _load_dotenv = kicad_lib.load_dotenv
+
+
+def _search_cache_get(key: str) -> list[dict] | None:
+    global _SEARCH_CACHE
+    if os.environ.get("PARTS_NO_CACHE") == "1":
+        return None
+    now = time.time()
+    with _SEARCH_CACHE_LOCK:
+        if _SEARCH_CACHE is None:
+            try:
+                _SEARCH_CACHE = json.loads(_SEARCH_CACHE_FILE.read_text(encoding="utf-8")) if _SEARCH_CACHE_FILE.is_file() else {}
+            except Exception:
+                _SEARCH_CACHE = {}
+        entry = _SEARCH_CACHE.get(key)
+        if isinstance(entry, dict) and now - float(entry.get("ts", 0.0)) < _SEARCH_CACHE_TTL and isinstance(entry.get("rows"), list):
+            return [dict(r) for r in entry["rows"]]
+    return None
+
+
+def _search_cache_put(key: str, rows: list[dict]) -> None:
+    global _SEARCH_CACHE
+    if not rows or os.environ.get("PARTS_NO_CACHE") == "1":
+        return
+    with _SEARCH_CACHE_LOCK:
+        if _SEARCH_CACHE is None:
+            _SEARCH_CACHE = {}
+        _SEARCH_CACHE[key] = {"ts": time.time(), "rows": rows}
+        try:
+            _SEARCH_CACHE_FILE.write_text(json.dumps(_SEARCH_CACHE), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _pace_mouser() -> None:
+    global _MOUSER_LAST_TS
+    with _MOUSER_PACE_LOCK:
+        wait = 2.1 - (time.monotonic() - _MOUSER_LAST_TS)
+        if wait > 0:
+            time.sleep(wait)
+        _MOUSER_LAST_TS = time.monotonic()
 
 
 def _http_json(url: str, *, data: bytes | None = None, headers: dict[str, str] | None = None) -> dict:
     global _TOKEN
     for attempt in range(3):
         try:
+            if "api.mouser.com" in url:
+                _pace_mouser()
             with urllib.request.urlopen(urllib.request.Request(url, data=data, headers={**UA, **(headers or {})}), timeout=20) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
@@ -70,9 +131,16 @@ def _http_json(url: str, *, data: bytes | None = None, headers: dict[str, str] |
                 ra = int(raw_ra) if raw_ra.isdigit() else 0
                 if ra > 30:
                     raise RuntimeError(f"DigiKey daily rate limit exceeded (resets {e.headers.get('x-ratelimit-resettime', '?')})") from None
+            if e.code == 403 and "api.mouser.com" in url and attempt < 2:
+                time.sleep(2.5 * (attempt + 1))
+                continue
             if e.code not in (429, 500, 502, 503, 504) or attempt == 2:
                 raise
             time.sleep((1.5 if e.code == 429 else 0.5) * (attempt + 1))
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
     raise AssertionError("unreachable")
 
 
@@ -133,9 +201,9 @@ def parse_mouser_product(p: dict) -> dict:
     attr_pkg = " ".join(params.get(k, "") for k in ("Package / Case", "Case Code - in", "Mounting Style", "Termination Style") if params.get(k))
     pkg = _extract_pkg(f"{attr_pkg} {cat} {desc} {img}")
     txt = f"{attr_pkg} {cat} {desc}"
-    if m := re.search(r"(\d+(?:\.\d+)?)\s*mm\s*[xX]\s*(\d+(?:\.\d+)?)\s*mm", txt):
+    if m := re.search(r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[xX\u00d7]\s*(\d+(?:\.\d+)?)\s*mm", txt):
         params.setdefault("Size / Dimension", f"{m.group(1)}mm x {m.group(2)}mm")
-    if m := re.search(r"(?:LS[=:]?|lead\s*spacing\s*)(\d+(?:\.\d+)?)\s*mm", txt, re.I):
+    if m := re.search(r"(?:LS[\s=:]?|lead\s*spacing\s*)(\d+(?:\.\d+)?)\s*mm", txt, re.I):
         params.setdefault("Lead Spacing", f"({m.group(1)}mm)")
     if re.search(r"(?:2\.54\s*mm|0\.100?\s*(?:\"|in\b))", txt, re.I):
         params.setdefault("Pitch - Mating", '0.100" (2.54mm)')
@@ -143,7 +211,7 @@ def parse_mouser_product(p: dict) -> dict:
     asm = _infer_assembly(f"{cat} {params.get('Mounting Style', '')}", pkg, desc)
     if asm == "other":
         packaging = str(params.get("Packaging") or "").lower()
-        tht_hint = any(w in low for w in ("radial", "axial", "through hole", "ammo", "dip", "do-35", "do-41", "to-92", "to-220", "phone", "dc power", "din", "xlr", "potentiometer", "encoder", "led", "header", "socket", "switch", "optocoupler"))
+        tht_hint = any(w in low for w in ("radial", "axial", "through hole", "ammo", "dip", "do-35", "do-41", "to-92", "to-220", "phone", "dc power", "din", "xlr", "potentiometer", "encoder", "led", "header", "socket", "switch", "optocoupler", "film capacitor")) or bool(params.get("Lead Spacing"))
         if (p.get("Reeling") or any(w in packaging for w in ("reel", "cut tape"))) and not tht_hint:
             asm = "smt"
         elif tht_hint or "pcb" in low:
@@ -151,13 +219,16 @@ def parse_mouser_product(p: dict) -> dict:
     return {"supplier": "Mouser", "sku": str(p.get("MouserPartNumber") or p.get("ManufacturerPartNumber") or ""), "mpn": str(p.get("ManufacturerPartNumber") or ""), "manufacturer": str(p.get("Manufacturer") or ""), "stock": stock, "unit_price_usd": price, "assembly": asm, "mounting": cat, "package": pkg, "description": desc, "datasheet_url": str(p.get("DataSheetUrl") or ""), "product_url": str(p.get("ProductDetailUrl") or ""), "parameters": params}
 
 
-def mouser_search(keyword: str, *, part_number: bool = False, min_stock: int = 1, limit: int = 20) -> list[dict]:
+def mouser_search(keyword: str, *, part_number: bool = False, min_stock: int = 1, limit: int = 50) -> list[dict]:
+    ck = json.dumps(["mouser", "pn" if part_number else "kw", keyword, min_stock, limit], sort_keys=True)
+    if (cached := _search_cache_get(ck)) is not None:
+        return cached
     key = os.environ.get("MOUSER_API_KEY") or os.environ.get("MOUSER_SEARCH_API_KEY") or ""
     if not key:
         raise RuntimeError("Missing MOUSER_API_KEY")
     if part_number:
         url = f"{MOUSER_PN_URL}?apiKey={urllib.parse.quote(key)}"
-        body = {"SearchByPartRequest": {"mouserPartNumber": keyword, "partSearchOptions": "None"}}
+        body = {"SearchByPartRequest": {"mouserPartNumber": keyword, "partSearchOptions": "BeginsWith"}}
     else:
         url = f"{MOUSER_KW_URL}?apiKey={urllib.parse.quote(key)}"
         body = {"SearchByKeywordRequest": {"keyword": keyword, "records": min(50, limit), "startingRecord": 0, "searchOptions": "InStock", "searchWithYourSignUpLanguage": "en"}}
@@ -165,7 +236,41 @@ def mouser_search(keyword: str, *, part_number: bool = False, min_stock: int = 1
     if errs := res.get("Errors"):
         raise RuntimeError(f"Mouser API error: {errs[0]}")
     pts = (res.get("SearchResults") or {}).get("Parts") or []
-    return [r for p in pts if (r := parse_mouser_product(p))["stock"] >= min_stock and r["assembly"] in ("smt", "tht")][:limit]
+    rows = [r for p in pts if (r := parse_mouser_product(p))["stock"] >= min_stock and r["assembly"] in ("smt", "tht")][:limit]
+    _search_cache_put(ck, rows)
+    return rows
+
+
+def mouser_batch_partnumbers(mpns: list[str], *, min_stock: int = 1) -> dict[str, list[dict]]:
+    """Batch up to 10 pipe-delimited MPN prefixes per Mouser /partnumber call with per-prefix caching."""
+    out: dict[str, list[dict]] = {}
+    missing: list[str] = []
+    for m in dict.fromkeys(x.strip() for x in mpns if x and x.strip()):
+        ck = json.dumps(["mouser", "pn_batch", m.upper(), min_stock], sort_keys=True)
+        if (cached := _search_cache_get(ck)) is not None:
+            out[m] = cached
+        else:
+            missing.append(m)
+    if not missing:
+        return out
+    key = os.environ.get("MOUSER_API_KEY") or os.environ.get("MOUSER_SEARCH_API_KEY") or ""
+    if not key:
+        raise RuntimeError("Missing MOUSER_API_KEY")
+    url = f"{MOUSER_PN_URL}?apiKey={urllib.parse.quote(key)}"
+    for i in range(0, len(missing), 10):
+        chunk = missing[i : i + 10]
+        body = {"SearchByPartRequest": {"mouserPartNumber": "|".join(chunk), "partSearchOptions": "BeginsWith"}}
+        res = _http_json(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "Accept": "application/json"})
+        if errs := res.get("Errors"):
+            raise RuntimeError(f"Mouser API error: {errs[0]}")
+        parsed = [r for p in ((res.get("SearchResults") or {}).get("Parts") or []) if (r := parse_mouser_product(p))["stock"] >= min_stock and r["assembly"] in ("smt", "tht")]
+        for pref in chunk:
+            pu = pref.upper()
+            hits = [r for r in parsed if r["mpn"].upper().startswith(pu) or pu in r["mpn"].upper()]
+            out[pref] = hits
+            ck = json.dumps(["mouser", "pn_batch", pu, min_stock], sort_keys=True)
+            _search_cache_put(ck, hits)
+    return out
 
 
 def _num_val(text: str) -> float | None:
@@ -219,6 +324,9 @@ def _get_cat_filters(cat_id: str) -> list[dict]:
 
 
 def dk_search(keywords: str, *, cat: str | None = None, params: dict[str, str] | None = None, min_stock: int = 10, sort: str = "stock", limit: int = 5) -> list[dict]:
+    ck = json.dumps(["digikey", keywords, cat, params, min_stock, sort, limit], sort_keys=True)
+    if (cached := _search_cache_get(ck)) is not None:
+        return cached
     cat_id = CATS.get(cat, cat) if cat else None
     if cat and not str(cat_id).isdigit():
         raise ValueError(f"unknown category {cat!r}; valid: {sorted(CATS)}")
@@ -229,21 +337,57 @@ def dk_search(keywords: str, *, cat: str | None = None, params: dict[str, str] |
         fo["CategoryFilter"] = [{"Id": str(cat_id)}]
     sort_opt = {"Field": "Price", "SortOrder": "Ascending"} if sort == "price" else {"Field": "QuantityAvailable", "SortOrder": "Descending"}
     res = _http_json(DK_URL, data=json.dumps({"Keywords": keywords, "Limit": limit, "FilterOptionsRequest": fo, "SortOptions": sort_opt}).encode(), headers=_dk_headers())
-    return [r for p in (res.get("Products") or []) if (r := parse_digikey_product(p))["stock"] >= min_stock][:limit]
+    rows = [r for p in (res.get("Products") or []) if (r := parse_digikey_product(p))["stock"] >= min_stock][:limit]
+    _search_cache_put(ck, rows)
+    return rows
+
+
+def _unwrap_pdf_url(url: str) -> str:
+    url = f"https:{url}" if url.startswith("//") else url
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        for k in ("gotoUrl", "gotourl", "url"):
+            vals = qs.get(k)
+            if vals and vals[0].startswith(("http://", "https://")):
+                return vals[0]
+    except Exception:
+        pass
+    return url
 
 
 def try_download_pdf(url: str, dest_dir: pathlib.Path, mpn: str) -> str | None:
     if not url:
         return None
-    url = f"https:{url}" if url.startswith("//") else url
+    safe = kicad_lib.safe_name(mpn)
+    fname = f"{safe}.pdf"
+    use_cache = os.environ.get("PARTS_NO_CACHE") != "1"
+    cached = _PDF_CACHE_DIR / fname
+    if use_cache and cached.is_file():
+        try:
+            raw = cached.read_bytes()
+            if raw.startswith(b"%PDF-"):
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                (dest_dir / fname).write_bytes(raw)
+                return fname
+        except OSError:
+            pass
+    target_url = _unwrap_pdf_url(url)
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=5) as r:
+        with urllib.request.urlopen(urllib.request.Request(target_url, headers=UA), timeout=4) as r:
+            ctype = str(r.headers.get("Content-Type") or "").lower() if r.headers else ""
+            if "text/html" in ctype:
+                return None
             data = r.read()
         if data.startswith(b"%PDF-"):
             dest_dir.mkdir(parents=True, exist_ok=True)
-            target = dest_dir / f"{kicad_lib.safe_name(mpn)}.pdf"
-            target.write_bytes(data)
-            return target.name
+            (dest_dir / fname).write_bytes(data)
+            if use_cache:
+                try:
+                    _PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                    cached.write_bytes(data)
+                except OSError:
+                    pass
+            return fname
     except Exception:
         pass
     return None
@@ -311,10 +455,33 @@ def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
             return False
 
     if row.get("supplier") == "Mouser" and cspec:
+        if t == "cap_elec" and str(cspec.get("mount") or "tht").lower() != "axial" and "axial" in desc.lower():
+            return False
+        if t == "cap_film" and "film" not in f"{row.get('mounting', '')} {desc}".lower():
+            return False
         if t in ("cap_cer", "cap_elec", "cap_film") and cspec.get("v"):
-            vs = [float(m.group(1)) for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*V(?:DC)?\b", desc, re.I)]
+            vs = [float(m.group(1)) for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*V(?:DC|OLTS?)?\b", desc, re.I)]
             if vs and max(vs) < float(cspec["v"]):
                 return False
+        if t in ("resistor", "cap_cer", "cap_elec", "cap_film") and cspec.get("value"):
+            want_v = _num_val(_norm_r(cspec["value"]) if t == "resistor" else _norm_c(cspec["value"]))
+            if want_v is not None and want_v > 0:
+                unit_pat = r"(\d+(?:\.\d+)?)\s*(k|M|m)?\s*(?:ohms?|\u03a9)\b" if t == "resistor" else r"(\d+(?:\.\d+)?)\s*(p|n|u|\u00b5|\u03bc)?\s*F\b"
+                found = [nv for m in re.finditer(unit_pat, desc, re.I) if (nv := _num_val(f"{m.group(1)}{m.group(2) or ''}")) is not None]
+                if found and not any(abs(v - want_v) / want_v <= 0.02 for v in found):
+                    return False
+        if t == "ldo" and cspec.get("part"):
+            want_p = str(cspec["part"]).upper()
+            mpn_u = f"{row.get('mpn', '')} {desc}".upper()
+            vm = re.search(r"[-_ ]?(1\.8|2\.5|3\.3|5\.0|5|9|12|15)(?:V|\b)", want_p)
+            if vm and "ADJ" not in want_p:
+                if "ADJ" in mpn_u:
+                    return False
+                wv = float(vm.group(1))
+                code_map = {1.8: ("1.8", "18"), 2.5: ("2.5", "25"), 3.3: ("3.3", "33"), 5.0: ("5.0", "50", "5V"), 9.0: ("9.0", "09", "9V"), 12.0: ("12", "12V"), 15.0: ("15", "15V")}
+                for ov, toks in code_map.items():
+                    if abs(ov - wv) > 0.05 and any(re.search(rf"[-_]{re.escape(tk)}(?:[^0-9]|$)", mpn_u) for tk in toks):
+                        return False
     return True
 
 
@@ -322,22 +489,63 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str
     sup = (supplier or os.environ.get("PARTS_SUPPLIER") or "digikey").lower()
     t0 = time.monotonic()
 
+    pn_cache: dict[str, list[dict]] = {}
+    if sup == "mouser":
+        prefixes = [str(s["pn_prefix"]) for s in specs if s.get("pn_prefix")]
+        if prefixes:
+            try:
+                pn_cache = mouser_batch_partnumbers(prefixes, min_stock=1)
+            except Exception:
+                pn_cache = {}
+
     def one(spec: dict) -> dict:
         cspec = spec.get("_cspec")
         if spec.get("module"):
             n = str(spec["module"])
             return {"mpn": n, "manufacturer": n, "supplier": "module", "sku": n, "assembly": "module", "stock": 1, "unit_price_usd": 0.0, "description": str(spec.get("role") or ""), "footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom"}
         if sup == "mouser":
-            rows = mouser_search(str(spec.get("mpn") or spec.get("q") or ""), part_number=bool(spec.get("mpn")), min_stock=int(spec.get("min_stock", 1)), limit=20)
+            rows = []
+            if pref := spec.get("pn_prefix"):
+                rows = [r for r in pn_cache.get(str(pref), []) if _ok_candidate(r, spec, cspec)]
+            if not rows:
+                rows = mouser_search(str(spec.get("mpn") or spec.get("q") or ""), part_number=bool(spec.get("mpn")), min_stock=int(spec.get("min_stock", 1)), limit=50)
+                rows = [r for r in rows if _ok_candidate(r, spec, cspec)]
         else:
             rows = dk_search(str(spec.get("mpn") or spec.get("q") or ""), cat=spec.get("cat"), params=spec.get("params"), min_stock=int(spec.get("min_stock", 10 if not spec.get("mpn") else 1)), sort=str(spec.get("sort") or "stock"), limit=20)
-        rows = [r for r in rows if _ok_candidate(r, spec, cspec)]
+            rows = [r for r in rows if _ok_candidate(r, spec, cspec)]
         if not rows:
             raise ValueError(f"0 matching in-stock {sup} hits for {spec}")
         scored = [(kicad_lib.hydrate_part(r, cspec), r) for r in rows]
-        hyd, pick = max(scored, key=lambda x: (x[0]["tier"], bool(x[1]["datasheet_url"]), x[1]["stock"], -x[1]["unit_price_usd"]))
-        pick.update({"footprint": hyd["footprint"], "model_3d": hyd["model_3d"], "pin_map": hyd["pin_map"], "hydration": hyd["hydration"]})
-        pick["datasheet"] = try_download_pdf(pick["datasheet_url"], project_dir / "datasheets", pick["mpn"])
+        def _rank(x: tuple[dict, dict]) -> tuple:
+            h, r = x
+            u = str(r.get("datasheet_url") or "")
+            non_mouser_url = bool(u) and "www.mouser.com/" not in u.lower()
+            return (h["tier"], not bool(h.get("hydration_error")), non_mouser_url, bool(u), r["stock"], -r["unit_price_usd"])
+        scored.sort(key=_rank, reverse=True)
+        hyd, pick = scored[0]
+        t = str((cspec or {}).get("type") or "").lower()
+        is_active = bool(kicad_lib.PART_TYPES.get(t, {}).get("active_ic"))
+        if hyd["tier"] >= 2:
+            pick.update({"footprint": hyd["footprint"], "model_3d": hyd["model_3d"], "pin_map": hyd["pin_map"], "hydration": hyd["hydration"]})
+            u = str(pick.get("datasheet_url") or "")
+            if is_active or (u and "www.mouser.com/" not in u.lower()):
+                pick["datasheet"] = try_download_pdf(u, project_dir / "datasheets", pick["mpn"])
+            else:
+                pick["datasheet"] = None
+            return pick
+        # tier == 0: prefer surfacing an explicit stock pin_map hydration_error over fake PDF errors
+        err_hit = next(((h, r) for h, r in scored if h.get("hydration_error")), None)
+        if err_hit:
+            eh, er = err_hit
+            er.update({"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "hydration_error": eh["hydration_error"], "datasheet": None})
+            return er
+        # Otherwise try downloading a real local %PDF- across top tier=0 candidates
+        for ch, cr in scored[:5]:
+            if cr.get("datasheet_url"):
+                if dl := try_download_pdf(cr["datasheet_url"], project_dir / "datasheets", cr["mpn"]):
+                    cr.update({"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "datasheet": dl})
+                    return cr
+        pick.update({"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "datasheet": None})
         return pick
 
     added, errors = [], []
@@ -382,7 +590,7 @@ def spec_to_digikey(spec: dict) -> dict:
         return {"cat": "pot", "q": f"{spec.get('size', '9mm')} {spec['value']}", "params": {"Taper": taper, "Mounting Type": "Through Hole"}}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "")
-        return {"cat": t if t in CATS else "opamp", "q": f"{part} {spec.get('pkg', '')}".strip(), "min_stock": 1}
+        return {"cat": t if t in CATS else None, "q": f"{part} {spec.get('pkg', '')}".strip(), "min_stock": 1}
     if t == "led":
         return {"cat": "led", "q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')}", "params": {"Mounting Type": mnt_dk}, "single_led": True}
     if t == "ferrite":
@@ -426,23 +634,29 @@ def spec_to_mouser(spec: dict) -> dict:
     if t == "cap_elec":
         return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 25)}V radial electrolytic capacitor"}
     if t == "cap_film":
-        return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 50)}V film capacitor through hole"}
+        return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 50)}V 5mm film capacitor"}
     if t == "pot":
         return {"q": f"Bourns PTV09A {spec['value']} {'audio' if 'log' in str(spec.get('taper', '')).lower() else 'linear'}"}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
-        return {"q": f"{spec.get('part', '')} {spec.get('pkg', '')}".strip()}
+        part = str(spec.get("part") or "").strip()
+        q = {"q": f"{part} {spec.get('pkg', '')}".strip()}
+        if part:
+            q["pn_prefix"] = part
+        return q
     if t == "led":
         return {"q": f"Standard LEDs Through Hole {spec.get('color', 'red')} {spec.get('pkg', '3mm')}" if mnt != "smt" else f"{spec.get('color', 'red')} {pkg} SMD LED", "single_led": True}
     if t == "ferrite":
         return {"q": f"{spec.get('value', '600')} ohm {pkg} ferrite bead"}
     if t == "jack_1_4":
-        return {"q": "NMJ4" if str(spec.get("poles", "mono")).lower() == "mono" else "NMJ6"}
+        pref = "NMJ4" if str(spec.get("poles", "mono")).lower() == "mono" else "NMJ6"
+        return {"q": pref, "pn_prefix": pref}
     if t == "jack_3_5":
-        return {"q": "SJ1-3523N"}
+        return {"q": "SJ1-3523N", "pn_prefix": "SJ1-3523N"}
     if t == "dc_jack":
-        return {"q": "PJ-102AH"}
+        return {"q": "PJ-102AH", "pn_prefix": "PJ-102AH"}
     if t == "xlr":
-        return {"q": "Neutrik NC3FAH" if str(spec.get("gender", "female")).lower() == "female" else "Neutrik NC3MAH"}
+        pref = "NC3FAH" if str(spec.get("gender", "female")).lower() == "female" else "NC3MAH"
+        return {"q": f"Neutrik {pref}", "pn_prefix": pref}
     if t == "midi_din":
         return {"q": "5 pin DIN PCB jack"}
     if t == "rj45":
@@ -454,7 +668,10 @@ def spec_to_mouser(spec: dict) -> dict:
     if t == "footswitch":
         return {"q": "3PDT pushbutton switch PCB"}
     if t == "encoder":
-        return {"q": "Bourns PEC11R switch"}
+        part = str(spec.get("part") or "").strip()
+        if part and part.upper() != "EC11":
+            return {"q": f"{part} encoder", "pn_prefix": part}
+        return {"q": "Bourns PEC11R switch", "pn_prefix": "PEC11R"}
     if t == "header":
         pos, rows = int(spec.get("positions", 10)), int(spec.get("rows", 1))
         if mnt == "smt":
@@ -465,7 +682,8 @@ def spec_to_mouser(spec: dict) -> dict:
 
 def resolve_circuit(project_dir: pathlib.Path, *, supplier: str | None = None) -> tuple[list[dict], list[str], float]:
     sup = (supplier or os.environ.get("PARTS_SUPPLIER") or "digikey").lower()
-    circuit = json.loads((project_dir / "circuit.json").read_text(encoding="utf-8"))
+    cj = project_dir / "circuit.json"
+    circuit = json.loads(cj.read_text(encoding="utf-8"))
     groups: dict[str, tuple[dict, dict, list[str]]] = {}
     for ref, spec in (circuit.get("parts") or {}).items():
         q = spec_to_mouser(spec) if sup == "mouser" else spec_to_digikey(spec)
@@ -479,7 +697,8 @@ def resolve_circuit(project_dir: pathlib.Path, *, supplier: str | None = None) -
     added, errors, dt = resolve_specs(project_dir, unique, supplier=sup, reset_parts=True)
     pj = project_dir / "parts.json"
     data = json.loads(pj.read_text(encoding="utf-8"))
-    if not errors and len(added) == len(groups):
+    data["circuit_sha256"] = kicad_lib.file_sha256(cj)
+    if len(added) == len(groups):
         merged: dict[str, dict] = {}
         for item, (_, _, refs) in zip(added, groups.values()):
             mpn = item["mpn"]
@@ -491,7 +710,7 @@ def resolve_circuit(project_dir: pathlib.Path, *, supplier: str | None = None) -
             else:
                 merged[mpn] = {**item, "refs": sorted(refs), "qty": len(refs)}
         data["parts"] = merged
-        pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return added, errors, dt
 
 
@@ -517,9 +736,9 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
         if p.get("supplier") != "module":
             if int(p.get("stock") or 0) <= 0:
                 errors.append(f"{mpn}: stock <= 0")
-            has_doc = bool(p.get("datasheet") or p.get("datasheet_url") or (p.get("supplier") == "Mouser" and p.get("product_url") and p.get("footprint")))
-            if not has_doc:
-                errors.append(f"{mpn}: no datasheet PDF or URL")
+            ok_b, msg_b = kicad_lib.is_buildable(p, project_dir)
+            if not ok_b:
+                errors.append(f"{mpn}: {msg_b}")
         covered.update(p.get("refs") or [])
     cj = project_dir / "circuit.json"
     if cj.is_file():

@@ -56,19 +56,7 @@ def _read_csv_rows(p: pathlib.Path) -> tuple[list[str], list[list[str]]]:
 
 def _drc_summary(p: pathlib.Path) -> dict | None:
     data = _read_json(p)
-    if not data:
-        return None
-    unconn = len(data.get("unconnected_items") or [])
-    errs, warns = [], 0
-    for v in data.get("violations") or []:
-        vt, sev = str(v.get("type") or ""), str(v.get("severity") or "")
-        if vt in ("unconnected_items", "unconnected"):
-            continue
-        if sev == "error" or vt in kicad_lib.HARD_DRC_TYPES:
-            errs.append(f"{vt}: {v.get('description', '')}")
-        else:
-            warns += 1
-    return {"unconnected": unconn, "errors": errs, "warnings": warns}
+    return kicad_lib.eval_drc_dict(data, allow_unconnected=False) if data else None
 
 
 def inspect_board(project_dir: pathlib.Path) -> dict:
@@ -101,18 +89,22 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     pj_p = root / "parts.json"
     sr_p = root / "sim_report.json"
     board_dir = root / "board"
-    pcbs = sorted(board_dir.glob("*.kicad_pcb")) if board_dir.is_dir() else []
-    slug = kicad_lib.board_slug(root)
-    pcb_p = (board_dir / f"{slug}.kicad_pcb") if (board_dir / f"{slug}.kicad_pcb").is_file() else (pcbs[0] if pcbs else None)
+    try:
+        pcb_p: pathlib.Path | None = kicad_lib.select_pcb(root)
+    except Exception:
+        pcb_p = None
     drc_pre_p = board_dir / "renders" / "drc.json"
     drc_rt_p = board_dir / "renders" / "drc_routed.json"
     fab_dir = board_dir / "fab"
     sums_p = fab_dir / "SHA256SUMS.txt"
 
     mt_cj, mt_pj, mt_sr, mt_pcb = _mtime(cj_p), _mtime(pj_p), _mtime(sr_p), _mtime(pcb_p)
+    cj_sha = kicad_lib.file_sha256(cj_p) if cj_p.is_file() else None
+    pj_sha = kicad_lib.file_sha256(pj_p) if pj_p.is_file() else None
     cj = _read_json(cj_p)
     pj = _read_json(pj_p)
     sr = _read_json(sr_p)
+    pl = _read_json(root / "placement.json")
 
     # Circuit node
     if not cj_p.is_file():
@@ -122,24 +114,26 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     else:
         st_circuit = {"state": "verified", "detail": f"{len(cj['parts'])} parts"}
 
-    # Parts node
+    # Parts node (prefer circuit_sha256 match, fallback to mtime for legacy files)
+    pj_stale = (bool(cj_sha and pj and pj.get("circuit_sha256")) and pj.get("circuit_sha256") != cj_sha) or (not (pj or {}).get("circuit_sha256") and mt_pj + 0.05 < mt_cj)
     if not pj_p.is_file() or not pj:
         st_parts = {"state": "missing", "detail": "no parts.json"}
-    elif mt_pj + 0.05 < mt_cj:
+    elif pj_stale:
         st_parts = {"state": "stale", "detail": "older than circuit.json"}
     else:
         unres = pj.get("unresolved") or []
         pmap = pj.get("parts") or {}
-        unhyd = [m for m, i in pmap.items() if not i.get("footprint") or not i.get("pin_map")]
+        unhyd = [m for m, i in pmap.items() if str(i.get("supplier") or "").lower() != "module" and (not i.get("footprint") or not i.get("pin_map"))]
         if unres or unhyd:
             st_parts = {"state": "fail", "detail": f"{len(unres)} unresolved, {len(unhyd)} unhydrated"}
         else:
             st_parts = {"state": "verified", "detail": f"{len(pmap)} MPNs hydrated"}
 
-    # Sim node
+    # Sim node (prefer circuit_sha256 match, fallback to mtime for legacy files)
+    sr_stale = (bool(cj_sha and sr and sr.get("circuit_sha256")) and sr.get("circuit_sha256") != cj_sha) or (not (sr or {}).get("circuit_sha256") and mt_sr + 0.05 < mt_cj)
     if not sr_p.is_file() or not sr:
         st_sim = {"state": "missing", "detail": "no sim_report.json"}
-    elif mt_sr + 0.05 < mt_cj:
+    elif sr_stale:
         st_sim = {"state": "stale", "detail": "older than circuit.json"}
     elif sr.get("skipped"):
         st_sim = {"state": "skipped", "detail": "skipped"}
@@ -156,9 +150,14 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     rt_fresh = bool(drc_rt and ((pcb_sha and rt_raw and rt_raw.get("pcb_sha256") == pcb_sha) or (not (rt_raw or {}).get("pcb_sha256") and _mtime(drc_rt_p) + 0.05 >= mt_pcb)))
     pre_raw = _read_json(drc_pre_p)
     pre_fresh = bool(drc_pre and ((pcb_sha and pre_raw and pre_raw.get("pcb_sha256") == pcb_sha) or (not (pre_raw or {}).get("pcb_sha256") and _mtime(drc_pre_p) + 0.05 >= mt_pcb)))
+    pcb_inputs_stale = (
+        (bool(pl and pl.get("circuit_sha256") and cj_sha) and pl.get("circuit_sha256") != cj_sha)
+        or (bool(pl and pl.get("parts_sha256") and pj_sha) and pl.get("parts_sha256") != pj_sha)
+        or (not (pl or {}).get("circuit_sha256") and mt_pcb + 0.05 < max(mt_cj, mt_pj))
+    )
     if not pcb_p:
         st_pcb = {"state": "missing", "detail": "no .kicad_pcb"}
-    elif mt_pcb + 0.05 < max(mt_cj, mt_pj):
+    elif pcb_inputs_stale:
         st_pcb = {"state": "stale", "detail": "older than circuit/parts"}
     elif rt_fresh and not drc_rt["errors"]:
         st_pcb = {"state": "verified", "detail": f"0 err ({drc_rt['warnings']} warn)"}
@@ -233,15 +232,20 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     renders = []
     rdir = board_dir / "renders"
     if rdir.is_dir():
-        order = ("3d_top.png", "3d_bottom.png", "3d_iso.png", "2d_top.svg", "routed_3d_top.png", "routed_3d_bottom.png", "routed_2d_top.svg")
+        order = ("3d_top.png", "3d_bottom.png", "3d_iso.png", "2d_top.svg")
         for fn in order:
             fp = rdir / fn
             if fp.is_file() and fp.stat().st_size > 0:
                 renders.append({"name": fn, "rel": f"{rel_prefix}board/renders/{fn}", "v": fp.stat().st_mtime_ns, "stale": fp.stat().st_mtime + 0.05 < mt_pcb})
 
-    # LLM transcripts (newest turn first!)
+    # LLM transcripts (newest turn first; include draft chats when active)
     chats = []
-    for cp in sorted(project_dir.glob("chat_*.txt")):
+    chat_paths: dict[str, pathlib.Path] = {cp.name: cp for cp in sorted(project_dir.glob("chat_*.txt"))}
+    if has_draft:
+        for cp in sorted(draft_dir.glob("chat_*.txt")):
+            chat_paths.setdefault(cp.name, cp)
+    for cname in sorted(chat_paths):
+        cp = chat_paths[cname]
         txt = cp.read_text(encoding="utf-8", errors="replace").strip()
         if not txt:
             continue

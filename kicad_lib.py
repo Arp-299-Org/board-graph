@@ -67,9 +67,9 @@ _ELECTROMECH_LIBS = (
     "Potentiometer_THT", "Button_Switch_THT", "Button_Switch_SMD", "Rotary_Encoder",
 )
 _PIN_ALIASES: dict[str, dict[str, str]] = {
-    "diode": {"a": "2", "k": "1"},
-    "led": {"a": "2", "k": "1"},
-    "cap_elec": {"+": "1", "-": "2"},
+    "diode": {"a": "2", "anode": "2", "k": "1", "cathode": "1"},
+    "led": {"a": "2", "anode": "2", "k": "1", "cathode": "1"},
+    "cap_elec": {"+": "1", "pos": "1", "-": "2", "neg": "2"},
     "jack_1_4": {"tip": "T", "ring": "R", "sleeve": "S", "tip_sw": "TN", "ring_sw": "RN", "sleeve_sw": "SN"},
     "jack_3_5": {"tip": "T", "ring": "R", "sleeve": "S", "tip_sw": "TN", "ring_sw": "RN", "sleeve_sw": "SN"},
     "dc_jack": {"center": "1", "sleeve": "2", "switch": "3"},
@@ -77,8 +77,141 @@ _PIN_ALIASES: dict[str, dict[str, str]] = {
     "pot": {"ccw": "1", "wiper": "2", "cw": "3"},
     "encoder": {"a": "A", "b": "B", "c": "C", "sw1": "S1", "sw2": "S2"},
 }
+PART_TYPES: dict[str, dict] = {
+    "resistor":   {"fields": "value, tol, pkg", "needs_value": True, "two_pin": True},
+    "cap_cer":    {"fields": "value, v, dielectric, pkg", "needs_value": True, "two_pin": True},
+    "cap_elec":   {"fields": "value, v, mount", "needs_value": True, "two_pin": True},
+    "cap_film":   {"fields": "value, v", "needs_value": True, "two_pin": True},
+    "pot":        {"fields": "value, taper: linear|log, size", "edge": "bottom", "needs_value": True},
+    "opamp":      {"fields": "part, pkg", "active": True, "active_ic": True},
+    "ldo":        {"fields": "part, pkg", "active": True, "active_ic": True},
+    "dac":        {"fields": "part, pkg", "active": True, "active_ic": True},
+    "opto":       {"fields": "part, pkg", "active": True, "active_ic": True},
+    "diode":      {"fields": "part, pkg", "two_pin": True, "active_ic": True},
+    "ic":         {"fields": "part, pkg", "active": True, "active_ic": True},
+    "led":        {"fields": "color, mount", "edge": "bottom", "two_pin": True},
+    "ferrite":    {"fields": "value, pkg", "two_pin": True},
+    "jack_1_4":   {"fields": "poles: mono|stereo", "edge": "left", "connector": True, "port": True},
+    "jack_3_5":   {"fields": "poles: mono|stereo", "edge": "right", "connector": True, "port": True},
+    "dc_jack":    {"fields": "size", "edge": "top", "connector": True, "port": True},
+    "xlr":        {"fields": "gender: female|male", "edge": "top", "connector": True, "port": True},
+    "midi_din":   {"fields": "", "edge": "top", "connector": True, "port": True},
+    "rj45":       {"fields": "mount", "edge": "top", "connector": True, "active": True, "port": True},
+    "toggle":     {"fields": "poles", "edge": "bottom", "port": True},
+    "tactile":    {"fields": "mount", "port": True},
+    "footswitch": {"fields": "", "active": True, "port": True},
+    "encoder":    {"fields": "part", "edge": "bottom", "port": True},
+    "header":     {"fields": "positions, rows, mount", "active": True, "port": True},
+    "module":     {"fields": "part, role", "port": True},
+}
+HOLE_SPECS: dict[str, tuple[str, float, tuple[float, float, float, float]]] = {
+    "4xM3": ("MountingHole:MountingHole_3.2mm_M3", 4.0, (-3.45, -3.45, 3.45, 3.45)),
+    "4xM2.5": ("MountingHole:MountingHole_2.7mm_M2.5", 3.5, (-2.95, -2.95, 2.95, 2.95)),
+    "4xM2": ("MountingHole:MountingHole_2.2mm_M2", 3.0, (-2.45, -2.45, 2.45, 2.45)),
+}
+_IEC_RADIAL_PITCH: dict[float, float] = {4.0: 1.5, 5.0: 2.0, 6.3: 2.5, 8.0: 3.5, 10.0: 5.0, 12.5: 5.0}
+_SEXP_RE = re.compile(r'\(|\)|"(?:\\.|[^"\\])*"|[^\s()"]+')
 _LOCK = threading.Lock()
 _INDEX: KiCadIndex | None = None
+
+
+def _quote(s: str) -> str:
+    return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _unquote(tok: str) -> str:
+    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+        return tok[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return tok
+
+
+def parse_sexp(text: str) -> list:
+    stack: list[list] = [[]]
+    for tok in _SEXP_RE.findall(text):
+        if tok == "(":
+            node: list = []
+            stack[-1].append(node)
+            stack.append(node)
+        elif tok == ")":
+            if len(stack) == 1:
+                raise ValueError("unbalanced S-expression: unexpected ')'")
+            stack.pop()
+        else:
+            stack[-1].append(tok)
+    if len(stack) != 1 or not stack[0]:
+        raise ValueError("unbalanced S-expression")
+    return stack[0][0]
+
+
+def dump_sexp(node, indent: int = 0) -> str:
+    if not isinstance(node, list):
+        return str(node)
+    if not any(isinstance(c, list) for c in node):
+        return "(" + " ".join(str(c) for c in node) + ")"
+    pad = "\t" * indent
+    cpad = "\t" * (indent + 1)
+    head = []
+    i = 0
+    while i < len(node) and not isinstance(node[i], list):
+        head.append(str(node[i]))
+        i += 1
+    lines = ["(" + " ".join(head)]
+    for child in node[i:]:
+        if isinstance(child, list):
+            lines.append(cpad + dump_sexp(child, indent + 1))
+        else:
+            lines.append(cpad + str(child))
+    lines.append(pad + ")")
+    return "\n".join(lines)
+
+
+def format_doer_contract() -> str:
+    """Render canonical part types, pin aliases, and board options directly from code constants."""
+    types_s = ", ".join(f"{t} ({m['fields']})" if m.get("fields") else t for t, m in PART_TYPES.items())
+    pin_rules = ", ".join(f"{t}: {'/'.join(sorted(a.keys()))}" for t, a in _PIN_ALIASES.items())
+    holes_s = "|".join([*HOLE_SPECS.keys(), "none"])
+    return (
+        f"   - Valid types: {types_s}.\n"
+        f"   - Semantic pin names ({pin_rules}). ALWAYS use `A`/`K` for diode and led (NEVER numeric `1`/`2`). ALWAYS use `+`/`-` for cap_elec.\n"
+        "   - Use exact datasheet numeric pin numbers for all ICs, LDOs, DACs, and optocouplers (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+; LM1117 SOT-223: 1=GND/ADJ, 2=OUT, 3=IN; 78xx: 1=IN, 2=GND, 3=OUT; 79xx: 1=GND, 2=IN, 3=OUT). NEVER use IN/OUT/GND on LDOs.\n"
+        f'   - Optional `"board"`: `{{"width_mm": ..., "height_mm": ..., "holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}`.\n'
+    )
+
+
+def select_pcb(project_dir: pathlib.Path) -> pathlib.Path:
+    board_dir = project_dir / "board"
+    slug = board_slug(project_dir)
+    preferred = board_dir / f"{slug}.kicad_pcb"
+    if preferred.is_file():
+        return preferred
+    pcbs = sorted(board_dir.glob("*.kicad_pcb"))
+    if len(pcbs) == 1:
+        return pcbs[0]
+    if not pcbs:
+        raise FileNotFoundError(f"no .kicad_pcb found in {board_dir}")
+    raise RuntimeError(f"ambiguous .kicad_pcb files in {board_dir}: {[p.name for p in pcbs]}")
+
+
+def is_buildable(part: dict, project_dir: pathlib.Path | None = None) -> tuple[bool, str]:
+    """Single source of truth for whether a sourced part can be built onto a PCB."""
+    if str(part.get("supplier") or "").lower() == "module":
+        return True, "module"
+    if herr := part.get("hydration_error"):
+        return False, str(herr)
+    if part.get("footprint") and part.get("pin_map"):
+        return True, "hydrated"
+    ds_name = str(part.get("datasheet") or "").strip()
+    if ds_name:
+        if project_dir is None:
+            return True, "custom_pdf"
+        ds_path = project_dir / "datasheets" / ds_name
+        if ds_path.is_file():
+            try:
+                if ds_path.read_bytes()[:5] == b"%PDF-":
+                    return True, "custom_pdf"
+            except OSError:
+                pass
+    return False, "missing stock footprint and no local datasheet PDF"
 
 
 def is_gnd(net: str) -> bool:
@@ -147,14 +280,21 @@ def atomic_swap_dir(stage_dir: pathlib.Path, target_dir: pathlib.Path) -> None:
     old_dir = target_dir.parent / f"_{target_dir.name}_old_{os.getpid()}"
     if old_dir.exists():
         shutil.rmtree(old_dir, ignore_errors=True)
+    moved_old = False
     if target_dir.exists():
         target_dir.rename(old_dir)
-    stage_dir.rename(target_dir)
-    if old_dir.exists():
+        moved_old = True
+    try:
+        stage_dir.rename(target_dir)
+    except Exception:
+        if moved_old and old_dir.exists() and not target_dir.exists():
+            old_dir.rename(target_dir)
+        raise
+    if moved_old and old_dir.exists():
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
-def _eval_drc_dict(drc: dict, *, allow_unconnected: bool = False) -> dict:
+def eval_drc_dict(drc: dict, *, allow_unconnected: bool = False) -> dict:
     unconn = len(drc.get("unconnected_items") or [])
     errors, warns = [], 0
     for v in drc.get("violations") or []:
@@ -167,6 +307,9 @@ def _eval_drc_dict(drc: dict, *, allow_unconnected: bool = False) -> dict:
             warns += 1
     ok = len(errors) == 0 and (allow_unconnected or unconn == 0)
     return {"ok": ok, "unconnected": unconn, "errors": errors, "warnings": warns, "pcb_sha256": drc.get("pcb_sha256")}
+
+
+_eval_drc_dict = eval_drc_dict
 
 
 def drc_matches_pcb(drc_json: pathlib.Path, pcb_path: pathlib.Path, *, allow_unconnected: bool = False) -> dict | None:
@@ -276,7 +419,22 @@ class KiCadIndex:
             return cached
         p = self.fps.get(fp_ref)
         txt = p.read_text(encoding="utf-8", errors="ignore") if p else ""
-        pads = set(re.findall(r'\(pad\s+"([^"]+)"', txt))
+        pads: set[str] = set()
+        if txt.strip():
+            try:
+                ast = parse_sexp(f"(root {txt})")
+                def _walk(node: list) -> None:
+                    for c in node:
+                        if isinstance(c, list) and c:
+                            if c[0] == "pad" and len(c) >= 2 and isinstance(c[1], str):
+                                num = _unquote(c[1])
+                                if num:
+                                    pads.add(num)
+                            else:
+                                _walk(c)
+                _walk(ast)
+            except ValueError:
+                pads = set(re.findall(r'\(pad\s+"([^"]+)"', txt))
         with _LOCK:
             self._pads[fp_ref] = pads
         return pads
@@ -351,6 +509,11 @@ def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | Non
     if asm == "tht" and (t == "cap_elec" or "radial, can" in pkg.lower()):
         d = _mm_val(str(params.get("Diameter") or params.get("Size / Dimension") or ""))
         p = _mm_val(str(params.get("Lead Spacing") or ""))
+        if not d:
+            if m_dx := re.search(r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[xX\u00d7]\s*(\d+(?:\.\d+)?)\s*(?:mm)?", f"{params.get('Size / Dimension', '')} {desc}"):
+                d = float(m_dx.group(1))
+        if d and not p:
+            p = _IEC_RADIAL_PITCH.get(round(d, 1))
         if d and p:
             ref = f"Capacitor_THT:CP_Radial_D{d:.1f}mm_P{p:.2f}mm"
             if ref in idx.fps:
@@ -358,6 +521,9 @@ def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | Non
     if asm == "tht" and t == "cap_film":
         m = re.search(r"(\d+(?:\.\d+)?)mm\s*x\s*(\d+(?:\.\d+)?)mm", str(params.get("Size / Dimension") or ""))
         p = _mm_val(str(params.get("Lead Spacing") or ""))
+        if not p:
+            if pm := re.search(r"(?:LS[\s=:]?|lead\s*spacing\s*)(\d+(?:\.\d+)?)\s*mm", desc, re.I):
+                p = float(pm.group(1))
         if m and p:
             want_l, want_w = float(m.group(1)), float(m.group(2))
             best = []
@@ -370,6 +536,18 @@ def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | Non
                         best.append((ref in idx.steps, -(abs(fl - want_l) + abs(fw - want_w)), ref))
             if best:
                 return max(best)[2]
+        elif p:
+            best = []
+            for name in idx.by_lib.get("Capacitor_THT", ()):
+                fm = re.match(r"^C_Rect_L(\d+(?:\.\d+)?)mm_W(\d+(?:\.\d+)?)mm_P(\d+(?:\.\d+)?)mm", name)
+                if fm:
+                    fl, fw, fp_ = float(fm.group(1)), float(fm.group(2)), float(fm.group(3))
+                    if abs(fp_ - p) <= 0.25:
+                        ref = f"Capacitor_THT:{name}"
+                        std_pref = abs(fl - (p + 2.2)) + abs(fw - 3.5)
+                        best.append((ref in idx.steps, -std_pref, -fl, ref))
+            if best:
+                return max(best)[3]
 
     # 4. Standard IC & regulator packages (skip SOT-23 for diodes where pinout differs)
     for tok, ref in _IC_PKGS:
@@ -409,17 +587,21 @@ def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | Non
         tokens.append("EC11E")
     for tok in tokens:
         pat = re.compile(rf"(?:^|_){re.escape(tok)}(?:_|$|-)", re.IGNORECASE)
-        hits = []
+        mapped_hits, unmapped_hits = [], []
         for lib in _ELECTROMECH_LIBS:
             for name in idx.by_lib.get(lib, ()):
                 if pat.search(name):
                     ref = f"{lib}:{name}"
-                    if pins and build_pin_map(t, pins, idx.read_pads(ref)) is None:
-                        continue
                     clean_var = not any(x in name for x in ("CircularHoles", "HandSoldering"))
-                    hits.append((ref in idx.steps, clean_var, -len(name), ref))
-        if hits:
-            return max(hits)[3]
+                    entry = (ref in idx.steps, clean_var, -len(name), ref)
+                    if pins and build_pin_map(t, pins, idx.read_pads(ref)) is None:
+                        unmapped_hits.append(entry)
+                    else:
+                        mapped_hits.append(entry)
+        if mapped_hits:
+            return max(mapped_hits)[3]
+        if unmapped_hits:
+            return max(unmapped_hits)[3]
     return None
 
 
@@ -428,10 +610,18 @@ def hydrate_part(part: dict, cspec: dict | None = None, idx: KiCadIndex | None =
     fp_ref = find_footprint(part, cspec, idx)
     if not fp_ref:
         return {"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "tier": 0}
+    t = str((cspec or {}).get("type") or "").lower()
     pins = list(((cspec or {}).get("pins") or {}).keys())
-    pm = build_pin_map(str((cspec or {}).get("type") or ""), pins, idx.read_pads(fp_ref)) if pins else None
+    fp_pads = idx.read_pads(fp_ref)
+    pm = build_pin_map(t, pins, fp_pads) if pins else None
     if pins and pm is None:
-        return {"footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "tier": 0}
+        aliases = sorted(_PIN_ALIASES.get(t, {}).keys())
+        hint = f"aliases {aliases}" if aliases else "numeric pad numbers"
+        return {
+            "footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom", "tier": 0,
+            "matched_fp": fp_ref,
+            "hydration_error": f"pins {pins} do not match stock {fp_ref} pads {sorted(fp_pads)} (expected {hint})",
+        }
     step = idx.steps.get(fp_ref)
     return {
         "footprint": fp_ref,
@@ -451,6 +641,8 @@ def hydrate_project(project_dir: pathlib.Path) -> dict:
     cparts = circuit.get("parts") or {}
     counts: dict = {"stock_full": 0, "stock_fp": 0, "custom": 0}
     for mpn, info in (data.get("parts") or {}).items():
+        if str(info.get("supplier") or "").lower() == "module":
+            continue
         if info.get("hydration") == "custom_ready" and info.get("footprint") and info.get("pin_map"):
             counts["custom"] += 1
             continue
@@ -463,6 +655,10 @@ def hydrate_project(project_dir: pathlib.Path) -> dict:
             cspec["pins"] = merged_pins
         h = hydrate_part(info, cspec, idx)
         info.update({"footprint": h["footprint"], "model_3d": h["model_3d"], "pin_map": h["pin_map"], "hydration": h["hydration"]})
+        if h.get("hydration_error"):
+            info["hydration_error"] = h["hydration_error"]
+        else:
+            info.pop("hydration_error", None)
         counts[h["hydration"]] += 1
     pj.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     counts["det_sec"] = round(time.monotonic() - t0, 3)
