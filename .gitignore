@@ -9,3 +9,4 @@ logs/
 ~*.lck
 *-backups/
 fp-info-cache
+.dk_filters_cache.json

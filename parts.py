@@ -14,6 +14,8 @@ CATS = {
     "header": "315", "encoder": "507", "tactile": "197", "pushbutton": "199", "toggle": "201",
 }
 _TOKEN_LOCK, _TOKEN = threading.Lock(), None
+_CACHE_FILE = REPO / ".dk_filters_cache.json"
+_CAT_CACHE: dict[str, list[dict]] | None = None
 
 
 def _load_dotenv() -> None:
@@ -32,6 +34,10 @@ def _http_json(url: str, *, data: bytes | None = None, headers: dict[str, str] |
             with urllib.request.urlopen(urllib.request.Request(url, data=data, headers={**UA, **(headers or {})}), timeout=20) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                ra = int(e.headers.get("Retry-After") or 0) if e.headers else 0
+                if ra > 30:
+                    raise RuntimeError(f"DigiKey daily rate limit exceeded (resets {e.headers.get('x-ratelimit-resettime', '?')})") from None
             if e.code not in (429, 500, 502, 503, 504) or attempt == 2:
                 raise
             time.sleep(0.5 * (attempt + 1))
@@ -100,20 +106,34 @@ def match_parametric_filters(avail: list[dict], want: dict[str, str]) -> list[di
     return out
 
 
+def _get_cat_filters(cat_id: str) -> list[dict]:
+    global _CAT_CACHE
+    with _TOKEN_LOCK:
+        if _CAT_CACHE is None:
+            _CAT_CACHE = json.loads(_CACHE_FILE.read_text(encoding="utf-8")) if _CACHE_FILE.is_file() else {}
+        if cat_id in _CAT_CACHE:
+            return _CAT_CACHE[cat_id]
+    fo = {"CategoryFilter": [{"Id": cat_id}], "MarketPlaceFilter": "ExcludeMarketPlace", "MinimumQuantityAvailable": 1, "StatusFilter": [{"Id": "0"}]}
+    res = _http_json(DK_URL, data=json.dumps({"Keywords": "", "Limit": 1, "FilterOptionsRequest": fo}).encode(), headers=_dk_headers())
+    pfs = (res.get("FilterOptions") or {}).get("ParametricFilters") or []
+    with _TOKEN_LOCK:
+        _CAT_CACHE[cat_id] = pfs
+        _CACHE_FILE.write_text(json.dumps(_CAT_CACHE), encoding="utf-8")
+    return pfs
+
+
 def dk_search(keywords: str, *, cat: str | None = None, params: dict[str, str] | None = None, min_stock: int = 10, sort: str = "stock", limit: int = 5) -> list[dict]:
     cat_id = CATS.get(cat, cat) if cat else None
     if cat and not str(cat_id).isdigit():
         raise ValueError(f"unknown category {cat!r}; valid: {sorted(CATS)}")
     fo: dict = {"MarketPlaceFilter": "ExcludeMarketPlace", "MinimumQuantityAvailable": min_stock, "StatusFilter": [{"Id": "0"}]}
-    if cat_id:
+    if params and cat_id:
+        pfs = match_parametric_filters(_get_cat_filters(str(cat_id)), params)
+        fo["ParameterFilterRequest"] = {"CategoryFilter": {"Id": str(cat_id)}, "ParameterFilters": pfs}
+    elif cat_id:
         fo["CategoryFilter"] = [{"Id": str(cat_id)}]
     sort_opt = {"Field": "Price", "SortOrder": "Ascending"} if sort == "price" else {"Field": "QuantityAvailable", "SortOrder": "Descending"}
-    res = _http_json(DK_URL, data=json.dumps({"Keywords": keywords, "Limit": 1 if (params and cat_id) else limit, "FilterOptionsRequest": fo, "SortOptions": sort_opt}).encode(), headers=_dk_headers())
-    if params and cat_id:
-        pfs = match_parametric_filters((res.get("FilterOptions") or {}).get("ParametricFilters") or [], params)
-        fo.pop("CategoryFilter", None)
-        fo["ParameterFilterRequest"] = {"CategoryFilter": {"Id": str(cat_id)}, "ParameterFilters": pfs}
-        res = _http_json(DK_URL, data=json.dumps({"Keywords": keywords, "Limit": limit, "FilterOptionsRequest": fo, "SortOptions": sort_opt}).encode(), headers=_dk_headers())
+    res = _http_json(DK_URL, data=json.dumps({"Keywords": keywords, "Limit": limit, "FilterOptionsRequest": fo, "SortOptions": sort_opt}).encode(), headers=_dk_headers())
     return [r for p in (res.get("Products") or []) if (r := parse_digikey_product(p))["stock"] >= min_stock][:limit]
 
 

@@ -120,6 +120,21 @@ class SimplePipelineTests(unittest.TestCase):
         (self.proj / "parts.json").write_text(json.dumps({"parts": {"SW1": {**dk, "assembly": "panel_only"}}}), encoding="utf-8")
         self.assertFalse(parts.check_project(self.proj)[0])
 
+        # Verify category filter cache avoids repeated filter-menu calls
+        calls = []
+        def fake_http(url, data=None, headers=None):
+            body = json.loads(data.decode()) if data else {}
+            calls.append(body)
+            if body.get("Keywords") == "":
+                return {"FilterOptions": {"ParametricFilters": [{"ParameterId": 1, "ParameterName": "Resistance", "FilterValues": [{"ValueId": "10", "ValueName": "220 Ohms"}]}]}}
+            return {"Products": []}
+        cache_path = self.proj / "cache.json"
+        with mock.patch.object(parts, "_CACHE_FILE", cache_path), mock.patch.object(parts, "_CAT_CACHE", None), \
+             mock.patch.object(parts, "_dk_headers", return_value={}), mock.patch.object(parts, "_http_json", side_effect=fake_http):
+            parts.dk_search("0805", cat="resistor", params={"Resistance": "220 Ohms"})
+            parts.dk_search("0603", cat="resistor", params={"Resistance": "220 Ohms"})
+        self.assertEqual(len(calls), 3)  # 1 filter-menu fetch + 2 searches (cached on 2nd!)
+
 
 if __name__ == "__main__":
     unittest.main()
