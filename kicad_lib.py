@@ -103,6 +103,7 @@ PART_TYPES: dict[str, dict] = {
     "encoder":    {"fields": "part", "edge": "bottom", "port": True},
     "header":     {"fields": "positions, rows, mount", "active": True, "port": True},
     "module":     {"fields": "part, role", "port": True},
+    "card_edge_500": {"fields": "", "edge": "right", "connector": True, "port": True},
 }
 HOLE_SPECS: dict[str, tuple[str, float, tuple[float, float, float, float]]] = {
     "4xM3": ("MountingHole:MountingHole_3.2mm_M3", 4.0, (-3.45, -3.45, 3.45, 3.45)),
@@ -172,8 +173,10 @@ def format_doer_contract() -> str:
     holes_s = "|".join([*HOLE_SPECS.keys(), "none"])
     return (
         f"   - Valid types: {types_s}.\n"
-        f"   - Semantic pin names ({pin_rules}). ALWAYS use `A`/`K` for diode and led (NEVER numeric `1`/`2`). ALWAYS use `+`/`-` for cap_elec.\n"
+        f"   - Semantic pin names ({pin_rules}). ALWAYS use `A`/`K` for diode and led (NEVER numeric `1`/`2`). ALWAYS use `+`/`-` for cap_elec (NEVER numeric `1`/`2`).\n"
         "   - Use exact datasheet numeric pin numbers for all ICs, LDOs, DACs, and optocouplers (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+; LM1117 SOT-223: 1=GND/ADJ, 2=OUT, 3=IN; 78xx: 1=IN, 2=GND, 3=OUT; 79xx: 1=GND, 2=IN, 3=OUT). NEVER use IN/OUT/GND on LDOs.\n"
+        '   - For API 500-series modules, use type `"card_edge_500"` with pins `"1"`..`"15"` (VPR Alliance: 1=CHASSIS_GND, 2=OUT+, 4=OUT-, 5=AUDIO_GND, 8=IN-, 10=IN+, 12=+16V, 13=PWR_GND, 14=-16V, 15=+48V).\n'
+        "   - For Daisy Seed (2x 1x20) or Teensy 4.1 (2x 1x24) carrier headers, use two 1-row 2.54mm THT headers (`pcb.py` locks them as a 15.24mm carrier pair).\n"
         f'   - Optional `"board"`: `{{"holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}` (omit `width_mm`/`height_mm` so `pcb.py` auto-sizes to real footprint courtyards; only set them if `docs/PRODUCT_TRUTH.md` mandates exact mm enclosure dimensions).\n'
     )
 
@@ -194,8 +197,11 @@ def select_pcb(project_dir: pathlib.Path) -> pathlib.Path:
 
 def is_buildable(part: dict, project_dir: pathlib.Path | None = None) -> tuple[bool, str]:
     """Single source of truth for whether a sourced part can be built onto a PCB."""
-    if str(part.get("supplier") or "").lower() == "module":
+    sup = str(part.get("supplier") or "").lower()
+    if sup == "module":
         return True, "module"
+    if sup == "pcb_feature" and part.get("footprint") and part.get("pin_map"):
+        return True, "pcb_feature"
     if herr := part.get("hydration_error"):
         return False, str(herr)
     if part.get("footprint") and part.get("pin_map"):
@@ -641,7 +647,7 @@ def hydrate_project(project_dir: pathlib.Path) -> dict:
     cparts = circuit.get("parts") or {}
     counts: dict = {"stock_full": 0, "stock_fp": 0, "custom": 0}
     for mpn, info in (data.get("parts") or {}).items():
-        if str(info.get("supplier") or "").lower() == "module":
+        if str(info.get("supplier") or "").lower() in ("module", "pcb_feature"):
             continue
         if info.get("hydration") == "custom_ready" and info.get("footprint") and info.get("pin_map"):
             counts["custom"] += 1

@@ -213,8 +213,10 @@ def check_design(draft: pathlib.Path, *, use_sim: bool = True) -> tuple[bool, st
 
     p_ok, p_msg = parts.check_project(draft)
     s_ok, s_msg, _ = sim.run_sim(draft, enabled=use_sim)
-    if not p_ok or not s_ok:
-        return False, "; ".join(m for ok, m in ((p_ok, p_msg), (s_ok, s_msg)) if not ok)
+    r_errs = sim.check_electrical_ratings(draft) if (p_ok and s_ok) else []
+    if not p_ok or not s_ok or r_errs:
+        msgs = [m for ok, m in ((p_ok, p_msg), (s_ok, s_msg)) if not ok] + r_errs
+        return False, "; ".join(msgs)
     return True, f"{p_msg}; {s_msg}"
 
 
@@ -261,6 +263,8 @@ def gaze_placement(draft: pathlib.Path, renders_dir: pathlib.Path, session: Agen
             W, H, holes = b.get("width_mm"), b.get("height_mm"), b.get("holes", "4xM3")
             if W and H:
                 geom_note = f"Board bounds: {W}x{H}mm (KiCad coordinates: (0,0) top-left, +X right, +Y down, CCW rotation; x/y is footprint origin). Corner mounting holes: {holes}.\n"
+                if cpairs := b.get("carrier_pairs"):
+                    geom_note += f"Locked dual-header carrier pairs (keep exact spacing and matching rotation): {cpairs}.\n"
         except Exception:
             pass
     prompt = (

@@ -482,6 +482,24 @@ class GridRouter:
         connected = [ordered[0]]
         remaining = list(ordered[1:])
         tree_cells: set[int] = {self._st(lay, *self._gp(ordered[0].x, ordered[0].y)) for lay in ordered[0].layers}
+        # Absorb pads already electrically overlapping in copper on a shared layer (e.g. card_edge_500 fingers, SOT-223 tab)
+        changed = True
+        while changed and remaining:
+            changed = False
+            still: list[Pad] = []
+            for p in remaining:
+                if any(
+                    (set(p.layers) & set(c.layers))
+                    and p.xmin <= c.xmax + 1e-3 and p.xmax >= c.xmin - 1e-3
+                    and p.ymin <= c.ymax + 1e-3 and p.ymax >= c.ymin - 1e-3
+                    for c in connected
+                ):
+                    connected.append(p)
+                    tree_cells.update(self._st(lay, *self._gp(p.x, p.y)) for lay in p.layers)
+                    changed = True
+                else:
+                    still.append(p)
+            remaining = still
 
         while remaining:
             best_i, best_d = 0, 1e9
@@ -509,12 +527,11 @@ class GridRouter:
 
     def route_all(self, cancel: threading.Event | None = None) -> dict:
         by_net: dict[str, list[Pad]] = {}
-        gnd_net: str | None = None
         for p in self.pads:
             if p.net and not p.npth:
                 by_net.setdefault(p.net, []).append(p)
-                if kicad_lib.is_gnd(p.net) and gnd_net is None:
-                    gnd_net = p.net
+        gnd_cands = [n for n in by_net if kicad_lib.is_gnd(n)]
+        gnd_net: str | None = max(gnd_cands, key=lambda n: (len(by_net[n]), n == "GND")) if gnd_cands else None
 
         def _bbox_hp(n: str) -> float:
             ps = by_net[n]

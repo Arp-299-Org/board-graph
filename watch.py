@@ -123,7 +123,7 @@ def inspect_board(project_dir: pathlib.Path) -> dict:
     else:
         unres = pj.get("unresolved") or []
         pmap = pj.get("parts") or {}
-        unhyd = [m for m, i in pmap.items() if str(i.get("supplier") or "").lower() != "module" and (not i.get("footprint") or not i.get("pin_map"))]
+        unhyd = [m for m, i in pmap.items() if str(i.get("supplier") or "").lower() not in ("module", "pcb_feature") and (not i.get("footprint") or not i.get("pin_map"))]
         if unres or unhyd:
             st_parts = {"state": "fail", "detail": f"{len(unres)} unresolved, {len(unhyd)} unhydrated"}
         else:

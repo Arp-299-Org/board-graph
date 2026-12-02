@@ -385,6 +385,7 @@ class SimplePipelineTests(unittest.TestCase):
             out = pathlib.Path(cmd[cmd.index("-o") + 1])
             if "gerbers" in cmd:
                 (out / "test-F_Cu.gtl").write_text("G04*", encoding="utf-8")
+                (out / "test-F_Silkscreen.gto").write_text("G04*", encoding="utf-8")
             elif "drill" in cmd:
                 (out / "test-PTH.drl").write_text("M48", encoding="utf-8")
             elif "ipcd356" in cmd:
@@ -652,6 +653,7 @@ class SimplePipelineTests(unittest.TestCase):
             out = pathlib.Path(cmd[cmd.index("-o") + 1])
             if "gerbers" in cmd:
                 (out / "proj-F_Cu.gtl").write_text("G04*", encoding="utf-8")
+                (out / "proj-F_Silkscreen.gto").write_text("G04*", encoding="utf-8")
             elif "drill" in cmd:
                 (out / "proj-PTH.drl").write_text("M48", encoding="utf-8")
             elif "ipcd356" in cmd:
@@ -762,6 +764,7 @@ class SimplePipelineTests(unittest.TestCase):
             "tactile": {"type": "tactile"}, "footswitch": {"type": "footswitch"},
             "encoder": {"type": "encoder", "part": "PEC11R"}, "header": {"type": "header", "positions": 8, "rows": 1},
             "module": {"type": "module", "part": "DaisySeed"},
+            "card_edge_500": {"type": "card_edge_500"},
         }
         self.assertEqual(set(sample_specs.keys()), set(kicad_lib.PART_TYPES.keys()))
         for t, sp in sample_specs.items():
@@ -867,6 +870,105 @@ class SimplePipelineTests(unittest.TestCase):
         pj_after = json.loads((self.proj / "parts.json").read_text(encoding="utf-8"))
         self.assertEqual(pj_after["parts"]["P1"]["hydration"], "custom_ready")
         self.assertEqual(pj_after["parts"]["P2"]["hydration"], "custom_ready")
+
+    def test_phase3_bench_hardware_truth(self) -> None:
+        # 1. Electrolytic cap semantic pins, CAP_POL emission (literal 0 for GND), reverse-polarity & 85% derating
+        bad_ce = sim.check_netlist({"parts": {"C1": {"type": "cap_elec", "value": "100uF", "v": 25, "pins": {"1": "V9", "2": "GND"}}}})
+        self.assertTrue(any("semantic pins +/-" in e for e in bad_ce))
+        c_circ = {
+            "parts": {
+                "C1": {"type": "cap_elec", "value": "100uF", "v": 25, "pins": {"+": "VM16", "-": "GND"}},
+                "C2": {"type": "cap_elec", "value": "100uF", "v": 16, "pins": {"+": "V16", "-": "GND"}},
+                "U1": {"type": "opamp", "part": "TL072", "pins": {"1": "OUT", "2": "OUT", "3": "GND", "4": "VM16", "8": "V16"}},
+                "U2": {"type": "opamp", "part": "MCP6002", "pins": {"1": "O2", "2": "O2", "3": "GND", "4": "GND", "8": "V5"}},
+            },
+            "sim": {"supplies": [{"net": "V16", "v": 16.0}, {"net": "VM16", "v": -16.0}, {"net": "V5", "v": 5.0}], "checks": [{"dc": "V16", "min": 15.0, "max": 17.0}]},
+        }
+        deck = sim.compile_spice(c_circ)
+        self.assertIn("echo CAP_POL C1 $&v(n_vm16) 0", deck)
+        self.assertNotIn("$&v(0)", deck)
+        self.assertIn("OPAMP_STD", deck)
+        self.assertIn("X_U2A n_gnd_unused" if False else " OPAMP\n", deck)
+        (self.proj / "circuit.json").write_text(json.dumps(c_circ), encoding="utf-8")
+        fake_ng = subprocess.CompletedProcess(["ngspice"], 0, stdout="DC_MEAS V16 16.0\nCAP_POL C1 -16.0 0\nCAP_POL C2 16.0 0\n", stderr="")
+        with mock.patch.object(sim.subprocess, "run", return_value=fake_ng):
+            ok_s, msg_s, _ = sim.run_sim(self.proj, enabled=True)
+        self.assertFalse(ok_s)
+        self.assertIn("reverse-biased", msg_s)
+        self.assertIn("85% voltage derating", msg_s)
+
+        # 2. Multi-ground parity (sim.py + route.py) & overlapping multi-layer pad absorption
+        unbridged = {"parts": {"R1": {"type": "resistor", "value": "10k", "pins": {"1": "A", "2": "AGND"}}, "R2": {"type": "resistor", "value": "10k", "pins": {"1": "A", "2": "DGND"}}}}
+        self.assertTrue(any("split ground nets" in e for e in sim.check_netlist(unbridged)))
+        bridged = {"parts": {**unbridged["parts"], "FB1": {"type": "ferrite", "value": "600", "pins": {"1": "AGND", "2": "DGND"}}}}
+        self.assertEqual(sim.check_netlist(bridged), [])
+        b_deck = sim.compile_spice(bridged)
+        self.assertIn("R_FB1 0 n_dgnd 1", b_deck)
+
+        # Router picks largest GND net for B.Cu pour and absorbs overlapping card-edge finger pads
+        rpads = [
+            route.Pad(5.0, 5.0, 4.5, 4.5, 5.5, 5.5, "AGND", (0, 1)),
+            route.Pad(15.0, 5.0, 14.5, 4.5, 15.5, 5.5, "AGND", (0, 1)),
+            route.Pad(25.0, 5.0, 24.5, 4.5, 25.5, 5.5, "AGND", (0, 1)),
+            route.Pad(5.0, 15.0, 4.5, 14.5, 5.5, 15.5, "DGND", (0, 1)),
+            route.Pad(15.0, 15.0, 14.5, 14.5, 15.5, 15.5, "DGND", (0, 1)),
+            # Overlapping card-edge finger (F.Cu + B.Cu + thru_hole tie) connected to remote pad
+            route.Pad(24.0, 15.0, 19.75, 13.73, 28.25, 16.27, "SIG", (0,)),
+            route.Pad(24.0, 15.0, 19.75, 13.73, 28.25, 16.27, "SIG", (1,)),
+            route.Pad(20.4, 15.0, 19.95, 14.55, 20.85, 15.45, "SIG", (0, 1)),
+            route.Pad(10.0, 10.0, 9.5, 9.5, 10.5, 10.5, "SIG", (0, 1)),
+        ]
+        rres = route.GridRouter(32.0, 22.0, rpads).route_all()
+        self.assertTrue(rres["ok"], rres)
+        self.assertEqual(rres["gnd_net"], "AGND")
+
+        # 3. Active-IC electrical ratings (supply span, min supply, LDO max Vin/dropout, DigiKey Adjustable mismatch)
+        rating_circ = {
+            "parts": {
+                "U1": {"type": "opamp", "part": "MCP6002", "pins": {"1": "O", "2": "O", "3": "GND", "4": "VM16", "8": "V16"}},
+                "U2": {"type": "opamp", "part": "NE5532", "pins": {"1": "O2", "2": "O2", "3": "GND", "4": "GND", "8": "V5"}},
+                "U3": {"type": "ldo", "part": "LM1117-5.0", "pins": {"1": "GND", "2": "V5", "3": "V16"}},
+            },
+            "sim": {"supplies": [{"net": "V16", "v": 16.0}, {"net": "VM16", "v": -16.0}, {"net": "V5", "v": 5.0}]},
+        }
+        (self.proj / "circuit.json").write_text(json.dumps(rating_circ), encoding="utf-8")
+        (self.proj / "parts.json").write_text(json.dumps({"parts": {
+            "LM1117-ADJ": {"refs": ["U3"], "mpn": "LM1117-ADJ", "parameters": {"Output Configuration": "Adjustable"}},
+        }}), encoding="utf-8")
+        r_errs = sim.check_electrical_ratings(self.proj)
+        self.assertTrue(any("U1" in e and "exceeds max 6.0V" in e for e in r_errs), r_errs)
+        self.assertTrue(any("U2" in e and "below min 10.0V" in e for e in r_errs), r_errs)
+        self.assertTrue(any("U3" in e and "exceeds max 15.0V" in e for e in r_errs), r_errs)
+        self.assertTrue(any("U3" in e and "Adjustable" in e for e in r_errs), r_errs)
+
+        # 4. Coupled dual-header carrier placement (exact 15.24mm spacing + override rejection)
+        h20_mod = pcb.parse_sexp('(footprint "PinSocket_1x20_P2.54mm_Vertical" (fp_rect (start -1.77 -1.77) (end 1.77 50.03) (layer "F.CrtYd")) (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6)))')
+        c_items = [
+            {"ref": "J4", "type": "header", "value": "1x20", "fp_ref": "Connector_PinSocket_2.54mm:PinSocket_1x20_P2.54mm_Vertical", "model_3d": None, "mod_ast": h20_mod, "bbox": (-1.77, -1.77, 1.77, 50.03), "w": 3.54, "h": 51.8, "outward_axis": None, "pad_to_net": {}, "nets": {"S1"}},
+            {"ref": "J5", "type": "header", "value": "1x20", "fp_ref": "Connector_PinSocket_2.54mm:PinSocket_1x20_P2.54mm_Vertical", "model_3d": None, "mod_ast": h20_mod, "bbox": (-1.77, -1.77, 1.77, 50.03), "w": 3.54, "h": 51.8, "outward_axis": None, "pad_to_net": {}, "nets": {"S2"}},
+        ]
+        c_meta, c_pl = pcb.auto_place(c_items, {"holes": "4xM3"})
+        self.assertEqual(c_meta["carrier_pairs"], [{"refs": ["J4", "J5"], "spacing_mm": 15.24}])
+        self.assertEqual(c_pl["J4"]["rot"], c_pl["J5"]["rot"])
+        sep = abs(c_pl["J5"]["x"] - c_pl["J4"]["x"]) if c_pl["J4"]["rot"] == 0.0 else abs(c_pl["J5"]["y"] - c_pl["J4"]["y"])
+        self.assertAlmostEqual(sep, 15.24, places=2)
+        with self.assertRaises(ValueError):
+            pcb.auto_place(c_items, {"width_mm": 80.0, "height_mm": 80.0, "holes": "4xM3"}, overrides={"overrides": {"J4": {"x": 20.0, "y": 15.0, "rot": 0.0}, "J5": {"x": 45.0, "y": 15.0, "rot": 0.0}}})
+
+        # 5. API 500 card-edge footprint + BOM exclusion + Pin-1 silk dot inside courtyard
+        edge_p = custom_fp.write_api500_edge_footprint(self.proj)
+        edge_txt = edge_p.read_text(encoding="utf-8")
+        self.assertIn("(attr board_only exclude_from_pos_files exclude_from_bom)", edge_txt)
+        self.assertEqual(edge_txt.count(" connect rect "), 30)
+        self.assertEqual(edge_txt.count(" thru_hole circle "), 15)
+        self.assertEqual(pcb._local_outward_axis(pcb.parse_sexp(edge_txt)), "+X")
+        custom_fp.write_custom_footprint(self.proj, "DOT-TEST", {
+            "body": {"xmin": -5.0, "ymin": -5.0, "xmax": 5.0, "ymax": 5.0, "height_mm": 5.0},
+            "pads": [{"num": "1", "x": 0.0, "y": 0.0, "drill": 1.0, "size": 1.8}],
+            "pin_map": {"1": "1"},
+        }, expected_pins=["1"], update_parts_json=False)
+        dot_txt = (self.proj / "board" / "local.pretty" / "DOT-TEST.kicad_mod").read_text(encoding="utf-8")
+        self.assertIn("(fp_circle (center -5.250 0.000)", dot_txt)  # inside cx0=-5.500!
 
 
 if __name__ == "__main__":

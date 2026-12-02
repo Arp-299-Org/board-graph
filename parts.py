@@ -503,6 +503,8 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str
         if spec.get("module"):
             n = str(spec["module"])
             return {"mpn": n, "manufacturer": n, "supplier": "module", "sku": n, "assembly": "module", "stock": 1, "unit_price_usd": 0.0, "description": str(spec.get("role") or ""), "footprint": None, "model_3d": None, "pin_map": None, "hydration": "custom"}
+        if spec.get("pcb_feature") == "API500_Edge_15pin":
+            return {"mpn": "API500_Edge_15pin", "manufacturer": "PCB", "supplier": "pcb_feature", "sku": "PCB_EDGE_500", "assembly": "pcb_feature", "stock": 1, "unit_price_usd": 0.0, "description": "API 500-series 15-pin 0.156in card-edge gold fingers", "footprint": "local:API500_Edge_15pin", "model_3d": None, "pin_map": {str(i): str(i) for i in range(1, 16)}, "hydration": "custom_ready"}
         if sup == "mouser":
             rows = []
             if pref := spec.get("pn_prefix"):
@@ -572,6 +574,8 @@ def spec_to_digikey(spec: dict) -> dict:
     t = str(spec.get("type") or "").lower()
     if t == "module":
         return {"module": str(spec.get("part") or spec.get("name") or "Module"), "role": str(spec.get("role") or "")}
+    if t == "card_edge_500":
+        return {"pcb_feature": "API500_Edge_15pin"}
     pkg, mnt = str(spec.get("pkg") or "0805"), str(spec.get("mount") or "tht").lower()
     mnt_dk = "Surface Mount" if mnt == "smt" else "Through Hole"
     if t == "resistor":
@@ -626,6 +630,8 @@ def spec_to_mouser(spec: dict) -> dict:
     t = str(spec.get("type") or "").lower()
     if t == "module":
         return {"module": str(spec.get("part") or spec.get("name") or "Module"), "role": str(spec.get("role") or "")}
+    if t == "card_edge_500":
+        return {"pcb_feature": "API500_Edge_15pin"}
     pkg, mnt = str(spec.get("pkg") or "0805"), str(spec.get("mount") or "tht").lower()
     if t == "resistor":
         return {"q": f"{_norm_r(spec['value'])} {spec.get('tol', '1%')} {pkg} thick film resistor"}
@@ -729,11 +735,11 @@ def check_project(project_dir: pathlib.Path) -> tuple[bool, str]:
         for k in ("manufacturer", "supplier", "sku", "assembly"):
             if p.get(k) in (None, ""):
                 errors.append(f"{mpn}: missing {k}")
-        if p.get("assembly") not in ("smt", "tht", "module"):
-            errors.append(f"{mpn}: invalid assembly {p.get('assembly')!r} (need smt, tht, or module)")
+        if p.get("assembly") not in ("smt", "tht", "module", "pcb_feature"):
+            errors.append(f"{mpn}: invalid assembly {p.get('assembly')!r} (need smt, tht, module, or pcb_feature)")
         if p.get("footprint") and not p.get("pin_map"):
             errors.append(f"{mpn}: has footprint {p['footprint']} but missing pin_map")
-        if p.get("supplier") != "module":
+        if p.get("supplier") not in ("module", "pcb_feature"):
             if int(p.get("stock") or 0) <= 0:
                 errors.append(f"{mpn}: stock <= 0")
             ok_b, msg_b = kicad_lib.is_buildable(p, project_dir)

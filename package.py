@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import csv
 import hashlib
+import math
 import pathlib
 import shutil
 import subprocess
@@ -26,7 +27,7 @@ def _write_bom(project_dir: pathlib.Path, bom_path: pathlib.Path) -> tuple[int, 
     smt_refs: set[str] = set()
     item_no = 0
     for mpn, info in (parts_data.get("parts") or {}).items():
-        if str(info.get("assembly") or "").lower() == "module":
+        if str(info.get("assembly") or "").lower() in ("module", "pcb_feature"):
             continue
         refs = sorted(info.get("refs") or [])
         if not refs:
@@ -67,8 +68,10 @@ def _normalize_cpl(raw_pos: pathlib.Path, cpl_path: pathlib.Path, smt_refs: set[
                 raise RuntimeError(f"CPL row for {ref} missing X/Y/Rot fields")
             side = (r.get("Side") or r.get("Layer") or "top").strip().lower()
             layer = "Bottom" if "bot" in side or side == "b" else "Top"
-            rot = float(raw_rot) % 360.0
-            rows.append([ref, f"{float(raw_x):.3f}mm", f"{float(raw_y):.3f}mm", layer, f"{rot:.1f}"])
+            fx, fy, rot = float(raw_x), float(raw_y), float(raw_rot) % 360.0
+            if not (math.isfinite(fx) and math.isfinite(fy) and math.isfinite(rot)):
+                raise RuntimeError(f"CPL row for {ref} has non-finite coordinates/rotation")
+            rows.append([ref, f"{fx:.3f}mm", f"{fy:.3f}mm", layer, f"{rot:.1f}"])
             emitted.add(ref)
     if missing_smt := sorted(smt_refs - emitted):
         raise RuntimeError(f"CPL missing SMT designators from BOM: {missing_smt}")
@@ -121,6 +124,8 @@ def package_project(project_dir: pathlib.Path, *, skip_drc: bool = False) -> dic
         gerb_files = sorted(p for p in gerb_dir.iterdir() if p.is_file())
         if not gerb_files or not any(p.suffix.lower() == ".drl" for p in gerb_files):
             raise RuntimeError("missing Gerber or Excellon drill (.drl) files")
+        if not any("f_silk" in p.name.lower() and p.stat().st_size > 0 for p in gerb_files):
+            raise RuntimeError("missing non-empty top silkscreen (F.SilkS) Gerber for PCBWay polarity verification")
         zip_path = stage_dir / f"{name}_gerbers.zip"
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for gf in gerb_files:

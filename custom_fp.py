@@ -258,7 +258,7 @@ def write_custom_footprint(
             pad_blocks.append(f'\t(pad "{p["num"]}" thru_hole {p["shape"]} (at {px:.3f} {py:.3f}) (size {p["w"]:.3f} {p["h"]:.3f}) (drill {p["drill"]:.3f}) (layers "*.Cu" "*.Mask") (uuid "{uuid.uuid4()}"))')
 
     p1 = next((p for p in norm_pads if p["num"] == "1"), norm_pads[0])
-    dot_x, dot_y = cx0 - 0.4, p1["y"]
+    dot_x, dot_y = max(cx0 + 0.25, xmin - 0.35), p1["y"]
     mod_lines = [
         f'(footprint "{safe}"',
         '\t(version 20260206)',
@@ -316,11 +316,56 @@ def fill_missing_steps(project_dir: pathlib.Path) -> int:
     return filled
 
 
+def write_api500_edge_footprint(project_dir: pathlib.Path) -> pathlib.Path:
+    """Deterministically generate KiCad 11 API 500-series 15-pin 0.156in (3.9624mm) card-edge gold fingers."""
+    pitch = 3.9624
+    pad_lines = []
+    for i in range(15):
+        k = str(i + 1)
+        yi = (i - 7) * pitch
+        pad_lines.append(f'\t(pad "{k}" connect rect (at 0.000 {yi:.3f}) (size 8.500 2.540) (layers "F.Cu" "F.Mask") (uuid "{uuid.uuid4()}"))')
+        pad_lines.append(f'\t(pad "{k}" connect rect (at 0.000 {yi:.3f}) (size 8.500 2.540) (layers "B.Cu" "B.Mask") (uuid "{uuid.uuid4()}"))')
+        pad_lines.append(f'\t(pad "{k}" thru_hole circle (at -3.600 {yi:.3f}) (size 0.900 0.900) (drill 0.400) (layers "*.Cu" "*.Mask") (uuid "{uuid.uuid4()}"))')
+    mod_lines = [
+        '(footprint "API500_Edge_15pin"',
+        '\t(version 20260206)',
+        '\t(generator "custom_fp.py")',
+        '\t(layer "F.Cu")',
+        '\t(property "Reference" "REF**" (at 0 -31.200 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))',
+        '\t(property "Value" "API500_Edge_15pin" (at 0 31.200 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))',
+        '\t(attr board_only exclude_from_pos_files exclude_from_bom)',
+        '\t(fp_rect (start -4.400 -29.800) (end 5.800 29.800) (stroke (width 0.10) (type solid)) (fill none) (layer "F.Fab"))',
+        '\t(fp_rect (start -4.800 -30.000) (end 4.800 30.000) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))',
+        *pad_lines,
+        ')',
+    ]
+    mod_path = project_dir / "board" / "local.pretty" / "API500_Edge_15pin.kicad_mod"
+    mod_path.parent.mkdir(parents=True, exist_ok=True)
+    mod_path.write_text("\n".join(mod_lines) + "\n", encoding="utf-8")
+    return mod_path
+
+
+def ensure_pcb_features(project_dir: pathlib.Path) -> int:
+    pj = project_dir / "parts.json"
+    if not pj.is_file():
+        return 0
+    data = json.loads(pj.read_text(encoding="utf-8"))
+    created = 0
+    for info in (data.get("parts") or {}).values():
+        if info.get("footprint") == "local:API500_Edge_15pin":
+            mod_path = project_dir / "board" / "local.pretty" / "API500_Edge_15pin.kicad_mod"
+            if not mod_path.is_file():
+                write_api500_edge_footprint(project_dir)
+                created += 1
+    return created
+
+
 def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
     import parts
     import pipeline
 
     t0 = time.monotonic()
+    ensure_pcb_features(project_dir)
     circuit = json.loads((project_dir / "circuit.json").read_text(encoding="utf-8"))
     pj = project_dir / "parts.json"
     data = json.loads(pj.read_text(encoding="utf-8"))
@@ -329,7 +374,7 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
     log_dir = project_dir.parent if project_dir.name == "_draft" else project_dir
     todo: list[tuple[str, dict, list[str], pathlib.Path]] = []
     for mpn, info in (data.get("parts") or {}).items():
-        if str(info.get("supplier") or "").lower() == "module":
+        if str(info.get("supplier") or "").lower() in ("module", "pcb_feature"):
             continue
         if info.get("footprint") and info.get("pin_map"):
             continue

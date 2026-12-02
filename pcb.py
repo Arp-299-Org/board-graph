@@ -209,7 +209,10 @@ def _resolve_mod_path(project_dir: pathlib.Path, fp_ref: str, idx: kicad_lib.KiC
 
 
 def load_design(project_dir: pathlib.Path, idx: kicad_lib.KiCadIndex | None = None) -> tuple[dict, list[dict]]:
+    import custom_fp
+
     idx = idx or kicad_lib.index()
+    custom_fp.ensure_pcb_features(project_dir)
     circuit, _, ref_to_part = kicad_lib.load_project_refs(project_dir)
     items, errs = [], []
     for ref, cspec in (circuit.get("parts") or {}).items():
@@ -403,6 +406,26 @@ def _place_interior(
     return (best[1], best[2], best[3], best[4]) if best else None
 
 
+def _detect_carrier_pairs(items: list[dict], board_cfg: dict) -> list[tuple[str, str, float]]:
+    by_ref = {it["ref"]: it for it in items}
+    pairs: list[tuple[str, str, float]] = []
+    used: set[str] = set()
+    for entry in board_cfg.get("carrier_pairs") or []:
+        refs = entry.get("refs") if isinstance(entry, dict) else None
+        if isinstance(refs, list) and len(refs) == 2 and refs[0] in by_ref and refs[1] in by_ref:
+            pairs.append((refs[0], refs[1], float(entry.get("spacing_mm", 15.24))))
+            used.update(refs)
+    for n_pins in ("20", "24"):
+        cands = sorted(
+            it["ref"] for it in items
+            if it["ref"] not in used and re.search(rf"1x{n_pins}_P2\.54mm_Vertical", str(it.get("fp_ref") or ""))
+        )
+        if len(cands) == 2:
+            pairs.append((cands[0], cands[1], 15.24))
+            used.update(cands)
+    return pairs
+
+
 def auto_place(
     items: list[dict],
     board_cfg: dict,
@@ -423,12 +446,14 @@ def auto_place(
         for r in refs:
             explicit_edges[r] = side
     locked = _extract_locked_overrides(overrides)
+    carrier_pairs = _detect_carrier_pairs(items, board_cfg)
+    paired_refs = {r for r1, r2, _ in carrier_pairs if r1 not in locked and r2 not in locked for r in (r1, r2)}
 
     edge_items: list[tuple[dict, str]] = []
     interior_items: list[dict] = []
     lr_toggle = 0
     for it in items:
-        if it["ref"] in locked:
+        if it["ref"] in locked or it["ref"] in paired_refs:
             continue
         side = explicit_edges.get(it["ref"]) or _EDGE_TYPES.get(it["type"])
         if side == "left" and it["ref"] not in explicit_edges:
@@ -472,6 +497,27 @@ def auto_place(
             x, y, rot, box = res
             placed[it["ref"]] = {"x": x, "y": y, "rot": rot, "w": round(box[2] - box[0], 2), "h": round(box[3] - box[1], 2), "fp": it["fp_ref"], "_auto": [x, y, rot]}
             boxes.append((it["ref"], *box))
+
+        # 1b. Rigid coupled dual-header carrier pass (exact 15.24mm row spacing for Daisy Seed / Teensy 4.1)
+        for r1, r2, spacing in carrier_pairs:
+            if r1 in locked or r2 in locked or failed:
+                continue
+            it1, it2 = by_ref[r1], by_ref[r2]
+            b1, b2 = it1["bbox"], it2["bbox"]
+            comb_bbox = (min(b1[0], spacing + b2[0]), min(b1[1], b2[1]), max(b1[2], spacing + b2[2]), max(b1[3], b2[3]))
+            synth = {"ref": f"CARRIER:{r1}_{r2}", "type": "header", "bbox": comb_bbox, "w": comb_bbox[2] - comb_bbox[0], "h": comb_bbox[3] - comb_bbox[1]}
+            res = _place_interior(synth, W * 0.5, H * 0.5, W, H, boxes, gap=2.5 * gap_scale)
+            if not res:
+                failed.extend([r1, r2])
+                break
+            x1, y1, rot, comb_box = res
+            ca, sa = math.cos(math.radians(rot)), math.sin(math.radians(rot))
+            x2 = round(x1 + spacing * ca, 2)
+            y2 = round(y1 - spacing * sa, 2)
+            rb1, rb2 = rot_bbox(b1, rot), rot_bbox(b2, rot)
+            placed[r1] = {"x": x1, "y": y1, "rot": rot, "w": round(rb1[2] - rb1[0], 2), "h": round(rb1[3] - rb1[1], 2), "fp": it1["fp_ref"], "_auto": [x1, y1, rot]}
+            placed[r2] = {"x": x2, "y": y2, "rot": rot, "w": round(rb2[2] - rb2[0], 2), "h": round(rb2[3] - rb2[1], 2), "fp": it2["fp_ref"], "_auto": [x2, y2, rot]}
+            boxes.append((f"CARRIER:{r1}_{r2}", *comb_box))
 
         # 2. Interior net-affinity pass (2.5mm fanout channel around active ICs/headers, 1.2mm around passives)
         remaining = list(interior_items)
@@ -527,7 +573,20 @@ def auto_place(
             if ax0 < bx1 - 1e-4 and ax1 > bx0 + 1e-4 and ay0 < by1 - 1e-4 and ay1 > by0 + 1e-4:
                 raise ValueError(f"auto_place courtyard overlap between {r1} and {r2}")
 
-    return {"width_mm": W, "height_mm": H, "holes": holes}, placed
+    for r1, r2, spacing in carrier_pairs:
+        p1, p2 = placed[r1], placed[r2]
+        if p1["rot"] % 360.0 != p2["rot"] % 360.0:
+            raise ValueError(f"auto_place carrier pair ({r1}, {r2}) rotations differ: {p1['rot']} vs {p2['rot']}")
+        dx, dy = abs(p2["x"] - p1["x"]), abs(p2["y"] - p1["y"])
+        r_mod = p1["rot"] % 180.0
+        ok_sp = (abs(dx - spacing) <= 0.05 and dy <= 0.05) if r_mod == 0.0 else (abs(dy - spacing) <= 0.05 and dx <= 0.05)
+        if not ok_sp:
+            raise ValueError(f"auto_place carrier pair ({r1}, {r2}) spacing mismatch: dx={dx:.2f} dy={dy:.2f} (need {spacing:.2f}mm)")
+
+    meta_out: dict = {"width_mm": W, "height_mm": H, "holes": holes}
+    if carrier_pairs:
+        meta_out["carrier_pairs"] = [{"refs": [r1, r2], "spacing_mm": sp} for r1, r2, sp in carrier_pairs]
+    return meta_out, placed
 
 
 # ---------------------------------------------------------------------------

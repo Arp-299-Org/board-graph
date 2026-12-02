@@ -38,8 +38,11 @@ def _node_mapper() -> tuple[dict[str, str], set[str]]:
     return {}, {"0"}
 
 
-def _node_of(net: str, mapping: dict[str, str], used: set[str]) -> str:
-    if kicad_lib.is_gnd(net):
+def _node_of(net: str, mapping: dict[str, str], used: set[str], primary_gnd: str | None = None) -> str:
+    if primary_gnd is None:
+        if kicad_lib.is_gnd(net):
+            return "0"
+    elif net == primary_gnd or str(net).strip() == "0":
         return "0"
     if net in mapping:
         return mapping[net]
@@ -92,6 +95,8 @@ def check_netlist(circuit: dict) -> list[str]:
             continue
         if t in ("diode", "led") and any(str(k).strip() in ("1", "2") for k in pins):
             errs.append(f"{ref}: {t} must use semantic pins A/K, never numeric 1/2 (KiCad vs SPICE polarity mismatch)")
+        if t == "cap_elec" and any(str(k).strip() in ("1", "2") for k in pins):
+            errs.append(f"{ref}: cap_elec must use semantic pins +/- (or pos/neg), never numeric 1/2")
         if t in _VALUE_TYPES and not spec.get("value"):
             errs.append(f"{ref}: missing value for {t}")
         if t in _TWO_PIN_TYPES and len(pins) < 2:
@@ -115,13 +120,41 @@ def check_netlist(circuit: dict) -> list[str]:
         cnet = str(chk.get("dc") or chk.get("ac_db") or "")
         if cnet and cnet not in net_pins:
             errs.append(f"sim check references unknown net {cnet!r}")
+    gnd_names = sorted({n for n in net_pins if kicad_lib.is_gnd(n)})
+    if len(gnd_names) > 1:
+        gset = set(gnd_names)
+        adj: dict[str, set[str]] = {g: set() for g in gnd_names}
+        for spec in pts.values():
+            if str(spec.get("type") or "").lower() in ("resistor", "ferrite"):
+                gn = [str(v).strip() for v in (spec.get("pins") or {}).values() if str(v).strip() in gset]
+                for a in gn:
+                    for b in gn:
+                        if a != b:
+                            adj[a].add(b)
+        seen = {gnd_names[0]}
+        q = [gnd_names[0]]
+        while q:
+            cur = q.pop()
+            for nxt in adj[cur]:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        if len(seen) < len(gnd_names):
+            errs.append(f"split ground nets {gnd_names} have no bridging resistor/ferrite tie")
     return errs
 
 
 def compile_spice(circuit: dict) -> str:
     sim = circuit.get("sim") or {}
+    gnd_names = sorted({
+        str(v).strip()
+        for spec in (circuit.get("parts") or {}).values()
+        for v in (spec.get("pins") or {}).values()
+        if kicad_lib.is_gnd(str(v).strip())
+    })
+    primary_gnd = ("GND" if "GND" in gnd_names else gnd_names[0]) if len(gnd_names) > 1 else None
     nmap, used = _node_mapper()
-    nd = lambda net: _node_of(str(net), nmap, used)
+    nd = lambda net: _node_of(str(net), nmap, used, primary_gnd=primary_gnd)
 
     lines = [
         "* Auto-generated from circuit.json",
@@ -136,14 +169,30 @@ def compile_spice(circuit: dict) -> str:
         "Bclamp out0 0 V=min(v(vp)-0.2,max(v(vm)+0.2,v(int)))",
         "Rout out0 out 50",
         ".ends",
+        ".subckt OPAMP_STD inp inm vp vm out",
+        "Rin inp inm 10meg",
+        "E1 mid 0 inp inm 100k",
+        "R1 mid int 1k",
+        "C1 int 0 15.9n",
+        "Bclamp out0 0 V=min(v(vp)-1.5,max(v(vm)+1.5,v(int)))",
+        "Rout out0 out 50",
+        ".ends",
     ]
+    cap_elec_nodes: list[tuple[str, str, str]] = []
     for ref, spec in (circuit.get("parts") or {}).items():
         t = str(spec["type"]).lower()
         pins_ci = {str(k).lower(): nd(str(v)) for k, v in spec["pins"].items()}
         vals = list(pins_ci.values())
         if t == "resistor" and len(vals) >= 2:
             lines.append(f"R_{ref} {vals[0]} {vals[1]} {_spice_val(spec['value'])}")
-        elif t in ("cap_cer", "cap_elec", "cap_film") and len(vals) >= 2:
+        elif t == "cap_elec" and len(vals) >= 2:
+            pos, neg = _pin(pins_ci, "+", "pos"), _pin(pins_ci, "-", "neg")
+            if pos and neg:
+                lines.append(f"C_{ref} {pos} {neg} {_spice_val(spec['value'])}")
+                cap_elec_nodes.append((ref, pos, neg))
+            else:
+                lines.append(f"C_{ref} {vals[0]} {vals[1]} {_spice_val(spec['value'])}")
+        elif t in ("cap_cer", "cap_film") and len(vals) >= 2:
             lines.append(f"C_{ref} {vals[0]} {vals[1]} {_spice_val(spec['value'])}")
         elif t == "ferrite" and len(vals) >= 2:
             lines.append(f"R_{ref} {vals[0]} {vals[1]} 1")
@@ -166,6 +215,7 @@ def compile_spice(circuit: dict) -> str:
             if a and k:
                 lines.append(f"D_{ref} {a} {k} DLED")
         elif t == "opamp":
+            sub_mdl = "OPAMP_STD" if re.search(r"TL07|NE553|LM358|JRC4558|NJM4558", str(spec.get("part") or ""), re.I) else "OPAMP"
             if "11" in pins_ci and "14" in pins_ci:
                 vp, vm = pins_ci.get("4", "0"), pins_ci.get("11", "0")
                 chans = (("A", "3", "2", "1"), ("B", "5", "6", "7"), ("C", "10", "9", "8"), ("D", "12", "13", "14"))
@@ -177,7 +227,7 @@ def compile_spice(circuit: dict) -> str:
                 chans = (("A", "3", "2", "1"), ("B", "5", "6", "7"))
             for ch, ip, im, outp in chans:
                 if ip in pins_ci and im in pins_ci and outp in pins_ci:
-                    lines.append(f"X_{ref}{ch} {pins_ci[ip]} {pins_ci[im]} {vp} {vm} {pins_ci[outp]} OPAMP")
+                    lines.append(f"X_{ref}{ch} {pins_ci[ip]} {pins_ci[im]} {vp} {vm} {pins_ci[outp]} {sub_mdl}")
         elif t == "ldo":
             part_u = str(spec.get("part") or "").upper()
             inp = _pin(pins_ci, "in", "vin")
@@ -206,6 +256,10 @@ def compile_spice(circuit: dict) -> str:
         lines.append(f"R_LD{i} {nd(ld['net'])} 0 {ld.get('r', 100000)}")
 
     lines += [".control", "set noaskquit", "op"]
+    for ref, pos, neg in cap_elec_nodes:
+        pe = "0" if pos == "0" else f"$&v({pos})"
+        ne = "0" if neg == "0" else f"$&v({neg})"
+        lines.append(f"echo CAP_POL {ref} {pe} {ne}")
     for chk in sim.get("checks") or []:
         if "dc" in chk:
             lines.append(f"echo DC_MEAS {chk['dc']} $&v({nd(chk['dc'])})")
@@ -250,10 +304,23 @@ def run_sim(project_dir: pathlib.Path, *, enabled: bool = True) -> tuple[bool, s
     out = proc.stdout + "\n" + proc.stderr
     dc_vals = {m.group(1): float(m.group(2)) for m in re.finditer(r"DC_MEAS\s+(\S+)\s+([-+0-9.eE]+)", out)}
     ac_vals = {m.group(1): (float(m.group(2)), float(m.group(3))) for m in re.finditer(r"AC_MEAS\s+(\S+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)", out)}
+    cap_pol = {m.group(1): (float(m.group(2)), float(m.group(3))) for m in re.finditer(r"CAP_POL\s+(\S+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)", out)}
     fails, notes = [], []
     if proc.returncode != 0 or re.search(r"(?m)^Error:", out):
         err_lines = [ln.strip() for ln in out.splitlines() if ln.strip().startswith(("Error:", "ERROR:"))]
         fails.append(f"ngspice exited {proc.returncode}: {'; '.join(err_lines[:2]) or out[-150:].strip()}")
+    cparts = circuit.get("parts") or {}
+    for ref, (vp, vn) in cap_pol.items():
+        if vp - vn < -0.15:
+            fails.append(f"CAP {ref} reverse-biased: V(+)={vp:.2f}V < V(-)={vn:.2f}V")
+        rated = cparts.get(ref, {}).get("v")
+        if rated is not None:
+            try:
+                rv = float(rated)
+                if rv > 0 and abs(vp - vn) > 0.85 * rv:
+                    fails.append(f"CAP {ref} exceeds 85% voltage derating: {abs(vp - vn):.2f}V > {0.85 * rv:.1f}V ({rv:g}V rated)")
+            except (TypeError, ValueError):
+                pass
     for chk in sim["checks"]:
         if "dc" in chk:
             net = chk["dc"]
@@ -274,9 +341,115 @@ def run_sim(project_dir: pathlib.Path, *, enabled: bool = True) -> tuple[bool, s
                 if lo < float(chk["min_db"]) or hi > float(chk["max_db"]):
                     fails.append(f"AC {net} [{lo:.1f}, {hi:.1f}]dB outside [{chk['min_db']}, {chk['max_db']}]dB")
     dt = round(time.monotonic() - t0, 2)
-    rep = {"ok": not fails, "det_sim_sec": dt, "dc": dc_vals, "ac_db": ac_vals, "fails": fails, "circuit_sha256": cj_sha}
+    rep = {"ok": not fails, "det_sim_sec": dt, "dc": dc_vals, "ac_db": ac_vals, "cap_pol": cap_pol, "fails": fails, "circuit_sha256": cj_sha}
     (project_dir / "sim_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
     return (False, "; ".join(fails), dt) if fails else (True, "sim ok: " + ", ".join(notes), dt)
+
+
+_OPAMP_LIMITS: tuple[tuple[str, float, float], ...] = (
+    ("TL07", 7.0, 36.0), ("NE553", 10.0, 44.0), ("OPA2134", 5.0, 36.0), ("OPA134", 5.0, 36.0),
+    ("OPA1656", 4.5, 36.0), ("OPA1612", 4.5, 36.0), ("LM4562", 5.0, 34.0), ("LM358", 3.0, 32.0), ("MCP600", 1.8, 6.0),
+)
+_LDO_LIMITS: tuple[tuple[str, float, float], ...] = (
+    ("1117", 15.0, 1.2), ("78", 35.0, 2.0), ("79", 35.0, 2.0), ("MCP1700", 6.0, 0.25), ("AP2112", 6.0, 0.4),
+)
+
+
+def check_electrical_ratings(project_dir: pathlib.Path) -> list[str]:
+    """Deterministic active-IC supply span, dropout, and DigiKey structured parameter checks."""
+    cj = project_dir / "circuit.json"
+    if not cj.is_file():
+        return []
+    circuit = json.loads(cj.read_text(encoding="utf-8"))
+    pj = project_dir / "parts.json"
+    ref_to_part: dict[str, dict] = {}
+    if pj.is_file():
+        for info in (json.loads(pj.read_text(encoding="utf-8")).get("parts") or {}).values():
+            for r in info.get("refs") or []:
+                ref_to_part[r] = info
+    sr_p = project_dir / "sim_report.json"
+    dc_map: dict[str, float] = {}
+    for sup in ((circuit.get("sim") or {}).get("supplies") or []):
+        if "net" in sup and "v" in sup:
+            dc_map[str(sup["net"])] = float(sup["v"])
+    if sr_p.is_file():
+        for k, v in (json.loads(sr_p.read_text(encoding="utf-8")).get("dc") or {}).items():
+            dc_map[str(k)] = float(v)
+
+    def _net_v(net: str | None) -> float | None:
+        if not net:
+            return None
+        if kicad_lib.is_gnd(net):
+            return 0.0
+        return dc_map.get(net)
+
+    errs: list[str] = []
+    for ref, spec in (circuit.get("parts") or {}).items():
+        t = str(spec.get("type") or "").lower()
+        pins_ci = {str(k).lower(): str(v) for k, v in (spec.get("pins") or {}).items()}
+        pinfo = ref_to_part.get(ref) or {}
+        params = pinfo.get("parameters") or {}
+        ident = f"{spec.get('part', '')} {pinfo.get('mpn', '')}".upper()
+
+        if t == "opamp":
+            if "11" in pins_ci and "14" in pins_ci:
+                vp_n, vm_n = pins_ci.get("4"), pins_ci.get("11")
+            elif "6" in pins_ci and "7" in pins_ci and "5" not in pins_ci:
+                vp_n, vm_n = pins_ci.get("7"), pins_ci.get("4")
+            else:
+                vp_n, vm_n = pins_ci.get("8"), pins_ci.get("4")
+            vp, vm = _net_v(vp_n), _net_v(vm_n)
+            if vp is not None and vm is not None:
+                span = vp - vm
+                for pfx, lo_v, hi_v in _OPAMP_LIMITS:
+                    if pfx in ident:
+                        if span > hi_v + 0.1:
+                            errs.append(f"{ref} ({spec.get('part') or pinfo.get('mpn')}): supply span {span:.1f}V exceeds max {hi_v:.1f}V")
+                        if span < lo_v - 0.1:
+                            errs.append(f"{ref} ({spec.get('part') or pinfo.get('mpn')}): supply span {span:.1f}V below min {lo_v:.1f}V")
+                        break
+                sup_txt = str(params.get("Voltage - Supply Span (Max)") or params.get("Voltage - Supply, Single/Dual (±)") or "")
+                if sup_txt:
+                    vs = [float(m.group(1)) for m in re.finditer(r"(\d+(?:\.\d+)?)\s*V", sup_txt, re.I)]
+                    if vs:
+                        max_sup = max(vs) * (2.0 if "±" in sup_txt and max(vs) <= 24.0 else 1.0)
+                        if span > max_sup + 0.1:
+                            errs.append(f"{ref} ({pinfo.get('mpn')}): supply span {span:.1f}V exceeds DigiKey max {max_sup:.1f}V ({sup_txt})")
+
+        elif t == "ldo":
+            want_p = str(spec.get("part") or "").upper()
+            is_fixed = bool(re.search(r"[-_ ]?(1\.8|2\.5|3\.3|5\.0|5|9|12|15)(?:V|\b)", want_p)) and "ADJ" not in want_p
+            vout = _ldo_vout(want_p)
+            if is_fixed and "adjustable" in str(params.get("Output Configuration") or "").lower():
+                errs.append(f"{ref} ({pinfo.get('mpn')}): DigiKey Output Configuration is Adjustable, expected fixed {want_p}")
+            if is_fixed and (dk_vo := str(params.get("Voltage - Output (Min/Fixed)") or "")):
+                if m := re.search(r"(\d+(?:\.\d+)?)\s*V", dk_vo, re.I):
+                    got_v = float(m.group(1))
+                    if abs(got_v - vout) / max(vout, 0.1) > 0.06:
+                        errs.append(f"{ref} ({pinfo.get('mpn')}): DigiKey fixed output {got_v}V != expected {vout}V")
+            in_net = _pin(pins_ci, "in", "vin")
+            if not in_net:
+                if "1117" in ident:
+                    in_net = pins_ci.get("3")
+                elif re.search(r"79\d\d|79L", ident):
+                    in_net = pins_ci.get("2")
+                else:
+                    in_net = pins_ci.get("1")
+            vin = _net_v(in_net)
+            if vin is not None:
+                vin_abs = abs(vin)
+                for pfx, max_vin, dropout in _LDO_LIMITS:
+                    if pfx in ident:
+                        if vin_abs > max_vin + 0.1:
+                            errs.append(f"{ref} ({spec.get('part') or pinfo.get('mpn')}): Vin {vin_abs:.1f}V exceeds max {max_vin:.1f}V")
+                        if vin_abs < vout + dropout - 0.1:
+                            errs.append(f"{ref} ({spec.get('part') or pinfo.get('mpn')}): Vin {vin_abs:.1f}V below Vout+dropout ({vout + dropout:.1f}V)")
+                        break
+                if dk_vin := str(params.get("Voltage - Input (Max)") or ""):
+                    if m := re.search(r"(\d+(?:\.\d+)?)\s*V", dk_vin, re.I):
+                        if vin_abs > float(m.group(1)) + 0.1:
+                            errs.append(f"{ref} ({pinfo.get('mpn')}): Vin {vin_abs:.1f}V exceeds DigiKey max {m.group(1)}V")
+    return errs
 
 
 def main(argv: list[str] | None = None) -> int:
