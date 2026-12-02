@@ -39,3 +39,5 @@ python3 watch.py /path/to/bench_root --port 8001     # live zero-stale truth das
 - **PCBWay & `ngspice-42`:**
   - Gerbers (`--use-drill-file-origin`), drill (`--drill-origin plot`), and SMT CPL (`--use-drill-file-origin --smd-only --exclude-fp-th`) share one origin; BOM uses comma-separated designators.
   - `ngspice` uses a non-loading `Bclamp` op-amp subcircuit and runs DC bias + AC `20 Hz - 20 kHz` sweeps in `0.01s - 0.05s`.
+  - Bourns `PTV09A-1/4/5/6` maps to `Potentiometer_Bourns_PTV09A-1_Single_Vertical` and `PTV09A-2/3/7/8` maps to `Potentiometer_Bourns_PTV09A-2_Single_Horizontal` (verified against Bourns `ptv09.pdf`); Alpha `RD901F-40` is vertical and `RD901F-20` is horizontal.
+  - Mouser descriptions use shorthand (`470R`, `10K`, `500K`), omit units on some parts, and match `16V` against `160V`; passive/pot filters fail closed and bound `cap_elec` over-voltage.

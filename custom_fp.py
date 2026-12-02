@@ -383,8 +383,7 @@ def hydrate_custom_parts(project_dir: pathlib.Path) -> dict:
             for pin in (cparts.get(r, {}).get("pins") or {}):
                 if pin not in pins:
                     pins.append(pin)
-        ds_name = str(info.get("datasheet") or "")
-        ds = project_dir / "datasheets" / ds_name if ds_name else None
+        ds = kicad_lib.resolve_datasheet_path(project_dir, info.get("datasheet"))
         if (not ds or not ds.is_file()) and info.get("datasheet_url"):
             dl = parts.try_download_pdf(info["datasheet_url"], project_dir / "datasheets", mpn)
             if dl:

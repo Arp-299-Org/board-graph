@@ -177,7 +177,7 @@ def format_doer_contract() -> str:
         "   - Use exact datasheet numeric pin numbers for all ICs, LDOs, DACs, and optocouplers (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+; LM1117 SOT-223: 1=GND/ADJ, 2=OUT, 3=IN; 78xx: 1=IN, 2=GND, 3=OUT; 79xx: 1=GND, 2=IN, 3=OUT). NEVER use IN/OUT/GND on LDOs.\n"
         '   - For API 500-series modules, use type `"card_edge_500"` with pins `"1"`..`"15"` (VPR Alliance: 1=CHASSIS_GND, 2=OUT+, 4=OUT-, 5=AUDIO_GND, 8=IN-, 10=IN+, 12=+16V, 13=PWR_GND, 14=-16V, 15=+48V).\n'
         "   - For Daisy Seed (2x 1x20) or Teensy 4.1 (2x 1x24) carrier headers, use two 1-row 2.54mm THT headers (`pcb.py` locks them as a 15.24mm carrier pair).\n"
-        f'   - Optional `"board"`: `{{"holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}` (omit `width_mm`/`height_mm` so `pcb.py` auto-sizes to real footprint courtyards; only set them if `docs/PRODUCT_TRUTH.md` mandates exact mm enclosure dimensions).\n'
+        f'   - Optional `"board"`: `{{"holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}` (omit `width_mm`/`height_mm` so `pcb.py` auto-sizes to real footprint courtyards; set them when `docs/PRODUCT_TRUTH.md` mandates an enclosure or exact mm dimensions, e.g. 1590B max 52x95mm, 1590BB max 85x110mm, API 500 max 114x150mm).\n'
     )
 
 
@@ -195,6 +195,14 @@ def select_pcb(project_dir: pathlib.Path) -> pathlib.Path:
     raise RuntimeError(f"ambiguous .kicad_pcb files in {board_dir}: {[p.name for p in pcbs]}")
 
 
+def resolve_datasheet_path(project_dir: pathlib.Path, ds_name: str | None) -> pathlib.Path | None:
+    raw = str(ds_name or "").strip()
+    if not raw:
+        return None
+    name = pathlib.Path(raw).name
+    return (project_dir / "datasheets" / name) if name else None
+
+
 def is_buildable(part: dict, project_dir: pathlib.Path | None = None) -> tuple[bool, str]:
     """Single source of truth for whether a sourced part can be built onto a PCB."""
     sup = str(part.get("supplier") or "").lower()
@@ -210,8 +218,8 @@ def is_buildable(part: dict, project_dir: pathlib.Path | None = None) -> tuple[b
     if ds_name:
         if project_dir is None:
             return True, "custom_pdf"
-        ds_path = project_dir / "datasheets" / ds_name
-        if ds_path.is_file():
+        ds_path = resolve_datasheet_path(project_dir, ds_name)
+        if ds_path and ds_path.is_file():
             try:
                 if ds_path.read_bytes()[:5] == b"%PDF-":
                     return True, "custom_pdf"
@@ -516,8 +524,12 @@ def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | Non
         d = _mm_val(str(params.get("Diameter") or params.get("Size / Dimension") or ""))
         p = _mm_val(str(params.get("Lead Spacing") or ""))
         if not d:
-            if m_dx := re.search(r"(\d+(?:\.\d+)?)\s*(?:mm)?\s*[xX\u00d7]\s*(\d+(?:\.\d+)?)\s*(?:mm)?", f"{params.get('Size / Dimension', '')} {desc}"):
-                d = float(m_dx.group(1))
+            dx_src = f"{params.get('Size / Dimension', '')} {desc} {part.get('mpn', '')}"
+            for m_dx in re.finditer(r"(?<![0-9.xX\u00d7])(\d+(?:\.\d+)?)\s*(?:mm)?\s*[xX\u00d7]\s*(\d+(?:\.\d+)?)(?:\s*mm)?(?![0-9.xX\u00d7])", dx_src):
+                cand_d = round(float(m_dx.group(1)), 1)
+                if cand_d in _IEC_RADIAL_PITCH:
+                    d = cand_d
+                    break
         if d and not p:
             p = _IEC_RADIAL_PITCH.get(round(d, 1))
         if d and p:
@@ -583,8 +595,19 @@ def find_footprint(part: dict, cspec: dict | None, idx: KiCadIndex) -> str | Non
                 if ref in idx.fps:
                     return ref
 
-    # 6. Stock electromechanical libraries (exact MPN token first, then clean series prefix)
+    # 5b. Verified stock potentiometer orientation mapping (Bourns PTV09A, Alpha RD901F)
     mpn = str(part.get("mpn") or "").strip()
+    mpn_u = mpn.upper()
+    if m_ptv := re.match(r"^PTV09A-([1-8])", mpn_u):
+        ref = "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical" if m_ptv.group(1) in "1456" else "Potentiometer_THT:Potentiometer_Bourns_PTV09A-2_Single_Horizontal"
+        return ref if ref in idx.fps else None
+    if mpn_u.startswith("RD901F-"):
+        if mpn_u.startswith("RD901F-40"):
+            ref = "Potentiometer_THT:Potentiometer_Alpha_RD901F-40-00D_Single_Vertical"
+            return ref if ref in idx.fps else None
+        return None
+
+    # 6. Stock electromechanical libraries (exact MPN token first, then clean series prefix)
     tokens = [mpn] if len(mpn) >= 5 else []
     base = mpn.split("-", 1)[0]
     if len(base) >= 6 and base != mpn:

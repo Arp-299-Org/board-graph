@@ -418,17 +418,81 @@ def _norm_c(val: str) -> str:
     return f"{n:g}{'u' if u in ('µ', 'μ') else u}F"
 
 
+_R_UNIT_SCALE = {"m": 1e-3, "r": 1.0, "R": 1.0, "k": 1e3, "K": 1e3, "M": 1e6}
+
+
+def _extract_r_vals(desc: str, mpn: str = "", *, is_pot: bool = False) -> list[float]:
+    vals: list[float] = []
+    for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:,\d+)*(?:\.\d+)?)\s*([rRkKmM])?\s*(?:[Oo][Hh][Mm][Ss]?|\u03a9)\b", desc):
+        vals.append(float(m.group(1).replace(",", "")) * _R_UNIT_SCALE.get(m.group(2) or "", 1.0))
+    for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+)([rRkKmM])(\d+)(?![A-Za-z0-9.])", desc):
+        vals.append(float(f"{m.group(1)}.{m.group(3)}") * _R_UNIT_SCALE.get(m.group(2), 1.0))
+    for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)(R|r|K|k|M)(?![A-Za-z0-9.])", desc):
+        vals.append(float(m.group(1)) * _R_UNIT_SCALE[m.group(2)])
+    if is_pot and mpn:
+        for m in re.finditer(r"-[ABC](\d{3})(?:[^0-9]|$)", mpn.upper()):
+            d = m.group(1)
+            if int(d[2]) <= 7:
+                vals.append(float(int(d[:2]) * (10 ** int(d[2]))))
+        for m in re.finditer(r"(?:-[ABC]|[ABC]R)(\d+(?:\.\d+)?)(K|M)(?![A-Za-z0-9])", mpn.upper()):
+            vals.append(float(m.group(1)) * _R_UNIT_SCALE[m.group(2)])
+    return vals
+
+
+def _extract_c_vals(desc: str) -> list[float]:
+    vals: list[float] = []
+    for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:,\d+)*(?:\.\d+)?)\s*(p|n|u|\u00b5|\u03bc)\s*F\b", desc, re.I):
+        if (nv := _num_val(f"{m.group(1)}{m.group(2)}")) is not None:
+            vals.append(nv)
+    return vals
+
+
+def _extract_v_vals(desc: str) -> list[float]:
+    return [float(m.group(1)) for m in re.finditer(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*V(?:DC|OLTS?)?\b", desc, re.I)]
+
+
+def _extract_pot_taper(mpn: str, desc: str) -> str | None:
+    if m := re.search(r"(?:-(A|B|C)|([ABC])R)(?:\d{3}|\d+(?:\.\d+)?[KM])(?![A-Za-z0-9])", mpn.upper()):
+        return m.group(1) or m.group(2)
+    dl = desc.lower()
+    if any(w in dl for w in ("reverse audio", "anti-log", "antilog")):
+        return "C"
+    if any(w in dl for w in ("audio", "log")):
+        return "A"
+    if "linear" in dl:
+        return "B"
+    return None
+
+
 def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
     params = row.get("parameters") or {}
     desc = str(row.get("description") or "")
     pkg = str(row.get("package") or "")
+    mpn = str(row.get("mpn") or "")
+    mpn_u = mpn.upper()
     t = str((cspec or {}).get("type") or "").lower()
+    desc_l = f"{row.get('mounting', '')} {desc}".lower()
 
     if spec.get("single_led"):
         color = str(params.get("Color") or "")
         txt = f"{params.get('Configuration', '')} {pkg} {desc}".lower()
         if "," in color or any(k in txt for k in ("3 lead", "4 lead", "tri-lead", "bi-color", "bicolor", "rgb", "common cathode", "common anode", "independent")):
             return False
+
+    if t == "resistor" and any(k in desc_l for k in ("thermistor", "ntc", "ptc", "varistor", "array", "network", "potentiometer", "trimmer")):
+        return False
+
+    if t == "pot":
+        if any(k in desc_l for k in ("dual gang", "dual-gang", "double", "stereo", "slide", "trimmer", "trimpot", "multiturn", "multi-turn", "solder lug", "3600 degree", "precision")):
+            return False
+        want_horiz = str((cspec or {}).get("orientation") or "").lower() == "horizontal" or "horizontal" in str((cspec or {}).get("mount") or "").lower()
+        if not want_horiz and (re.match(r"^PTV09A-[2378]", mpn_u) or mpn_u.startswith(("RV09AF-20", "RD901F-20", "P092")) or any(w in desc_l for w in ("right angle", "horizontal"))):
+            return False
+        if cspec and cspec.get("taper"):
+            want_t = "A" if any(w in str(cspec["taper"]).lower() for w in ("log", "audio")) else "B"
+            got_t = _extract_pot_taper(mpn, desc)
+            if got_t and got_t != want_t:
+                return False
 
     if cspec and cspec.get("pkg"):
         want_pkg = _extract_pkg(str(cspec["pkg"])) or str(cspec["pkg"]).upper()
@@ -455,20 +519,26 @@ def _ok_candidate(row: dict, spec: dict, cspec: dict | None = None) -> bool:
             return False
 
     if row.get("supplier") == "Mouser" and cspec:
-        if t == "cap_elec" and str(cspec.get("mount") or "tht").lower() != "axial" and "axial" in desc.lower():
-            return False
-        if t == "cap_film" and "film" not in f"{row.get('mounting', '')} {desc}".lower():
+        if t == "cap_elec":
+            mnt = str(cspec.get("mount") or "tht").lower()
+            if mnt != "axial" and "axial" in desc_l:
+                return False
+            if mnt != "smt" and any(w in desc_l for w in ("mlcc", "ceramic", "tantalum", "film", "smd", "surface mount")):
+                return False
+        if t == "cap_film" and "film" not in desc_l:
             return False
         if t in ("cap_cer", "cap_elec", "cap_film") and cspec.get("v"):
-            vs = [float(m.group(1)) for m in re.finditer(r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*V(?:DC|OLTS?)?\b", desc, re.I)]
-            if vs and max(vs) < float(cspec["v"]):
+            vs = _extract_v_vals(desc)
+            want_v = float(cspec["v"])
+            if not vs or max(vs) < want_v:
                 return False
-        if t in ("resistor", "cap_cer", "cap_elec", "cap_film") and cspec.get("value"):
-            want_v = _num_val(_norm_r(cspec["value"]) if t == "resistor" else _norm_c(cspec["value"]))
+            if t == "cap_elec" and want_v <= 50.0 and min(vs) > max(want_v * 4.0, 63.0):
+                return False
+        if t in ("resistor", "pot", "cap_cer", "cap_elec", "cap_film") and cspec.get("value"):
+            want_v = _num_val(_norm_r(cspec["value"]) if t in ("resistor", "pot") else _norm_c(cspec["value"]))
             if want_v is not None and want_v > 0:
-                unit_pat = r"(\d+(?:\.\d+)?)\s*(k|M|m)?\s*(?:ohms?|\u03a9)\b" if t == "resistor" else r"(\d+(?:\.\d+)?)\s*(p|n|u|\u00b5|\u03bc)?\s*F\b"
-                found = [nv for m in re.finditer(unit_pat, desc, re.I) if (nv := _num_val(f"{m.group(1)}{m.group(2) or ''}")) is not None]
-                if found and not any(abs(v - want_v) / want_v <= 0.02 for v in found):
+                found = _extract_r_vals(desc, mpn, is_pot=(t == "pot")) if t in ("resistor", "pot") else _extract_c_vals(desc)
+                if not found or not any(abs(v - want_v) / want_v <= 0.02 for v in found):
                     return False
         if t == "ldo" and cspec.get("part"):
             want_p = str(cspec["part"]).upper()
@@ -522,7 +592,15 @@ def resolve_specs(project_dir: pathlib.Path, specs: list[dict], *, supplier: str
             h, r = x
             u = str(r.get("datasheet_url") or "")
             non_mouser_url = bool(u) and "www.mouser.com/" not in u.lower()
-            return (h["tier"], not bool(h.get("hydration_error")), non_mouser_url, bool(u), r["stock"], -r["unit_price_usd"])
+            v_pref = 0.0
+            if cspec and cspec.get("v") and str(cspec.get("type") or "").lower() in ("cap_cer", "cap_elec", "cap_film"):
+                wv = float(cspec["v"])
+                v_pref = -min((v - wv for v in _extract_v_vals(str(r.get("description") or "")) if v >= wv), default=0.0)
+            tol_ok = False
+            if cspec and str(cspec.get("type") or "").lower() == "resistor":
+                want_tol = str(cspec.get("tol") or "1%")
+                tol_ok = bool(re.search(rf"(?<!\d){re.escape(want_tol)}", str(r.get("description") or "")))
+            return (h["tier"], not bool(h.get("hydration_error")), v_pref, tol_ok, non_mouser_url, bool(u), r["stock"], -r["unit_price_usd"])
         scored.sort(key=_rank, reverse=True)
         hyd, pick = scored[0]
         t = str((cspec or {}).get("type") or "").lower()
@@ -638,11 +716,13 @@ def spec_to_mouser(spec: dict) -> dict:
     if t == "cap_cer":
         return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 25)}V {spec.get('dielectric', 'X7R')} {pkg} MLCC"}
     if t == "cap_elec":
-        return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 25)}V radial electrolytic capacitor"}
+        q_v = max(int(float(spec.get("v", 25))), 25)
+        return {"q": f"{_norm_c(spec['value'])} {q_v}V radial electrolytic capacitor"}
     if t == "cap_film":
         return {"q": f"{_norm_c(spec['value'])} {spec.get('v', 50)}V 5mm film capacitor"}
     if t == "pot":
-        return {"q": f"Bourns PTV09A {spec['value']} {'audio' if 'log' in str(spec.get('taper', '')).lower() else 'linear'}"}
+        is_log = any(w in str(spec.get("taper") or "").lower() for w in ("log", "audio"))
+        return {"q": f"{spec.get('size', '9mm')} {spec['value']} {'audio' if is_log else 'linear'} potentiometer", "pn_prefix": "PTV09A-4"}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "").strip()
         q = {"q": f"{part} {spec.get('pkg', '')}".strip()}

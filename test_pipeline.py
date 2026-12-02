@@ -1010,6 +1010,48 @@ class SimplePipelineTests(unittest.TestCase):
         dot_txt = (self.proj / "board" / "local.pretty" / "DOT-TEST.kicad_mod").read_text(encoding="utf-8")
         self.assertIn("(fp_circle (center -5.250 0.000)", dot_txt)  # inside cx0=-5.500!
 
+        # 6. Fail-closed passive/pot value, taper, orientation, cap_elec over-voltage, and datasheet path normalization
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "WR08X4700FTL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 470R 1% Lead Free"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "NO_VAL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 1%"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "NTCS0805E3474FXT", "package": "0805", "assembly": "smt", "description": "NTC Thermistors 470Kohms 1% SMD"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "WR08X474 JTL", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD 0805 470K 5% Lead Free"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "560112120009", "package": "0805", "assembly": "smt", "description": "Thick Film Resistors - SMD WRIS-RSKS 470 kOhms 1 % 0.25 W 0805"}, {}, {"type": "resistor", "value": "470k", "pkg": "0805"}))
+
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "PTV09A-2020S-A103", "package": "", "assembly": "tht", "description": "Potentiometers 10K 20% 9MM CARBON POT"}, {}, {"type": "pot", "value": "500k", "taper": "log"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "PTV09A-4020U-B104", "package": "", "assembly": "tht", "description": "Potentiometers 100K 20% 9MM CARBON POT"}, {}, {"type": "pot", "value": "100k", "taper": "log"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "PTV09A-4020U-B104", "package": "", "assembly": "tht", "description": "Potentiometers 100K 20% 9MM CARBON POT"}, {}, {"type": "pot", "value": "100k", "taper": "linear"}))
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "RV09AF-40-30K-C100K", "package": "", "assembly": "tht", "description": "Potentiometers Audio 9mm 100K ohm 30mm Shaft"}, {}, {"type": "pot", "value": "100k", "taper": "log"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "P0915N-QC15AR500K", "package": "", "assembly": "tht", "description": "Potentiometers 1/40W 500K Ohms 20% 9mm ROTARY POT"}, {}, {"type": "pot", "value": "500k", "taper": "log"}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "RV09AF-40-20K-A500K", "package": "", "assembly": "tht", "description": "Potentiometers Audio 9mm 500K"}, {}, {"type": "pot", "value": "500k", "taper": "log"}))
+
+        self.assertFalse(parts._ok_candidate({"supplier": "Mouser", "mpn": "UVZ2C101MHD1TO", "package": "", "assembly": "tht", "description": "Aluminum Electrolytic Capacitors - Radial Leaded 100uF 160V 105c 12.5x25"}, {}, {"type": "cap_elec", "value": "100uF", "v": 16}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "MAL203855101E3", "package": "", "assembly": "tht", "description": "Aluminum Electrolytic Capacitors - Radial Leaded 100uF 16V 5x11mm"}, {}, {"type": "cap_elec", "value": "100uF", "v": 16}))
+        self.assertTrue(parts._ok_candidate({"supplier": "Mouser", "mpn": "RGA101M1EBK-0611G", "package": "", "assembly": "tht", "description": "Aluminum Electrolytic Capacitors - Radial Leaded 25V 100uF 105C 6.3x11mm"}, {}, {"type": "cap_elec", "value": "100uF", "v": 16}))
+
+        fp_pot = self.proj / "_kicad_fp_pot"
+        for rel, body in (
+            ("Potentiometer_THT.pretty/Potentiometer_Bourns_PTV09A-1_Single_Vertical.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole) (pad "3" thru_hole)'),
+            ("Potentiometer_THT.pretty/Potentiometer_Bourns_PTV09A-2_Single_Horizontal.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole) (pad "3" thru_hole)'),
+            ("Potentiometer_THT.pretty/Potentiometer_Alpha_RD901F-40-00D_Single_Vertical.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole) (pad "3" thru_hole)'),
+            ("Capacitor_THT.pretty/CP_Radial_D5.0mm_P2.00mm.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole)'),
+            ("Capacitor_THT.pretty/CP_Radial_D6.3mm_P2.50mm.kicad_mod", '(pad "1" thru_hole) (pad "2" thru_hole)'),
+        ):
+            p = fp_pot / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        pidx = kicad_lib.KiCadIndex(fp_pot, None)
+        self.assertEqual(kicad_lib.find_footprint({"mpn": "PTV09A-4020U-B203", "assembly": "tht"}, {"type": "pot"}, pidx), "Potentiometer_THT:Potentiometer_Bourns_PTV09A-1_Single_Vertical")
+        self.assertEqual(kicad_lib.find_footprint({"mpn": "PTV09A-2020S-A103", "assembly": "tht"}, {"type": "pot"}, pidx), "Potentiometer_THT:Potentiometer_Bourns_PTV09A-2_Single_Horizontal")
+        self.assertEqual(kicad_lib.find_footprint({"mpn": "RD901F-40-15R1-B100K-00DL1", "assembly": "tht"}, {"type": "pot"}, pidx), "Potentiometer_THT:Potentiometer_Alpha_RD901F-40-00D_Single_Vertical")
+        self.assertIsNone(kicad_lib.find_footprint({"mpn": "RD901F-20-15R1-B10K-00L1", "assembly": "tht"}, {"type": "pot"}, pidx))
+        self.assertEqual(kicad_lib.find_footprint({"mpn": "16NXA47MEFC5X11", "assembly": "tht", "description": "16V 47uF 20% L/S=2mm"}, {"type": "cap_elec"}, pidx), "Capacitor_THT:CP_Radial_D5.0mm_P2.00mm")
+        self.assertIsNone(kicad_lib.find_footprint({"mpn": "MAL218697502E3", "assembly": "tht", "description": "100uF 16V 6.3x6.3x7.7"}, {"type": "cap_elec"}, pidx))
+
+        ds_dir = self.proj / "datasheets"
+        ds_dir.mkdir(exist_ok=True)
+        (ds_dir / "P09x.pdf").write_bytes(b"%PDF-1.4\nok")
+        self.assertTrue(kicad_lib.is_buildable({"supplier": "Mouser", "datasheet": "datasheets/P09x.pdf"}, self.proj)[0])
+
 
 if __name__ == "__main__":
     unittest.main()
