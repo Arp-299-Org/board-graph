@@ -97,19 +97,13 @@ def _ldo_pins(part_u: str, pins_ci: dict[str, str]) -> tuple[str | None, str | N
 
 
 def check_netlist(circuit: dict) -> list[str]:
-    pts = circuit.get("parts") or {}
-    if not pts:
-        return ["circuit.json has no parts"]
+    if schema_errs := kicad_lib.validate_circuit_schema(circuit):
+        return schema_errs
+    pts = circuit["parts"]
     errs, net_pins = [], {}
     for ref, spec in pts.items():
-        t = str(spec.get("type") or "").lower()
-        pins = spec.get("pins")
-        if not t or not isinstance(pins, dict) or not pins:
-            errs.append(f"{ref}: missing type or pins")
-            continue
-        if t not in kicad_lib.PART_TYPES:
-            errs.append(f"{ref}: unknown part type {t!r}")
-            continue
+        t = str(spec["type"]).lower()
+        pins = spec["pins"]
         if t in ("diode", "led"):
             allowed = {"a", "k", "anode", "cathode"}
             if any(str(k).strip() in ("1", "2") for k in pins) or not all(str(k).strip().lower() in allowed for k in pins):
@@ -123,50 +117,23 @@ def check_netlist(circuit: dict) -> list[str]:
         if t in _TWO_PIN_TYPES and len(pins) != 2:
             errs.append(f"{ref}: {t} requires exactly 2 pins (got {len(pins)})")
         for pin, net in pins.items():
-            ns = str(net).strip()
-            if not ns:
-                errs.append(f"{ref}.{pin}: empty net name")
-                continue
-            net_pins.setdefault(ns, []).append((ref, t))
+            net_pins.setdefault(net.strip(), []).append((ref, t))
     sim = circuit.get("sim") or {}
     if sim and not any(kicad_lib.is_gnd(n) for n in net_pins):
         errs.append("no GND net in circuit.json")
-    sim_nets = {str(s["net"]) for s in (sim.get("supplies") or []) if "net" in s} | {str(l["net"]) for l in (sim.get("loads") or []) if "net" in l}
+    sim_nets = {s["net"].strip() for s in (sim.get("supplies") or [])} | {ld["net"].strip() for ld in (sim.get("loads") or [])}
     inp_cfg = sim.get("input") or {}
     if inp_cfg.get("net"):
-        sim_nets.add(str(inp_cfg["net"]))
-        if float(inp_cfg.get("ac", 1.0)) <= 0:
-            errs.append("sim.input.ac must be > 0")
+        sim_nets.add(inp_cfg["net"].strip())
     for net, conns in net_pins.items():
         if len(conns) == 1 and not net.upper().startswith("NC") and net not in sim_nets and conns[0][1] not in PORT_TYPES:
             errs.append(f"floating single-pin net {net!r} on {conns[0][0]}")
     for idx, chk in enumerate(sim.get("checks") or []):
-        if not isinstance(chk, dict):
-            errs.append(f"sim check[{idx}] must be a dict")
-            continue
-        if "dc" in chk:
-            cnet = str(chk["dc"])
-            if cnet not in net_pins:
-                errs.append(f"sim check[{idx}] references unknown net {cnet!r}")
-        elif "ac_db" in chk:
-            cnet = str(chk["ac_db"])
-            if cnet not in net_pins:
-                errs.append(f"sim check[{idx}] references unknown net {cnet!r}")
-            if not inp_cfg.get("net"):
-                errs.append(f"sim check[{idx}] (ac_db) requires sim.input.net")
-            fl, fh = float(chk.get("f_low", 20)), float(chk.get("f_high", 20000))
-            if fl <= 0 or fl > fh:
-                errs.append(f"sim check[{idx}] invalid frequency range [{fl}, {fh}]")
-        elif "tran_vpp" in chk:
-            cnet = str(chk["tran_vpp"])
-            if cnet not in net_pins:
-                errs.append(f"sim check[{idx}] references unknown net {cnet!r}")
-            if not inp_cfg.get("net"):
-                errs.append(f"sim check[{idx}] (tran_vpp) requires sim.input.net")
-            if float(chk.get("amp", 0.2)) <= 0 or float(chk.get("freq", 1000)) <= 0:
-                errs.append(f"sim check[{idx}] tran_vpp amp and freq must be > 0")
-        else:
-            errs.append(f"sim check[{idx}] has unknown check type {sorted(chk.keys())} (expected dc, ac_db, or tran_vpp)")
+        cnet = str(chk.get("dc") or chk.get("ac_db") or chk.get("tran_vpp") or "")
+        if cnet and cnet not in net_pins:
+            errs.append(f"sim check[{idx}] references unknown net {cnet!r}")
+        if ("ac_db" in chk or "tran_vpp" in chk) and not inp_cfg.get("net"):
+            errs.append(f"sim check[{idx}] requires sim.input.net")
     gnd_names = sorted({n for n in net_pins if kicad_lib.is_gnd(n)})
     if len(gnd_names) > 1:
         gset = set(gnd_names)

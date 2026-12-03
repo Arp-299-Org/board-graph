@@ -1217,6 +1217,25 @@ class SimplePipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             custom_fp.write_custom_footprint(self.proj, "NO-H", {"body": {"xmin": -1, "ymin": -1, "xmax": 1, "ymax": 1}, "pads": [{"num": "1", "x": 0, "y": 0, "smd": True, "w": 1, "h": 1}], "pin_map": {"1": "1"}}, update_parts_json=False)
 
+        # 5. Single-source circuit.json schema validation + DigiKey package canonicalization
+        bad_schema = {
+            "parts": {"C1": {"type": "cap_elec", "value": "100uF", "v": "25V", "pins": {"+": "V9", "-": "GND"}}},
+            "sim": {"supplies": {"V9": 9.0}, "loads": {"V9": 100000}},
+        }
+        s_errs = kicad_lib.validate_circuit_schema(bad_schema)
+        self.assertTrue(any("v must be a positive number" in e for e in s_errs), s_errs)
+        self.assertTrue(any("sim.supplies must be a list" in e for e in s_errs), s_errs)
+        self.assertTrue(any("sim.loads must be a list" in e for e in s_errs), s_errs)
+        (self.proj / "circuit.json").write_text(json.dumps(bad_schema), encoding="utf-8")
+        b_rep = sim.build_design(self.proj, use_sim=True, resolve_parts=True)
+        self.assertFalse(b_rep["ok"])
+        self.assertEqual(b_rep["det_parts_sec"], 0.0)  # failed fast before any API call
+        contract = kicad_lib.format_doer_contract(include_sim=True)
+        self.assertIn("bare JSON numbers", contract)
+        self.assertIn('"supplies": [{"net":', contract)
+        self.assertEqual(parts.spec_to_digikey({"type": "opamp", "part": "TL072", "pkg": "SOIC-8"})["q"], "TL072 8-SOIC")
+        self.assertEqual(parts.spec_to_digikey({"type": "diode", "part": "SS14", "pkg": "DO-214AC"})["q"], "SS14 SMA")
+
 
 if __name__ == "__main__":
     unittest.main()

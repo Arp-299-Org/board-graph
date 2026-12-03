@@ -771,7 +771,9 @@ def spec_to_digikey(spec: dict) -> dict:
         return {"cat": "pot", "q": f"{spec.get('size', '9mm')} {spec['value']}", "params": {"Taper": taper, "Mounting Type": "Through Hole"}}
     if t in ("opamp", "ldo", "dac", "opto", "diode", "ic"):
         part = str(spec.get("part") or "")
-        return {"cat": t if t in CATS else None, "q": f"{part} {spec.get('pkg', '')}".strip(), "min_stock": 1}
+        raw_pkg = str(spec.get("pkg") or "").strip()
+        dk_pkg = (_extract_pkg(raw_pkg) or raw_pkg) if raw_pkg else ""
+        return {"cat": t if t in CATS else None, "q": f"{part} {dk_pkg}".strip(), "min_stock": 1}
     if t == "led":
         return {"cat": "led", "q": f"{spec.get('color', 'red')} {spec.get('pkg', '0805' if mnt == 'smt' else '3mm')}", "params": {"Mounting Type": mnt_dk}, "single_led": True}
     if t == "ferrite":

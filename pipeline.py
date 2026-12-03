@@ -36,7 +36,7 @@ def _git_rev() -> str:
         if r.returncode != 0:
             return "unknown"
         rev = r.stdout.strip() or "unknown"
-        st = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain"], capture_output=True, text=True, timeout=5)
+        st = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain", "-uno"], capture_output=True, text=True, timeout=5)
         return f"{rev}-dirty" if (st.returncode == 0 and st.stdout.strip()) else rev
     except Exception:
         return "unknown"
@@ -234,19 +234,12 @@ def do_design(
             raise RuntimeError(f"DOER exited {rc}: {reply[-200:].strip()}")
         return
 
-    sim_hint = (
-        'For analog audio circuits, include a `"sim"` block with `"supplies"`, `"input"`, `"loads"`, and `"checks"` '
-        '(e.g. DC bias `{"dc": "VREF", "min": 4.2, "max": 4.8}`, AC passband `{"ac_db": "OUT", "f_low": 20, "f_high": 20000, "min_db": -2.0, "max_db": 2.0}`, '
-        'and for nonlinear/clipping stages a transient swing check `{"tran_vpp": "OUT", "amp": 0.2, "freq": 1000, "min_vpp": 0.3, "max_vpp": 2.0}`).\n'
-        if use_sim else ""
-    )
     prompt = (
         f"Design the circuit in {draft}.\n"
         "Read docs/PRODUCT_TRUTH.md (read-only; do NOT modify it) and board/DECISIONS.md if present.\n"
         f"Write `{draft / 'circuit.json'}` in pure electrical-engineering terms (no supplier SKUs, no KiCad syntax):\n"
         '- `"parts"`: map of ref (`U1`, `R1`, `C1`, `RV1`, `J1`, ...) -> `{"type": ..., "pins": {...}, ...}`.\n'
-        f"{kicad_lib.format_doer_contract()}"
-        f"{sim_hint}"
+        f"{kicad_lib.format_doer_contract(include_sim=use_sim)}"
         "Stop immediately once `circuit.json` is written. Python runs electrical simulation, part sourcing, and rating verification automatically and will return any exact errors. Do not run shell or git commands."
     )
     rc, reply = session.say(prompt)

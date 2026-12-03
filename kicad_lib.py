@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -79,9 +80,9 @@ _PIN_ALIASES: dict[str, dict[str, str]] = {
 }
 PART_TYPES: dict[str, dict] = {
     "resistor":   {"fields": "value, tol, pkg", "needs_value": True, "two_pin": True},
-    "cap_cer":    {"fields": "value, v, dielectric, pkg", "needs_value": True, "two_pin": True},
-    "cap_elec":   {"fields": "value, v, mount", "needs_value": True, "two_pin": True},
-    "cap_film":   {"fields": "value, v", "needs_value": True, "two_pin": True},
+    "cap_cer":    {"fields": "value, v: number (volts), dielectric, pkg", "needs_value": True, "two_pin": True},
+    "cap_elec":   {"fields": "value, v: number (volts), mount", "needs_value": True, "two_pin": True},
+    "cap_film":   {"fields": "value, v: number (volts)", "needs_value": True, "two_pin": True},
     "pot":        {"fields": "value, taper: linear|log, size", "edge": "bottom", "needs_value": True, "allow_custom_pdf": True},
     "opamp":      {"fields": "part, pkg", "active": True, "active_ic": True},
     "ldo":        {"fields": "part, pkg", "active": True, "active_ic": True},
@@ -101,7 +102,7 @@ PART_TYPES: dict[str, dict] = {
     "tactile":    {"fields": "mount", "port": True, "allow_custom_pdf": True},
     "footswitch": {"fields": "", "active": True, "port": True, "allow_custom_pdf": True},
     "encoder":    {"fields": "part", "edge": "bottom", "port": True, "allow_custom_pdf": True},
-    "header":     {"fields": "positions, rows, mount", "active": True, "port": True},
+    "header":     {"fields": "positions: int, rows: int, mount", "active": True, "port": True},
     "module":     {"fields": "part, role", "port": True},
     "card_edge_500": {"fields": "", "edge": "right", "connector": True, "port": True},
 }
@@ -166,18 +167,131 @@ def dump_sexp(node, indent: int = 0) -> str:
     return "\n".join(lines)
 
 
-def format_doer_contract() -> str:
-    """Render canonical part types, pin aliases, and board options directly from code constants."""
+def _is_num(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _is_int(x: object) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def validate_circuit_schema(circuit: object) -> list[str]:
+    """Single-source upfront schema validator for circuit.json (runs at 0.00s before sourcing or SPICE)."""
+    if not isinstance(circuit, dict):
+        return ["circuit.json root must be a JSON object"]
+    pts = circuit.get("parts")
+    if not isinstance(pts, dict) or not pts:
+        return ["circuit.json has no parts"]
+    errs: list[str] = []
+    for ref, spec in pts.items():
+        if not isinstance(spec, dict):
+            errs.append(f"{ref}: part spec must be an object")
+            continue
+        t = str(spec.get("type") or "").lower()
+        pins = spec.get("pins")
+        if not t or not isinstance(pins, dict) or not pins:
+            errs.append(f"{ref}: missing type or pins")
+            continue
+        if t not in PART_TYPES:
+            errs.append(f"{ref}: unknown part type {t!r}")
+            continue
+        if "v" in spec and spec["v"] is not None:
+            if not _is_num(spec["v"]) or spec["v"] <= 0:
+                errs.append(f"{ref}: v must be a positive number in volts (e.g. 25), got {spec['v']!r}")
+        if t == "header":
+            if "positions" in spec and spec["positions"] is not None and (not _is_int(spec["positions"]) or spec["positions"] <= 0):
+                errs.append(f"{ref}: header positions must be a positive integer, got {spec['positions']!r}")
+            if "rows" in spec and spec["rows"] is not None and (not _is_int(spec["rows"]) or spec["rows"] <= 0):
+                errs.append(f"{ref}: header rows must be a positive integer, got {spec['rows']!r}")
+        for pin, net in pins.items():
+            if not isinstance(net, str) or not net.strip():
+                errs.append(f"{ref}.{pin}: net name must be a non-empty string")
+    if "board" in circuit and circuit["board"] is not None:
+        brd = circuit["board"]
+        if not isinstance(brd, dict):
+            errs.append("board must be an object")
+        else:
+            for dim in ("width_mm", "height_mm", "max_width_mm", "max_height_mm"):
+                if dim in brd and brd[dim] is not None and (not _is_num(brd[dim]) or brd[dim] <= 0):
+                    errs.append(f"board.{dim} must be a positive number, got {brd[dim]!r}")
+    if "sim" in circuit and circuit["sim"] is not None:
+        sim = circuit["sim"]
+        if not isinstance(sim, dict):
+            errs.append("sim must be an object")
+            return errs
+        if "supplies" in sim and sim["supplies"] is not None:
+            sups = sim["supplies"]
+            if not isinstance(sups, list):
+                errs.append('sim.supplies must be a list of objects (e.g. [{"net": "V9_IN", "v": 9.0}])')
+            else:
+                for i, s in enumerate(sups):
+                    if not isinstance(s, dict) or not isinstance(s.get("net"), str) or not s["net"].strip() or not _is_num(s.get("v")):
+                        errs.append(f'sim.supplies[{i}] must be {{"net": "<name>", "v": <number>}}')
+        if "loads" in sim and sim["loads"] is not None:
+            lds = sim["loads"]
+            if not isinstance(lds, list):
+                errs.append('sim.loads must be a list of objects (e.g. [{"net": "OUT", "r": 100000}])')
+            else:
+                for i, ld in enumerate(lds):
+                    if not isinstance(ld, dict) or not isinstance(ld.get("net"), str) or not ld["net"].strip():
+                        errs.append(f'sim.loads[{i}] must be {{"net": "<name>", "r": <number_or_spice_str>}}')
+                    elif "r" in ld and ld["r"] is not None and not ((_is_num(ld["r"]) and ld["r"] > 0) or (isinstance(ld["r"], str) and ld["r"].strip())):
+                        errs.append(f"sim.loads[{i}].r must be a positive number or SPICE value string")
+        if "input" in sim and sim["input"] is not None:
+            inp = sim["input"]
+            if not isinstance(inp, dict) or not isinstance(inp.get("net"), str) or not inp["net"].strip():
+                errs.append('sim.input must be {"net": "<name>", "ac": 1.0, "src_r": 1000}')
+            else:
+                if "ac" in inp and inp["ac"] is not None and (not _is_num(inp["ac"]) or inp["ac"] <= 0):
+                    errs.append("sim.input.ac must be a positive number")
+                if "src_r" in inp and inp["src_r"] is not None and not ((_is_num(inp["src_r"]) and inp["src_r"] >= 0) or (isinstance(inp["src_r"], str) and inp["src_r"].strip())):
+                    errs.append("sim.input.src_r must be a non-negative number or SPICE value string")
+        if "checks" in sim and sim["checks"] is not None:
+            chks = sim["checks"]
+            if not isinstance(chks, list):
+                errs.append("sim.checks must be a list of check objects")
+            else:
+                for idx, chk in enumerate(chks):
+                    if not isinstance(chk, dict):
+                        errs.append(f"sim.checks[{idx}] must be an object")
+                        continue
+                    if "dc" in chk:
+                        if not isinstance(chk["dc"], str) or not chk["dc"].strip() or not _is_num(chk.get("min")) or not _is_num(chk.get("max")) or chk["min"] > chk["max"]:
+                            errs.append(f'sim.checks[{idx}] (dc) requires {{"dc": "<net>", "min": <num>, "max": <num>}} with min <= max')
+                    elif "ac_db" in chk:
+                        fl, fh = chk.get("f_low", 20), chk.get("f_high", 20000)
+                        if not isinstance(chk["ac_db"], str) or not chk["ac_db"].strip() or not _is_num(fl) or not _is_num(fh) or fl <= 0 or fl > fh or not _is_num(chk.get("min_db")) or not _is_num(chk.get("max_db")) or chk["min_db"] > chk["max_db"]:
+                            errs.append(f'sim.checks[{idx}] (ac_db) requires valid net, f_low <= f_high, and min_db <= max_db')
+                    elif "tran_vpp" in chk:
+                        amp, freq = chk.get("amp", 0.2), chk.get("freq", 1000)
+                        if not isinstance(chk["tran_vpp"], str) or not chk["tran_vpp"].strip() or not _is_num(amp) or amp <= 0 or not _is_num(freq) or freq <= 0 or not _is_num(chk.get("min_vpp")) or not _is_num(chk.get("max_vpp")) or chk["min_vpp"] < 0 or chk["min_vpp"] > chk["max_vpp"]:
+                            errs.append(f'sim.checks[{idx}] (tran_vpp) requires valid net, amp > 0, freq > 0, and 0 <= min_vpp <= max_vpp')
+                    else:
+                        errs.append(f"sim.checks[{idx}] has unknown check type {sorted(chk.keys())} (expected dc, ac_db, or tran_vpp)")
+    return errs
+
+
+def format_doer_contract(*, include_sim: bool = True) -> str:
+    """Render canonical part types, pin aliases, board options, and sim schema directly from code constants."""
     types_s = ", ".join(f"{t} ({m['fields']})" if m.get("fields") else t for t, m in PART_TYPES.items())
     pin_rules = ", ".join(f"{t}: {'/'.join(sorted(a.keys()))}" for t, a in _PIN_ALIASES.items())
     holes_s = "|".join([*HOLE_SPECS.keys(), "none"])
+    sim_block = (
+        '   - For analog audio circuits, include `"sim"` using this exact schema (lists of objects for `supplies`, `loads`, and `checks`):\n'
+        '     `{"supplies": [{"net": "V9_IN", "v": 9.0}], "input": {"net": "IN", "ac": 1.0, "src_r": 1000}, "loads": [{"net": "OUT", "r": 100000}], '
+        '"checks": [{"dc": "VREF", "min": 4.2, "max": 4.8}, {"ac_db": "OUT", "f_low": 20, "f_high": 20000, "min_db": -2.0, "max_db": 2.0}]}` '
+        '(add `{"tran_vpp": "OUT", "amp": 0.2, "freq": 1000, "min_vpp": 0.3, "max_vpp": 2.0}` for nonlinear/clipping stages).\n'
+        if include_sim else ""
+    )
     return (
         f"   - Valid types: {types_s}.\n"
+        "   - Numeric fields (`v`, `positions`, `rows`, `min`/`max`, `amp`, `freq`, `max_width_mm`/`max_height_mm`) MUST be bare JSON numbers (e.g. `\"v\": 25`), NEVER strings with units like `\"25V\"`.\n"
         f"   - Semantic pin names ({pin_rules}). ALWAYS use `A`/`K` for diode and led (NEVER numeric `1`/`2`). ALWAYS use `+`/`-` for cap_elec (NEVER numeric `1`/`2`).\n"
         "   - Use exact datasheet numeric pin numbers for all ICs, LDOs, DACs, and optocouplers (e.g. dual op-amp 1..8: 1=OUTA, 2=INA-, 3=INA+, 4=V-, 5=INB+, 6=INB-, 7=OUTB, 8=V+; LM1117 SOT-223: 1=GND/ADJ, 2=OUT, 3=IN; 78xx: 1=IN, 2=GND, 3=OUT; 79xx: 1=GND, 2=IN, 3=OUT). NEVER use IN/OUT/GND on LDOs.\n"
         '   - For API 500-series modules, use type `"card_edge_500"` with pins `"1"`..`"15"` (VPR Alliance: 1=CHASSIS_GND, 2=OUT+, 4=OUT-, 5=AUDIO_GND, 8=IN-, 10=IN+, 12=+16V, 13=PWR_GND, 14=-16V, 15=+48V).\n'
         "   - For Daisy Seed (2x 1x20) or Teensy 4.1 (2x 1x24) carrier headers, use two 1-row 2.54mm THT headers (`pcb.py` locks them as a 15.24mm carrier pair).\n"
         f'   - Optional `"board"`: `{{"holes": "{holes_s}", "edges": {{"top": [...], "bottom": [...]}}}}` (omit `width_mm`/`height_mm`; if `docs/PRODUCT_TRUTH.md` mandates an enclosure or max size, set `"max_width_mm"` and `"max_height_mm"` as the envelope ceiling, e.g. 1590B: 52x95mm, 1590BB: 85x110mm, API 500: 114x150mm, so `pcb.py` solves the compact size inside it).\n'
+        f"{sim_block}"
     )
 
 
