@@ -1,6 +1,6 @@
 # Managed by .github/workflows/refresh-kicad-nightly.yml (smoke-gated KiCad 11 nightly base image)
-# kicad_nightly_dpkg=pending-first-refresh
+# kicad_nightly_dpkg=202610272031+4fe1ca2060~190~ubuntu24.04.1
 # kicad_cli_version=10.99.0
-# ipc_requirements_sha256=pending
-# verified_utc=pending
-ghcr.io/arp-299-org/board-graph-kicad-nightly:verified
+# ipc_requirements_sha256=2A8355D77556B528D294BE390332DDD7833C48A4F3787E5A153B604BA3ECF325
+# verified_utc=2026-12-05T15:03:42+00:00
+ghcr.io/arp-299-org/board-graph-kicad-nightly@sha256:14a535a6e296b1a42e72745dbdcdfabffec4a768f2a9ad074ec3403fe9417afe
